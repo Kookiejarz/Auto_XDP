@@ -2259,6 +2259,70 @@ class SyncerVerifyTriggerTests(unittest.TestCase):
         self.assertEqual(sync_once.call_count, 3)
         self.assertTrue(backend.verify_kernel_state.called)
 
+    def _watch_failing_applies(self, *, seconds, dry_run=False, recover_after=None, events=()):
+        """Sync times (seconds after the first failure) while every apply fails."""
+        from auto_xdp.discovery.notifications import Notification
+        from auto_xdp.state import ApplyFailure, ApplyOperation, ApplyResult
+        failure = ApplyFailure(ApplyOperation("prepare", "profiles", "install"), "object is missing")
+        backend = self._backend()
+        clock = [100.0]
+        synced = []
+
+        def sync(*args, **kwargs):
+            synced.append(round(clock[0] - 100.0, 3))
+            failing = recover_after is None or len(synced) <= recover_after
+            backend.last_apply_result = ApplyResult(
+                dry_run=dry_run, failures=[failure] if failing else [],
+                unconfirmed={"maps": "dry run did not write or confirm kernel state"} if dry_run else {})
+
+        def wait(timeout):
+            if clock[0] - 100.0 >= seconds:
+                raise KeyboardInterrupt()
+            first = not notifications.wait.call_count - 1
+            before = clock[0] - 100.0
+            clock[0] += max(timeout, 0.001)
+            due = first or any(before < at <= clock[0] - 100.0 for at in events)
+            return Notification(clock[0], clock[0], True) if due else None
+
+        notifications = mock.MagicMock()
+        notifications.wait.side_effect = wait
+        with mock.patch.object(syncer_mod, "open_backend", return_value=backend), \
+             mock.patch.object(syncer_mod, "NotificationReceiver", return_value=notifications), \
+             mock.patch.object(syncer_mod, "sync_once", side_effect=sync), \
+             mock.patch.object(cfg, "DEBOUNCE_SECONDS", 0.4):
+            syncer_mod.watch(dry_run=dry_run, backend_name="xdp",
+                             monotonic=lambda: clock[0], mode="enforce")
+        return synced[1:]  # the first sync is the one that opens the backend
+
+    def test_persistent_apply_failure_backs_off_instead_of_looping(self):
+        times = self._watch_failing_applies(seconds=120.0)
+        gaps = [round(later - earlier, 1) for earlier, later in zip(times, times[1:])]
+        # The first retry keeps the debounce delay, then the pause doubles up to
+        # the full reconcile interval (previously: every 0.4s, about 300 syncs).
+        self.assertEqual(gaps[:7], [0.4, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0])
+        self.assertTrue(all(gap == 30.0 for gap in gaps[7:]), gaps)
+        self.assertLess(len(times), 15)
+
+    def test_apply_retry_delay_resets_after_a_confirmed_round(self):
+        times = self._watch_failing_applies(seconds=45.0, recover_after=4)
+        gaps = [round(later - earlier, 1) for earlier, later in zip(times, times[1:])]
+        # Three failed retries, a clean round, then only the periodic safety check.
+        self.assertEqual(gaps, [0.4, 1.0, 2.0, 30.0])
+
+    def test_event_driven_failures_do_not_lengthen_the_retry_pause(self):
+        # Listener churn during a failure triggers its own (failing) syncs;
+        # after each of them the retries start over at the debounce delay.
+        times = self._watch_failing_applies(seconds=16.0, events=(6.0, 12.0))
+        gaps = [round(later - earlier, 1) for earlier, later in zip(times, times[1:])]
+        after_last_event = [at for at in times if at > 12.0]
+        self.assertEqual([round(at - after_last_event[0], 1) for at in after_last_event[1:3]], [0.4, 1.4], times)
+        self.assertLess(len(times), 16)
+        self.assertEqual(gaps[:3], [0.4, 1.0, 2.0])
+
+    def test_dry_run_watch_does_not_schedule_corrective_syncs(self):
+        times = self._watch_failing_applies(seconds=45.0, dry_run=True)
+        self.assertEqual(len(times), 2)  # the event, then the periodic safety check
+
     def test_periodic_stale_check_verifies_kernel_state(self):
         backend = self._backend()
         self._run_watch(backend, [None, KeyboardInterrupt()])

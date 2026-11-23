@@ -13,6 +13,9 @@ All notable changes to this project are documented in this file.
   happens before the daemon has confirmed its first update after a start.
 - Adding, restarting, or removing one service no longer briefly closes the
   other authorized ports while the change is applied.
+- A failing update is retried with increasing pauses (up to 30 seconds) instead
+  of every 0.4 seconds. Service changes and configuration reloads still apply
+  immediately and restart the retry schedule.
 - The dashboard no longer keeps a CPU core busy after an input prompt or the
   module settings page is closed.
 

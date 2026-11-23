@@ -30,6 +30,11 @@ DEBOUNCE_MAX_WAIT_SECONDS = 1.0
 # Event-triggered reconciles also perform a full discovery, so this interval is
 # the maximum time the daemon may go without re-reading the system state.
 FULL_RECONCILE_INTERVAL_SECONDS = 30.0
+# A reconcile that failed or could not be confirmed is retried on its own, at
+# first after the debounce delay and then with doubling pauses up to the full
+# reconcile interval. Discovery events and reloads still sync immediately.
+APPLY_RETRY_MIN_SECONDS = 1.0
+APPLY_RETRY_MAX_SECONDS = FULL_RECONCILE_INTERVAL_SECONDS
 # `nft flush ruleset` (e.g. restarting nftables.service) removes the conntrack
 # activation table the XDP data path depends on; re-check it this often, and
 # back off up to the maximum while the check itself keeps failing.
@@ -182,6 +187,8 @@ def watch(
     first_event_t: float | None = None
     immediate = False
     last_reconcile_t = 0.0
+    apply_retry_at: float | None = None
+    apply_retry_delay: float | None = None
     last_stale_check_t = 0.0
     last_conntrack_check_t: float | None = None
     conntrack_check_interval = CONNTRACK_CHECK_INTERVAL_SECONDS
@@ -245,6 +252,8 @@ def watch(
                     cfg.DEBOUNCE_SECONDS - (now - last_event_t),
                     DEBOUNCE_MAX_WAIT_SECONDS - (now - first_event_t),
                 )))
+            if apply_retry_at is not None:
+                timeout = min(timeout, max(0.0, apply_retry_at - now))
             if immediate:
                 timeout = 0.0
             notification = notifications.wait(timeout)
@@ -309,8 +318,12 @@ def watch(
                     or now - first_event_t >= DEBOUNCE_MAX_WAIT_SECONDS
                 )
             )
-            if event_due or now - last_reconcile_t >= FULL_RECONCILE_INTERVAL_SECONDS:
-                log.debug("Sync triggered by %s.", "event" if event_due else "periodic safety check")
+            retry_due = apply_retry_at is not None and now >= apply_retry_at
+            if event_due or retry_due or now - last_reconcile_t >= FULL_RECONCILE_INTERVAL_SECONDS:
+                log.debug("Sync triggered by %s.", "event" if event_due else
+                          "apply retry" if retry_due else "periodic safety check")
+                apply_retry_at = None
+                retried = retry_due and not event_due
                 # Consume only this round's hints; the receiver retains new ones during apply.
                 last_event_t = first_event_t = None
                 immediate = False
@@ -333,15 +346,28 @@ def watch(
 
                 result = getattr(backend, "last_apply_result", None)
                 apply_failures = len(result.failures) + len(result.unconfirmed) if isinstance(result, ApplyResult) else getattr(backend, "last_apply_failures", 0)
+                if isinstance(result, ApplyResult) and result.dry_run:
+                    apply_failures = 0  # nothing was written, so nothing can be corrected
                 if backend is not None and apply_failures and hasattr(backend, "verify_kernel_state"):
+                    # A persistent cause (bad configuration, missing module)
+                    # must not turn into a tight discovery/apply loop. Only a
+                    # retry that failed again lengthens the pause; after a round
+                    # that an event or reload triggered, something changed, so
+                    # the first retry is prompt again.
+                    if apply_retry_delay is None or not retried:
+                        apply_retry_delay = cfg.DEBOUNCE_SECONDS
+                    else:
+                        apply_retry_delay = min(
+                            max(apply_retry_delay * 2, APPLY_RETRY_MIN_SECONDS), APPLY_RETRY_MAX_SECONDS)
                     log.warning(
-                        "Reconcile had %d failed map update(s); verifying kernel state.",
-                        apply_failures,
+                        "Reconcile had %d failed or unconfirmed operation(s); verifying kernel "
+                        "state and retrying in %.1fs.",
+                        apply_failures, apply_retry_delay,
                     )
                     backend.verify_kernel_state()
-                    # Arm debounce so a corrective sync runs shortly.
-                    last_event_t = monotonic()
-                    first_event_t = last_event_t
+                    apply_retry_at = monotonic() + apply_retry_delay
+                else:
+                    apply_retry_delay = None
 
             if (backend is not None and not dry_run
                     and hasattr(backend, "ensure_conntrack_activation")
