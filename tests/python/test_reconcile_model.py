@@ -12,7 +12,7 @@ from auto_xdp import config as cfg, policy, syncer
 from auto_xdp.backends.nftables import NftablesBackend
 from auto_xdp.backends.xdp import XdpBackend
 from auto_xdp.admin import module_runtime
-from auto_xdp.bpf.maps import BpfEndpointScopeMap, CacheVerifyMixin
+from auto_xdp.bpf.maps import BpfEndpointScopeMap, CacheVerifyMixin, XDP_CFG_FLAG_ICMP_REPLY
 from auto_xdp.state import (
     AppliedState, BackendProjection, DesiredState, EndpointPolicy, ObservedState, RuntimeEndpoint, ReconcileStep,
     compute_reconcile_plan, project_endpoint_policies,
@@ -293,8 +293,10 @@ def test_acl_prefix_changes_hold_revocations_across_a_failed_prepare(
     assert entries == wanted
 
 
-def test_direct_plan_revokes_before_icmp_load_failure(monkeypatch):
+@pytest.mark.parametrize("maintenance", [False, True])
+def test_direct_plan_revokes_before_icmp_load_failure(monkeypatch, maintenance):
     backend = xdp_backend()
+    backend.module_maintenance = maintenance
     backend.tcp_map.set(8080, 1)
     desired = BackendProjection(config=target(ICMP_REPLY_ENABLED=True).config)
     def failed_load(*args, **kwargs):
@@ -302,9 +304,16 @@ def test_direct_plan_revokes_before_icmp_load_failure(monkeypatch):
         raise RuntimeError("ICMP loader busy")
     monkeypatch.setattr(module_runtime, "prepare_icmp", failed_load)
     plan = backend.build_reconcile_plan(desired, backend.get_applied_state())
-    with pytest.raises(RuntimeError, match="ICMP loader busy"):
+    if maintenance:
+        # Manual apply/start reports the failure to its operator.
+        with pytest.raises(RuntimeError, match="ICMP loader busy"):
+            backend.apply_reconcile_plan(plan, False, desired)
+    else:
+        # The daemon keeps applying policy; only the reply gate stays unpublished.
         backend.apply_reconcile_plan(plan, False, desired)
+        assert not backend.last_apply_failures
     assert not backend.tcp_map.active_ports()
+    assert not backend.runtime_config_map.get_cfg_flags() & XDP_CFG_FLAG_ICMP_REPLY
 
 
 SSH = ("tcp", "0.0.0.0", 22, "public")
@@ -503,6 +512,37 @@ def test_port_removed_from_a_shared_port_group_closes_the_group_first():
     assert all(backend.endpoint_map.cache[raw] == 1 for raw in ssh)
 
 
+def test_a_gate_published_elsewhere_is_never_withdrawn_by_a_held_daemon(monkeypatch):
+    from auto_xdp.backends import xdp
+    backend = confirmed_ssh_backend()
+    clock = [1000.0]
+    monkeypatch.setattr(xdp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module_runtime, "prepare_icmp", mock.Mock(side_effect=RuntimeError("not built")))
+    enabled = target({SSH: GRANT}, ICMP_REPLY_ENABLED=True)
+    assert backend.reconcile(enabled, False).successful and backend._icmp_gate_held
+    # `axdp handler apply icmp` built the module and published the gate itself.
+    backend.runtime_config_map._cfg_flags |= XDP_CFG_FLAG_ICMP_REPLY
+    monkeypatch.setattr(module_runtime, "prepare_icmp", lambda root, *, enabled: None)
+    clock[0] += 30.0  # still inside the hold's retry pause
+    assert backend.reconcile(enabled, False).successful
+    assert backend.runtime_config_map.get_cfg_flags() & XDP_CFG_FLAG_ICMP_REPLY
+    assert backend._icmp_gate_held is None
+
+
+def test_operator_reload_retries_a_held_icmp_module_at_once(monkeypatch):
+    backend = confirmed_ssh_backend()
+    load = mock.Mock(side_effect=RuntimeError("not built"))
+    monkeypatch.setattr(module_runtime, "prepare_icmp", load)
+    enabled = target({SSH: GRANT}, ICMP_REPLY_ENABLED=True)
+    for _ in range(2):
+        assert backend.reconcile(enabled, False).successful
+    assert load.call_count == 1
+    backend.config_reloaded()
+    load.side_effect = None
+    assert backend.reconcile(enabled, False).successful and load.call_count == 2
+    assert backend.runtime_config_map.get_cfg_flags() & XDP_CFG_FLAG_ICMP_REPLY
+
+
 def test_failed_revocation_still_closes_every_port():
     backend = confirmed_ssh_backend()
     backend.trusted_map.set("192.0.2.1/32", 1)
@@ -520,6 +560,43 @@ def test_a_backend_without_a_confirmed_round_retains_nothing(monkeypatch):
     monkeypatch.setattr(backend, "_ensure_profile_handlers", mock.Mock(side_effect=RuntimeError("busy")))
     result = backend.reconcile(target({SSH: GRANT}, ICMP_REPLY_ENABLED=False), False)
     assert SSH in result.blocked_endpoints and not any(backend.endpoint_map.cache.values())
+
+
+@pytest.mark.parametrize("error", ["build", "busy", "load"])
+def test_config_reload_enabling_icmp_without_its_module_keeps_policy_in_sync(monkeypatch, caplog, error):
+    from auto_xdp.admin import handlers, kernel_modules
+    backend = confirmed_ssh_backend()
+    attempts = []
+    def unavailable(root, *, enabled):
+        attempts.append(enabled)
+        assert not kernel_modules._BUILDS_ALLOWED.get()  # the daemon still never builds
+        if error == "build":
+            kernel_modules._require_build("axdp_icmp", "is not installed for kernel 7.0")
+        raise handlers.HandlerBusy("another loader holds the handler lock") if error == "busy" \
+            else RuntimeError("verifier rejected icmp_handler.o")
+    monkeypatch.setattr(module_runtime, "prepare_icmp", unavailable)
+    enabled = {"ICMP_REPLY_ENABLED": True}
+    with caplog.at_level("ERROR", logger="auto_xdp.backends.xdp"):
+        for policies in ({SSH: GRANT}, {SSH: GRANT, WEB: GRANT}, {SSH: GRANT, WEB: GRANT}):
+            result = backend.reconcile(target(policies, **enabled), False)
+            # ICMP alone stays off; nothing else fails, blocks or goes unconfirmed.
+            assert result.successful, (result.failures, result.blocked_endpoints, result.unconfirmed)
+            assert_ssh_served(backend, result)
+            assert not backend.runtime_config_map.get_cfg_flags() & XDP_CFG_FLAG_ICMP_REPLY
+    assert result.applied.endpoint_admission[WEB] == "admitted"
+    # A busy loader is over in moments and is tried again next round; a missing
+    # build or a rejected object waits for its own retry schedule.
+    assert attempts == ([True] * 3 if error == "busy" else [True])
+    assert [record.getMessage() for record in caplog.records].count(caplog.records[0].getMessage()) == 1
+    assert "ICMP reply validation stays off" in caplog.text and "axdp handler apply icmp" in caplog.text
+
+    # Turning it off clears the hold; turning it on with a loadable handler publishes the gate.
+    attempts.clear()
+    monkeypatch.setattr(module_runtime, "prepare_icmp", lambda root, *, enabled: attempts.append(enabled))
+    assert backend.reconcile(target({SSH: GRANT, WEB: GRANT}, ICMP_REPLY_ENABLED=False), False).successful
+    result = backend.reconcile(target({SSH: GRANT, WEB: GRANT}, **enabled), False)
+    assert result.successful and attempts == [True]
+    assert backend.runtime_config_map.get_cfg_flags() & XDP_CFG_FLAG_ICMP_REPLY
 
 
 @pytest.mark.parametrize("protocol", ["tcp", "udp"])

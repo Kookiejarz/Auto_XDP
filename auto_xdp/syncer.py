@@ -275,6 +275,8 @@ def watch(
                                   if name.startswith(("ABUSEIPDB_", "NFT_"))}
                 if not _reload_config(config_path):
                     continue
+                if backend is not None and hasattr(backend, "config_reloaded"):
+                    backend.config_reloaded()
                 if cli_trusted_ips:
                     TRUSTED_SRC_IPS.update(cli_trusted_ips)
                 if cli_log_level is None:

@@ -128,6 +128,9 @@ class XdpBackend(PortBackend):
     syncookie_program_expected = False
     # Last conntrack activation check error, to log each distinct failure once.
     _conntrack_check_error: str | None = None
+    # Why a config reload could not activate ICMP; while set, the reply gate
+    # is left out of the runtime flags this backend writes and confirms.
+    _icmp_gate_held: str | None = None
     # SYN-cookie SYN-ACKs must decline ECN where the listener would.
     _TCP_ECN_SYSCTL = Path("/proc/sys/net/ipv4/tcp_ecn")
 
@@ -821,6 +824,8 @@ class XdpBackend(PortBackend):
         offer ECN either, or only the client would use it.
         """
         flags = _compute_cfg_flags(desired)
+        if self._icmp_gate_held:
+            flags &= ~XDP_CFG_FLAG_ICMP_REPLY
         try:
             if self._TCP_ECN_SYSCTL.read_text(encoding="ascii").strip() == "0":
                 flags |= XDP_CFG_FLAG_ECN_REFUSED
@@ -1232,15 +1237,19 @@ class XdpBackend(PortBackend):
     def _prepare_icmp(self, root: Path, enabled: bool, gate_published: bool) -> None:
         """Load the ICMP handler without letting its failure stop policy sync.
 
-        Enabling it on a running generation stays all-or-nothing: the gate is
-        not published and the error is raised. Once Echo Replies are already
-        closed by the gate, or the runtime start says no XDP is attached that a
-        rejected candidate would protect, a failed load is reported once and
-        retried later while every other policy keeps being applied.
+        Enabling it on a running generation stays all-or-nothing for ICMP: the
+        gate is not published. Manual apply/start raises the error to its
+        operator; the daemon, which never builds the kernel dependency, holds
+        the gate back, reports the cause and keeps applying every other policy.
+        Once Echo Replies are already closed by the gate, or the runtime start
+        says no XDP is attached that a rejected candidate would protect, a
+        failed load is reported once and retried later in the same way.
         """
         tolerated = enabled and (gate_published or getattr(self, "icmp_degrade_ok", False))
+        held = enabled and not tolerated and not self.module_maintenance
         now = time.monotonic()
-        if not self.module_maintenance and tolerated and now < getattr(self, "_icmp_retry_at", 0.0):
+        if (not self.module_maintenance and now < getattr(self, "_icmp_retry_at", 0.0)
+                and (tolerated or (held and self._icmp_gate_held))):
             return
         try:
             # Policy sync never waits for module maintenance or starts a build.
@@ -1251,6 +1260,21 @@ class XdpBackend(PortBackend):
                     limits.enter_context(kernel_modules.builds_disabled())
                 module_runtime.prepare_icmp(root, enabled=enabled)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if held:
+                # A config reload cannot build or wait: leave Echo Replies as
+                # they were instead of failing the whole policy round.
+                cause = module_runtime._failure_cause(exc)
+                if cause != self._icmp_gate_held:
+                    log.error(
+                        "ICMP reply validation stays off: its handler could not be loaded (%s). "
+                        "Echo Replies are not validated until 'axdp handler apply icmp "
+                        "--set enabled=true' succeeds; all other policy is still applied.", cause)
+                self._icmp_gate_held = cause
+                # Another loader holding the lock is over in moments; a missing
+                # build or a rejected object needs an operator.
+                busy = isinstance(exc, handler_admin.HandlerBusy)
+                self._icmp_retry_at = now if busy else now + _ICMP_RETRY_SECONDS
+                return
             if not tolerated or not self._icmp_slots_free(root):
                 raise
             self._icmp_retry_at = now + _ICMP_RETRY_SECONDS
@@ -1268,6 +1292,11 @@ class XdpBackend(PortBackend):
                 log.info("ICMP handler not loaded yet: %s", exc)
         else:
             self._icmp_retry_at = 0.0
+            self._icmp_gate_held = None
+
+    def config_reloaded(self) -> None:
+        """An operator reload retries a held or degraded module at once."""
+        self._icmp_retry_at = 0.0
 
     @staticmethod
     def _icmp_slots_free(root: Path) -> bool:
@@ -1337,6 +1366,10 @@ class XdpBackend(PortBackend):
             root = Path(desired_state.config.BPF_PIN_DIR)
             enabled = desired_state.config.ICMP_REPLY_ENABLED
             gate = bool((self.runtime_config_map.get_cfg_flags() or 0) & XDP_CFG_FLAG_ICMP_REPLY)
+            if not enabled or gate:
+                # A later enable starts from a fresh attempt, and a gate that
+                # an operator's apply/start published is never withdrawn here.
+                self._icmp_gate_held = None
             if enabled or gate or (root / "modules/icmp").exists():
                 self._prepare_icmp(root, enabled, gate)
         if self.sctp_map is not None:

@@ -75,11 +75,15 @@ def icmp_slots_free(root: Path) -> bool:
 def icmp_live_degraded(root: Path) -> str | None:
     """How a generation with the reply gate set but no ICMP handler treats Echo Replies.
 
-    None when the gate is off or the managed handler is bound; "dropped" when
+    None when the managed handler is bound and the gate is set; "pending" when
+    the gate is off, so an enabled module is not validating replies (a config
+    reload whose handler could not be loaded holds it back); "dropped" when
     both protocol slots are empty (slots.h drops them); "foreign" when another
     program holds slot 1 or 58 and receives them instead.
     """
-    if not _icmp_gate(root) or _icmp_bound(root):
+    if not _icmp_gate(root):
+        return "pending"
+    if _icmp_bound(root):
         return None
     return "dropped" if icmp_slots_free(root) else "foreign"
 
@@ -100,7 +104,9 @@ def prepare_icmp(root: Path, *, enabled: bool) -> None:
 # slots.h; the backend admits a cookie endpoint only while the cookie program
 # is dispatched), so the core firewall can stay attached. One marker per module
 # keeps the report to a single error across the loader, the daemon and their
-# retries, and feeds `axdp status`.
+# retries, and feeds `axdp status`. A daemon reload that cannot load the ICMP
+# handler is the exception: it never publishes the gate, so Echo Replies keep
+# passing unvalidated and `axdp status` reports the module as pending.
 DEGRADABLE_MODULES = {
     "icmp": "reply handler not loaded, Echo Replies are dropped",
     "syncookie": "module not active, TCP endpoints that use SYN cookies stay closed",
@@ -109,7 +115,10 @@ DEGRADABLE_MODULES = {
 
 def degraded_modules(root: Path, run_state_dir: Path, config: Path | None,
                      interfaces: list[str]) -> dict[str, str]:
-    """Enabled modules whose traffic is held closed, for `axdp status`.
+    """Enabled modules that are not protecting their traffic, for `axdp status`.
+
+    Normally their traffic is held closed; an ICMP module whose gate was never
+    published ("pending") leaves Echo Replies unvalidated instead.
 
     The state is read from the live generation; a marker only supplies the
     reason. A marker left behind after the module was fixed or disabled is
@@ -139,6 +148,9 @@ def degraded_modules(root: Path, run_state_dir: Path, config: Path | None,
     elif held == "foreign":
         result["icmp"] = ("reply handler not loaded and protocol slot 1 or 58 holds another program, "
                           f"which receives Echo Replies: {reason or 'no handler is bound'}")
+    elif held == "pending":
+        result["icmp"] = ("enabled but not active, Echo Replies are not validated: "
+                          + (reason or "run 'axdp handler apply icmp --set enabled=true' (the daemon log has the cause)"))
 
     cookie = {} if modules is None else modules.get("syncookie", {})
     enabled = None if modules is None else bool(cookie.get("enabled", False))

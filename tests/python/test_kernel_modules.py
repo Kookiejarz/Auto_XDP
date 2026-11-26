@@ -240,9 +240,17 @@ def test_config_reload_dependency_failure_does_not_publish_gate(tmp_path, monkey
     def fail(*args, **kwargs):
         raise RuntimeError("kernel dependency unavailable")
     monkeypatch.setattr(module_runtime, "prepare_icmp", fail)
+    # Manual apply/start: the operator gets the error and nothing is published.
+    backend.module_maintenance = True
     with pytest.raises(RuntimeError, match="dependency unavailable"):
         backend.apply_reconcile_plan(ReconcilePlan(), False, desired)
     backend.runtime_config_map.set.assert_not_called()
+    # Daemon reload: the round goes on, and the flags it writes leave the gate out.
+    backend.module_maintenance = False
+    backend._prepare_icmp(tmp_path, True, False)
+    assert not backend._cfg_flags(desired) & 64
+    backend._icmp_gate_held = None
+    assert backend._cfg_flags(desired) & 64
 
 
 # `.BTF_ids` of axdp_icmp.ko as recorded on a 7.0 host: the build that skipped
@@ -711,15 +719,53 @@ def test_foreign_program_in_an_icmp_slot_is_never_tolerated(tmp_path, monkeypatc
         backend._prepare_icmp(tmp_path, True, True)
 
 
-def test_enabling_icmp_on_a_running_generation_stays_all_or_nothing(tmp_path, monkeypatch):
+def test_enabling_icmp_on_a_running_generation_stays_all_or_nothing(tmp_path, monkeypatch, caplog):
+    from auto_xdp.backends import xdp
     backend = bare_backend(0, monkeypatch)
+    causes = iter(["kernel dependency unavailable"] * 2 + ["verifier rejected the handler"])
+    attempts = []
     def fail(*args, **kwargs):
-        raise RuntimeError("kernel dependency unavailable")
+        attempts.append(True)
+        raise RuntimeError(next(causes))
     monkeypatch.setattr(module_runtime, "prepare_icmp", fail)
-    for _ in range(2):  # never throttled into silence
-        with pytest.raises(RuntimeError, match="dependency unavailable"):
-            backend._prepare_icmp(tmp_path, True, False)
+    clock = [1000.0]
+    monkeypatch.setattr(xdp.time, "monotonic", lambda: clock[0])
+
+    # Manual apply/start: the operator gets the error every time, never throttled into silence.
+    backend.module_maintenance = True
+    with pytest.raises(RuntimeError, match="dependency unavailable"):
+        backend._prepare_icmp(tmp_path, True, False)
+
+    # Daemon reload: the gate is held back and the cause reported, without failing the round.
+    backend.module_maintenance = False
+    with caplog.at_level("ERROR"):
+        backend._prepare_icmp(tmp_path, True, False)
+        assert backend._icmp_gate_held == "kernel dependency unavailable"
+        backend._prepare_icmp(tmp_path, True, False)  # throttled: no load attempt per policy round
+        assert len(attempts) == 2
+        clock[0] += xdp._ICMP_RETRY_SECONDS
+        backend._prepare_icmp(tmp_path, True, False)
+    assert len(attempts) == 3 and backend._icmp_gate_held == "verifier rejected the handler"
+    errors = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert len(errors) == 2 and all("ICMP reply validation stays off" in line for line in errors)
+    # Nothing claims Echo Replies are dropped: the gate was never published.
     assert module_runtime.icmp_degraded_reason(tmp_path / "run") is None
+
+    monkeypatch.setattr(module_runtime, "prepare_icmp", lambda *args, **kwargs: None)
+    clock[0] += xdp._ICMP_RETRY_SECONDS
+    backend._prepare_icmp(tmp_path, True, False)
+    assert backend._icmp_gate_held is None
+
+
+@pytest.mark.parametrize("gate, bound, free, expected", [
+    (False, False, True, "pending"), (False, True, True, "pending"),
+    (True, True, True, None), (True, False, True, "dropped"), (True, False, False, "foreign"),
+])
+def test_live_icmp_state_distinguishes_an_unpublished_gate(tmp_path, monkeypatch, gate, bound, free, expected):
+    monkeypatch.setattr(module_runtime, "_icmp_gate", lambda root: gate)
+    monkeypatch.setattr(module_runtime, "_icmp_bound", lambda root: bound)
+    monkeypatch.setattr(module_runtime, "icmp_slots_free", lambda root: free)
+    assert module_runtime.icmp_live_degraded(tmp_path) == expected
 
 
 def test_status_reports_a_degraded_icmp_module_without_failing_health(tmp_path, monkeypatch):
@@ -796,6 +842,13 @@ def test_status_reads_degraded_state_from_the_live_generation(tmp_path, monkeypa
     (run / "icmp_degraded").write_text("old cause\n")
     live.update(icmp=None, cookie_verified=True)
     assert degraded() == {}
+    # A reload that could not load the handler leaves the gate unpublished.
+    live.update(icmp="pending")
+    assert degraded()["icmp"].startswith("enabled but not active, Echo Replies are not validated: old cause")
+    (run / "icmp_degraded").unlink()
+    assert "axdp handler apply icmp" in degraded()["icmp"]
+    (run / "icmp_degraded").write_text("old cause\n")
+    live.update(icmp=None)
     # Another program in an ICMP slot receives Echo Replies: never "dropped".
     live.update(icmp="foreign")
     assert degraded()["icmp"].startswith("reply handler not loaded and protocol slot 1 or 58 holds another program")

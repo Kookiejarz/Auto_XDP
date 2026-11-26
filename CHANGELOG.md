@@ -16,6 +16,10 @@ All notable changes to this project are documented in this file.
 - A failing update is retried with increasing pauses (up to 30 seconds) instead
   of every 0.4 seconds. Service changes and configuration reloads still apply
   immediately and restart the retry schedule.
+- Enabling the ICMP module through a configuration reload when its handler
+  cannot be loaded (for example, the kernel module is not built yet) no longer
+  fails every policy update. ICMP stays off and is reported by the daemon log
+  and `axdp status`; other policy keeps being applied.
 - The dashboard no longer keeps a CPU core busy after an input prompt or the
   module settings page is closed.
 

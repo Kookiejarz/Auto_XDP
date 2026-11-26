@@ -20,8 +20,15 @@ sudo axdp handler apply icmp --set enabled=false
 
 The canonical setting is `[modules.icmp] enabled = true`. Apply uses the installed
 runtime, preserving the configured policy mode: audit/observe does not attach
-a filtering data plane. Configuration reload also prepares the handler before
-enabling the runtime gate. No main-firewall recompilation is needed.
+a filtering data plane. No main-firewall recompilation is needed.
+
+A configuration reload (SIGHUP) loads an already built handler before enabling
+the runtime gate, but the daemon never builds the kernel module and never waits
+for another loader. If a reload enables ICMP and the handler cannot be loaded,
+ICMP alone stays off: Echo Replies keep passing unvalidated, the daemon logs the
+cause, `axdp status` reports the module as enabled but not active, and every
+other policy change is still applied. Run the apply command above to build and
+activate it.
 
 The BPF object's `.axdp_kmods` metadata declares `axdp_icmp`. The common loader
 first runs `modprobe`, which also resolves dependencies such as `nf_conntrack`.
@@ -81,7 +88,9 @@ force removal of the shared kernel module.
   and IPv6 neighbour discovery keep their existing handling.
 - Unmatched replies receive `XDP_DROP`, without an error response. Their
   telemetry reason/counter is `ICMP_REPLY_UNTRACKED` (66).
-- An enabled but missing handler fails closed. ICMP requires XDP; activation
+- Once the runtime gate is set, a missing handler fails closed. (A daemon
+  reload that cannot load the handler leaves the gate unset instead; see
+  "Enable and disable".) ICMP requires XDP; activation
   cannot silently fall back to nftables. Disable clears the runtime gate and
   removes both bindings, restoring normal Echo Reply handling.
 - A handler that cannot be loaded does not stop the firewall service. The
@@ -99,9 +108,10 @@ force removal of the shared kernel module.
   The daemon retries every five minutes without building the kernel module or
   waiting for another loader; a restart or
   `axdp handler apply icmp --set enabled=true` also builds it.
-  Still refused: replacing a generation whose bound handler protects Echo
-  Replies; enabling ICMP through a live config reload (the gate is not set,
-  and the module may be built then); a fresh installation where no firewall
+  Never degraded this way: replacing a generation whose bound handler protects
+  Echo Replies; enabling ICMP through a live config reload (the gate stays
+  unset and the daemon reports the module as enabled but not active, until
+  an apply or restart builds it); a fresh installation where no firewall
   runs yet (upgrading a degraded host is allowed); and any case where protocol
   slot 1 or 58 holds another program. While the gate is set, those two slots
   are reserved for this module.
