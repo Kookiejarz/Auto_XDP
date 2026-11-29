@@ -22,8 +22,25 @@ All notable changes to this project are documented in this file.
   and `axdp status`; other policy keeps being applied.
 - The dashboard no longer keeps a CPU core busy after an input prompt or the
   module settings page is closed.
+- The bogon filter no longer drops replies to TCP and UDP connections that the
+  host opened itself to a private or reserved address (a VPC resolver, a
+  metadata service, a private NTP server). It still drops such sources when
+  they start the conversation, and always drops sources that are never valid
+  on the wire (loopback, multicast, reserved).
+- The nftables backend no longer drops IPv6 neighbour discovery from
+  link-local or unspecified sources while the bogon filter is on.
 
 ### Changed
+- Sources listed in `[trusted_ips]` are exempt from the bogon filter in both
+  the XDP and nftables backends. A private management or VPC network can now be
+  trusted instead of turning the filter off; trust still never opens a port
+  that is not authorized. A private range that is already listed starts to
+  take effect on upgrade: it was previously dropped by the bogon filter first.
+  Because trusted sources also skip rate limits, list a private range only if
+  forged packets claiming it cannot reach the host from outside.
+- Bogon drops of TCP and UDP packets now report their ports, and a malformed
+  TCP or UDP packet from a reserved source is counted under its malformation
+  reason instead of the bogon counter.
 - The installer and `axdp config init` now create the same configuration.
   `axdp config init` previously used a second template with different values
   (bogon filtering off, per-address rate-limit buckets, no global UDP cap).

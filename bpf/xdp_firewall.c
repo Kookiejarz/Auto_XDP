@@ -20,9 +20,36 @@ static __always_inline bool icmp_reply_required(void)
     return cfg && (cfg->cfg_flags & XDP_CFG_FLAG_ICMP_REPLY);
 }
 
+/* A private or reserved source is refused only after the conntrack reply
+ * check: a reply to a connection this host opened itself (a VPC resolver, a
+ * metadata service, a private NTP server) is not an unsolicited packet from a
+ * reserved range. The dispatch has already dropped the sources that are never
+ * valid on the wire and exempted IPv6 NDP; the caller has just found this
+ * source untrusted. */
+static __always_inline int drop_bogon_source(
+    struct xdp_md *ctx, const struct flow_key *key, __u8 l4proto)
+{
+    count(CNT_BOGON_DROP);
+    emit_drop(ctx, l4proto, key->family, key->saddr, key->daddr,
+              key->sport, key->dport, (__u8)CNT_BOGON_DROP, bpf_ktime_get_ns());
+    return XDP_DROP;
+}
+
+/* TCP and UDP receive bogon_source as an unknown 0/1 scalar (trust_acl.h):
+ * set for a private or reserved source while the filter is on, trust not yet
+ * consulted. They test it once, after the reply check, and look trust up only
+ * then. */
+static __always_inline bool flow_source_trusted(const struct flow_key *key)
+{
+    return key->family == CT_FAMILY_IPV4
+        ? is_trusted_v4((__be32)key->saddr[0])
+        : is_trusted_v6((const struct in6_addr *)key->saddr);
+}
+
 static __always_inline int check_tcp_policy(
     struct xdp_md *ctx, struct flow_key *key, __u8 tcp_flags,
-    bool pure_ack, __u32 dest_port, __u16 l3_off, __u16 inner_off)
+    bool pure_ack, __u32 dest_port, __u16 l3_off, __u16 inner_off,
+    __u32 bogon_source)
 {
     struct tcp_endpoint_policy endpoint_policy = {};
     __u8 reason = CNT_PORT_NOT_AUTHORIZED;
@@ -32,6 +59,8 @@ static __always_inline int check_tcp_policy(
         count(CNT_TCP_PASS);
         return XDP_PASS;
     }
+    if (bogon_source && !flow_source_trusted(key))
+        return drop_bogon_source(ctx, key, IPPROTO_TCP);
 
     __u64 now = bpf_ktime_get_ns();
     struct xdp_runtime_cfg *cfg = runtime_cfg();
@@ -40,10 +69,8 @@ static __always_inline int check_tcp_policy(
         goto drop;
 
     if ((tcp_flags & TCP_FLAG_SYN) && !(tcp_flags & TCP_FLAG_ACK)) {
-        bool bypass_rate = key->family == CT_FAMILY_IPV4
-            ? is_trusted_v4((__be32)key->saddr[0])
-            : is_trusted_v6((const struct in6_addr *)key->saddr);
-        bypass_rate = bypass_rate || tcp_acl_allowed(key, dest_port);
+        bool bypass_rate = flow_source_trusted(key) ||
+                           tcp_acl_allowed(key, dest_port);
         if (!bypass_rate && abuseipdb_active() && key->family == CT_FAMILY_IPV4 &&
             is_abuseipdb_v4((__be32)key->saddr[0])) {
             reason = CNT_ABUSEIPDB_DROP;
@@ -102,7 +129,7 @@ drop:
 static __always_inline int check_tcp_ipv4(
     struct xdp_md *ctx,
     struct iphdr *ip, void *trans_data, void *data_end,
-    __u16 l3_off, __u16 inner_off, __u32 l4_len)
+    __u16 l3_off, __u16 inner_off, __u32 l4_len, __u32 bogon_source)
 {
     struct tcphdr *tcp = trans_data;
     struct flow_key key;
@@ -134,13 +161,13 @@ static __always_inline int check_tcp_ipv4(
     }
 
     return check_tcp_policy(ctx, &key, tcp_flags, pure_ack,
-                            dest_port, l3_off, inner_off);
+                            dest_port, l3_off, inner_off, bogon_source);
 }
 
 static __always_inline int check_tcp_ipv6(
     struct xdp_md *ctx,
     struct ipv6hdr *ipv6, void *trans_data, void *data_end,
-    __u16 l3_off, __u16 inner_off, __u32 l4_len)
+    __u16 l3_off, __u16 inner_off, __u32 l4_len, __u32 bogon_source)
 {
     struct tcphdr *tcp = trans_data;
     struct flow_key key;
@@ -173,13 +200,13 @@ static __always_inline int check_tcp_ipv6(
     }
 
     return check_tcp_policy(ctx, &key, tcp_flags, pure_ack,
-                            dest_port, l3_off, inner_off);
+                            dest_port, l3_off, inner_off, bogon_source);
 }
 
 static __always_inline int check_udp_ipv4(
     struct xdp_md *ctx,
     struct iphdr *ip, void *trans_data, void *data_end,
-    __u16 l3_off, __u16 inner_off, __u32 l4_len)
+    __u16 l3_off, __u16 inner_off, __u32 l4_len, __u32 bogon_source)
 {
     struct udphdr *udp = trans_data;
     struct flow_key key;
@@ -208,6 +235,8 @@ static __always_inline int check_udp_ipv4(
         count(CNT_UDP_PASS);
         return XDP_PASS;
     }
+    if (bogon_source && !is_trusted_v4(ip->saddr))
+        return drop_bogon_source(ctx, &key, IPPROTO_UDP);
     __u64 now = bpf_ktime_get_ns();
     struct xdp_runtime_cfg *cfg = runtime_cfg();
     fill_udp_validation_key_v4(&validation_key, &key);
@@ -315,7 +344,7 @@ static __always_inline int check_udp_ipv4(
 static __always_inline int check_udp_ipv6(
     struct xdp_md *ctx,
     struct ipv6hdr *ipv6, void *trans_data, void *data_end,
-    __u16 l3_off, __u16 inner_off, __u32 l4_len)
+    __u16 l3_off, __u16 inner_off, __u32 l4_len, __u32 bogon_source)
 {
     struct udphdr *udp = trans_data;
     struct flow_key key;
@@ -345,6 +374,8 @@ static __always_inline int check_udp_ipv6(
         count(CNT_UDP_PASS);
         return XDP_PASS;
     }
+    if (bogon_source && !is_trusted_v6(&ipv6->saddr))
+        return drop_bogon_source(ctx, &key, IPPROTO_UDP);
     __u64 now = bpf_ktime_get_ns();
     struct xdp_runtime_cfg *cfg = runtime_cfg();
     fill_udp_validation_key_v6(&validation_key, &key);
@@ -556,7 +587,32 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
 
         void *trans_data = (void *)ip + ip_hlen;
 
-        if (bogon_filter_active() && is_bogon_v4(ip->saddr)) {
+        /* Bogon policy. A source that is never valid on the wire (loopback,
+         * multicast, reserved) is dropped here for every protocol. A private
+         * or otherwise reserved source is exempt when the operator trusts it,
+         * so a management or VPC network can be named in [trusted_ips]
+         * without turning the filter off; trust is looked up only for such a
+         * source and still never opens an unauthorized port. TCP and UDP
+         * consult it after their conntrack reply check, so replies to this
+         * host's own connections still arrive.
+         *
+         * Both classes stay unknown 0/1 scalars (see trust_acl.h) and TCP and
+         * UDP leave before the private-source test, so the verifier walks
+         * each handler once rather than once per bogon outcome. */
+        __u32 bogon_filter = bogon_filter_bit();
+        __u32 martian_source = bogon_filter & martian_bit_v4(ip->saddr);
+        __u32 bogon_source = bogon_filter & private_bogon_bit_v4(ip->saddr);
+
+        __u16 l3_off    = (__u16)((void *)ip - data);
+        __u16 inner_off = (__u16)(trans_data - data);
+
+        if (!martian_source) {
+            if (ip->protocol == IPPROTO_TCP)
+                return check_tcp_ipv4(ctx, ip, trans_data, data_end, l3_off, inner_off, l4_len, bogon_source);
+            if (ip->protocol == IPPROTO_UDP)
+                return check_udp_ipv4(ctx, ip, trans_data, data_end, l3_off, inner_off, l4_len, bogon_source);
+        }
+        if (martian_source || (bogon_source && !is_trusted_v4(ip->saddr))) {
             count(CNT_BOGON_DROP);
             { __u32 s[4] = { (__u32)ip->saddr, 0, 0, 0 };
               __u32 d[4] = { (__u32)ip->daddr, 0, 0, 0 };
@@ -564,14 +620,7 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
             return XDP_DROP;
         }
 
-        __u16 l3_off    = (__u16)((void *)ip - data);
-        __u16 inner_off = (__u16)(trans_data - data);
-
         switch (ip->protocol) {
-        case IPPROTO_TCP:
-            return check_tcp_ipv4(ctx, ip, trans_data, data_end, l3_off, inner_off, l4_len);
-        case IPPROTO_UDP:
-            return check_udp_ipv4(ctx, ip, trans_data, data_end, l3_off, inner_off, l4_len);
         case IPPROTO_ICMP: {
             struct icmphdr *icmp = trans_data;
             if (l4_len < sizeof(*icmp) || (void *)(icmp + 1) > data_end) {
@@ -674,6 +723,20 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
 
         __u32 l4_len = payload_len -
             (__u32)(trans_data - (void *)(ipv6 + 1));
+        __u16 l3_off    = (__u16)((void *)ipv6 - data);
+        __u16 inner_off = (__u16)(trans_data - data);
+
+        /* Bogon policy as for IPv4: never-valid sources drop here, trusted
+         * private ones are exempt, and TCP and UDP decide after their reply
+         * check. The barriers keep the classification above the NDP test,
+         * which forks the verifier's state: placed below it, the classifier
+         * would be walked once per fork instead of once per parse path. */
+        __u32 bogon_filter = bogon_filter_bit();
+        __u32 martian_source = bogon_filter & martian_bit_v6(&ipv6->saddr);
+        __u32 bogon_source = bogon_filter & private_bogon_bit_v6(&ipv6->saddr);
+        barrier_var(martian_source);
+        barrier_var(bogon_source);
+
         bool ndp_control = false;
         if (nexthdr == IPPROTO_ICMPV6 &&
             l4_len >= sizeof(struct icmp6hdr) &&
@@ -684,23 +747,24 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
 
         /* NDP, including DAD (NS from ::), is link-local control traffic and
          * must be admitted before the public-source bogon policy. */
-        if (bogon_filter_active() && !ndp_control && is_bogon_v6(&ipv6->saddr)) {
-            count(CNT_BOGON_DROP);
-            { __u32 s[4], d[4];
-              __builtin_memcpy(s, &ipv6->saddr, 16);
-              __builtin_memcpy(d, &ipv6->daddr, 16);
-              emit_drop(ctx, nexthdr, CT_FAMILY_IPV6, s, d, 0, 0, (__u8)CNT_BOGON_DROP, bpf_ktime_get_ns()); }
-            return XDP_DROP;
+        if (!ndp_control) {
+            if (!martian_source) {
+                if (nexthdr == IPPROTO_TCP)
+                    return check_tcp_ipv6(ctx, ipv6, trans_data, data_end, l3_off, inner_off, l4_len, bogon_source);
+                if (nexthdr == IPPROTO_UDP)
+                    return check_udp_ipv6(ctx, ipv6, trans_data, data_end, l3_off, inner_off, l4_len, bogon_source);
+            }
+            if (martian_source || (bogon_source && !is_trusted_v6(&ipv6->saddr))) {
+                count(CNT_BOGON_DROP);
+                { __u32 s[4], d[4];
+                  __builtin_memcpy(s, &ipv6->saddr, 16);
+                  __builtin_memcpy(d, &ipv6->daddr, 16);
+                  emit_drop(ctx, nexthdr, CT_FAMILY_IPV6, s, d, 0, 0, (__u8)CNT_BOGON_DROP, bpf_ktime_get_ns()); }
+                return XDP_DROP;
+            }
         }
 
-        __u16 l3_off    = (__u16)((void *)ipv6 - data);
-        __u16 inner_off = (__u16)(trans_data - data);
-
         switch (nexthdr) {
-        case IPPROTO_TCP:
-            return check_tcp_ipv6(ctx, ipv6, trans_data, data_end, l3_off, inner_off, l4_len);
-        case IPPROTO_UDP:
-            return check_udp_ipv6(ctx, ipv6, trans_data, data_end, l3_off, inner_off, l4_len);
         case IPPROTO_ICMPV6: {
             // NDP (RS/RA/NS/NA/Redirect, types 133-137) must always pass —
             // dropping them breaks IPv6 neighbour discovery and routing.

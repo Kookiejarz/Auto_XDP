@@ -4,9 +4,19 @@
 # To apply changes immediately: axdp restart
 
 [firewall]
-# Drop packets with obviously invalid or reserved source addresses
-# (RFC1918, loopback, multicast, etc.). Disable only on private networks
-# where these source ranges are legitimately expected inbound.
+# Drop packets with invalid or reserved source addresses.
+# - Sources that are never valid on the wire (loopback, multicast, 0.0.0.0/8,
+#   240.0.0.0/4 and their IPv6 counterparts) are always dropped.
+# - Private and other reserved sources (RFC1918, CGNAT, link-local, IPv6
+#   unique-local) are dropped when they start a conversation. Replies to TCP
+#   and UDP connections this host opened itself still arrive, so a private
+#   resolver, metadata service or NTP server keeps working. With the XDP
+#   backend, ICMP replies and errors from such sources are still dropped.
+# - Sources listed in [trusted_ips] are exempt from the second rule, so a
+#   private management or VPC network can connect in without turning the
+#   filter off.
+# Disable it only where private source ranges are expected from sources you
+# cannot enumerate.
 bogon_filter = true
 
 [under_attack]
@@ -111,8 +121,12 @@ exclude_ports = []
 
 [trusted_ips]
 # Source IPs/CIDRs with elevated handling.
-# Trusted sources may bypass selected mitigation checks, but never authorize a
-# closed or ungranted destination port. The destination must already be allowed.
+# Trusted sources may bypass selected mitigation checks, including the bogon
+# filter above and all rate limits, but never authorize a closed or ungranted
+# destination port. The destination must already be allowed.
+# Trust applies on every interface and a source address can be forged: trust a
+# private range only if packets claiming it cannot reach this host from outside
+# (the upstream network filters them, or the range is yours alone).
 # Format: "CIDR" = "label"
 # "10.0.0.0/8"    = "internal network"
 # "203.0.113.5/32" = "monitoring host"

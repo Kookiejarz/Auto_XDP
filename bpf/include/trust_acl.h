@@ -1,41 +1,70 @@
 #pragma once
 #include "maps.h"
 
-static __always_inline bool bogon_filter_active(void)
+/* Bogon classification is deliberately branch-free. The verifier forks its
+ * state at every comparison, and the IPv6 dispatch is already walked once per
+ * VLAN depth and extension-header chain: a classifier written as a chain of
+ * early returns multiplies those walks, and a flag the verifier knows as a
+ * constant makes it walk each TCP/UDP handler once per value. These helpers
+ * return an unknown 0/1 scalar instead, so the only fork is at the one test
+ * that consumes it. */
+
+/* 1 unless the operator turned the bogon filter off; a missing runtime
+ * configuration leaves it on. XDP_CFG_FLAG_BOGON_DISABLED is bit 0. */
+static __always_inline __u32 bogon_filter_bit(void)
 {
     struct xdp_runtime_cfg *cfg = runtime_cfg();
-    return !cfg || !(cfg->cfg_flags & XDP_CFG_FLAG_BOGON_DISABLED);
+    __u32 flags = cfg ? cfg->cfg_flags : 0;
+    return ~flags & XDP_CFG_FLAG_BOGON_DISABLED;
 }
 
-static __always_inline bool is_bogon_v4(__be32 addr)
+_Static_assert(XDP_CFG_FLAG_BOGON_DISABLED == 1U, "bogon_filter_bit reads bit 0");
+
+/* Sources that can never be a legitimate peer on the wire (this network,
+ * loopback, multicast, reserved, IPv4-mapped). They are refused for every
+ * protocol; neither trust nor a conntrack entry can vouch for them. */
+static __always_inline __u32 martian_bit_v4(__be32 addr)
 {
     __u32 a = bpf_ntohl(addr);
-    __u8  o1 = a >> 24;
-    if (o1 == 0)                                    return true; // 0.0.0.0/8
-    if (o1 == 10)                                   return true; // 10.0.0.0/8
-    if (o1 == 127)                                  return true; // 127.0.0.0/8
-    if ((a & 0xFFC00000) == 0x64400000)             return true; // 100.64.0.0/10  CGNAT
-    if ((a & 0xFFFF0000) == 0xA9FE0000)             return true; // 169.254.0.0/16 link-local
-    if ((a & 0xFFF00000) == 0xAC100000)             return true; // 172.16.0.0/12
-    if ((a & 0xFFFF0000) == 0xC0A80000)             return true; // 192.168.0.0/16
-    if ((a & 0xF0000000) == 0xE0000000)             return true; // 224.0.0.0/4    multicast
-    if ((a & 0xF0000000) == 0xF0000000)             return true; // 240.0.0.0/4    reserved
-    return false;
+    __u64 hit = zero_top(a >> 24)                          // 0.0.0.0/8
+              | zero_top((a >> 24) ^ 127)                  // 127.0.0.0/8
+              | zero_top((a >> 29) ^ 7);                   // 224.0.0.0/3  multicast, reserved
+    return (__u32)(hit >> 63);
 }
 
-static __always_inline bool is_bogon_v6(const struct in6_addr *addr)
+/* Private and otherwise reserved sources: bogons unless the operator trusts
+ * them or conntrack shows this host opened the connection. Disjoint from the
+ * martian set; the two together are the full bogon list. */
+static __always_inline __u32 private_bogon_bit_v4(__be32 addr)
+{
+    __u32 a = bpf_ntohl(addr);
+    __u64 hit = zero_top((a >> 24) ^ 10)                   // 10.0.0.0/8
+              | zero_top((a & 0xFFC00000) ^ 0x64400000)    // 100.64.0.0/10  CGNAT
+              | zero_top((a & 0xFFFF0000) ^ 0xA9FE0000)    // 169.254.0.0/16 link-local
+              | zero_top((a & 0xFFF00000) ^ 0xAC100000)    // 172.16.0.0/12
+              | zero_top((a & 0xFFFF0000) ^ 0xC0A80000);   // 192.168.0.0/16
+    return (__u32)(hit >> 63);
+}
+
+static __always_inline __u32 martian_bit_v6(const struct in6_addr *addr)
 {
     __u32 w0 = bpf_ntohl(addr->in6_u.u6_addr32[0]);
     __u32 w1 = bpf_ntohl(addr->in6_u.u6_addr32[1]);
     __u32 w2 = bpf_ntohl(addr->in6_u.u6_addr32[2]);
     __u32 w3 = bpf_ntohl(addr->in6_u.u6_addr32[3]);
-    if (w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0)  return true; // ::/128       unspecified
-    if (w0 == 0 && w1 == 0 && w2 == 0 && w3 == 1)  return true; // ::1/128      loopback
-    if ((w0 & 0xFE000000) == 0xFC000000)            return true; // fc00::/7     unique-local
-    if ((w0 & 0xFFC00000) == 0xFE800000)            return true; // fe80::/10    link-local
-    if ((w0 & 0xFF000000) == 0xFF000000)            return true; // ff00::/8     multicast
-    if (w0 == 0 && w1 == 0 && w2 == 0x0000FFFF)    return true; // ::ffff:0:0/96 IPv4-mapped
-    return false;
+    __u64 low = zero_top(w0 | w1) &
+                (zero_top(w2 ^ 0x0000FFFF)                 // ::ffff:0:0/96 IPv4-mapped
+                 | zero_top(w2 | (w3 >> 1)));              // :: and ::1
+    __u64 hit = zero_top((w0 >> 24) ^ 0xFF) | low;         // ff00::/8      multicast
+    return (__u32)(hit >> 63);
+}
+
+static __always_inline __u32 private_bogon_bit_v6(const struct in6_addr *addr)
+{
+    __u32 w0 = bpf_ntohl(addr->in6_u.u6_addr32[0]);
+    __u64 hit = zero_top((w0 & 0xFE000000) ^ 0xFC000000)   // fc00::/7      unique-local
+              | zero_top((w0 & 0xFFC00000) ^ 0xFE800000);  // fe80::/10     link-local
+    return (__u32)(hit >> 63);
 }
 
 static __always_inline bool is_trusted_v4(__be32 saddr)

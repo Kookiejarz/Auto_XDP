@@ -889,6 +889,16 @@ def test_nft_scope_precedes_trust_and_limits_and_transaction_failure_retains_sta
     assert 'iifname != { "wg0" }' in rendered
     assert rendered.index("jump endpoint_admission") < rendered.index("ip saddr @trusted")
     assert "ct direction reply counter accept" in rendered
+    # Bogon sources may answer this host's own connections, and neighbour
+    # discovery passes, but neither reaches endpoint admission unfiltered.
+    filtered = backend._render_ruleset(replace(effective, bogon_filter_enabled=True), replace=True)
+    order = [filtered.index(rule) for rule in (
+        "nd-neighbor-solicit", "ip6 saddr @martian_v6 counter drop", "ip saddr @martian_v4 counter drop",
+        "ct direction reply counter accept", "ip saddr @bogon_v4 ip saddr != @trusted_v4 counter drop",
+        "ip6 saddr @bogon_v6 ip6 saddr != @trusted_v6 counter drop", "jump endpoint_admission")]
+    assert order == sorted(order)
+    # With endpoint admission, only the reply direction of an established flow is accepted.
+    assert "ct state established,related counter accept" not in filtered
     backend._policy_signature = None
     previous = AppliedState(tcp_ports={22}, evidence={"policy": "cached"})
     backend.get_applied_state = lambda: previous

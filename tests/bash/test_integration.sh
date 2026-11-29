@@ -1533,6 +1533,44 @@ test_acl() {
     _tcp_probe "$port" || { echo "ACL did not bypass mitigation on an exposed port"; return 1; }
 }
 
+_trusted_bogon_checks() {
+    local port="$1" key_hex="$2"
+    _tcp_probe "$port" && { echo "bogon source reached an authorized port"; return 1; }
+
+    # Trusting the source exempts it from the bogon policy...
+    bpftool map update pinned "$_PIN_DIR/trusted_ipv4" \
+        key hex $key_hex value hex 01 00 00 00 >/dev/null || return 1
+    _tcp_probe "$port" || { echo "trusted private source was dropped as a bogon"; return 1; }
+
+    # ...but trust still never opens a port that is not authorized.
+    _set_tcp_policy "$port" 0 || return 1
+    _tcp_probe "$port" && { echo "trusted source reached a closed port"; return 1; }
+    return 0
+}
+
+test_trusted_source_is_exempt_from_bogon_filter() {
+    local port=7711 key_hex status=0
+    key_hex="$(_u32le 32) $(_ip4be "$_NS_IP")"
+    _set_tcp_policy "$port" 1 || return 1
+    # Clear XDP_CFG_FLAG_BOGON_DISABLED: the RFC1918 veth source is a bogon again.
+    _set_runtime_cfg_flag 1 off || return 1
+    _trusted_bogon_checks "$port" "$key_hex" || status=1
+    bpftool map delete pinned "$_PIN_DIR/trusted_ipv4" key hex $key_hex >/dev/null 2>&1 || true
+    _set_runtime_cfg_flag 1 on || status=1
+    _set_tcp_policy "$port" 0 || status=1
+    return "$status"
+}
+
+test_bogon_filter_admits_replies_to_local_connections() {
+    local status=0
+    # Clear XDP_CFG_FLAG_BOGON_DISABLED: the RFC1918 veth peer is a bogon again.
+    _set_runtime_cfg_flag 1 off || return 1
+    PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_bogon_replies.py" \
+        xdp "$_PIN_DIR" "$_NS" "$_VETH" "$_VETH_IN" || status=1
+    _set_runtime_cfg_flag 1 on || status=1
+    return "$status"
+}
+
 test_rate_limit() {
     local port=7703 rate_max=2
 
@@ -1713,6 +1751,13 @@ PYEOF
     _tcp_probe 7707 "$_HOST_IP6" inet6 || { echo "nftables did not accept IPv6 SYN to allowed TCP port"; return 1; }
     _tcp_probe 7708 "$_HOST_IP6" inet6 && { echo "nftables did not drop IPv6 SYN to closed TCP port"; return 1; }
     return 0
+}
+
+test_nftables_bogon_policy() {
+    command -v nft >/dev/null 2>&1 || { echo "nft not found"; return 1; }
+    ip link set dev "$_VETH" xdpgeneric off 2>/dev/null || true
+    PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_bogon_replies.py" \
+        nftables "$_NS" "$_VETH" "$_VETH_IN" "$_HOST_IP" "$_NS_IP" "$_HOST_IP6"
 }
 
 test_syncookie_listener_handoff() (

@@ -51,6 +51,14 @@ struct vlan_hdr {
  * the previous byte) do not change what kind of segment a packet is. */
 #define TCP_CONTROL_FLAGS (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST | TCP_FLAG_FIN)
 
+/* Bit 63 of the result is set exactly when the 32-bit value is zero. A test
+ * built from this is one unknown scalar to the verifier, where a comparison
+ * chain forks its state once per comparison. */
+static __always_inline __u64 zero_top(__u32 x)
+{
+    return (__u64)x - 1;
+}
+
 /* A pure ACK carries no payload and, among the control bits, only ACK. ECN
  * clients set ECE/CWR/AE on ordinary ACKs, and a flood could set them or
  * PSH/URG at will, so none of those may move a packet off the ACK checks. */

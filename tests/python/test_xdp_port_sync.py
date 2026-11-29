@@ -1,4 +1,5 @@
 import copy
+import ipaddress
 import json
 import socket
 import struct
@@ -1555,7 +1556,32 @@ class RateMapEntriesPolicyTests(unittest.TestCase):
         script = run_nft.call_args.kwargs["input_text"]
         self.assertTrue(script.startswith("add table inet auto_xdp\ndelete table inet auto_xdp\ntable inet auto_xdp"))
         self.assertIn("elements = { 22, 443 }", script)
-        self.assertIn("ip saddr @bogon_v4 counter drop", script)
+        # Never-valid sources drop before anything can accept them, with no
+        # trust exemption. Private sources drop after the one rule that admits
+        # replies to this host's own connections, unless trusted; everything
+        # that could admit an unsolicited packet comes later.
+        bogon_v4 = "ip saddr @bogon_v4 ip saddr != @trusted_v4 counter drop"
+        bogon_v6 = "ip6 saddr @bogon_v6 ip6 saddr != @trusted_v6 counter drop"
+        reply = "ct state established,related ct direction reply counter accept"
+        established = "ct state established,related counter accept"
+        ndp = ("meta l4proto ipv6-icmp icmpv6 type { nd-router-solicit, nd-router-advert, "
+               "nd-neighbor-solicit, nd-neighbor-advert } counter accept")
+        self.assertNotIn("@bogon_v4 counter drop", script)
+        self.assertNotIn("@bogon_v6 counter drop", script)
+        self.assertNotIn("nd-redirect", script)
+        order = [script.index(rule) for rule in (
+            ndp, "ip6 saddr @martian_v6 counter drop", "ip saddr @martian_v4 counter drop",
+            "ct state invalid counter drop", reply, bogon_v4, bogon_v6, established, "ip saddr @trusted_v4")]
+        self.assertEqual(order, sorted(order), script)
+        accepts = [line.strip() for line in script[:script.index(bogon_v6)].splitlines()
+                   if line.rstrip().endswith("accept")]
+        self.assertEqual(accepts, ['iifname "lo" counter accept', ndp, reply])
+        # The two classes never overlap, so a trusted entry cannot reach a martian.
+        for family, martian, private in ((4, nftables_mod._MARTIAN_V4, nftables_mod._BOGON_V4),
+                                         (6, nftables_mod._MARTIAN_V6, nftables_mod._BOGON_V6)):
+            networks = [ipaddress.ip_network(item) for item in (*martian, *private)]
+            self.assertTrue(all(net.version == family for net in networks))
+            self.assertFalse([(a, b) for a in networks for b in networks if a is not b and a.overlaps(b)])
         self.assertIn("ip saddr 203.0.113.0/24 tcp flags", script)
         self.assertIn("meter ts4_22", script)
         self.assertIn("meter tp4_443", script)

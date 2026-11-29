@@ -26,24 +26,32 @@ from auto_xdp.state import (AppliedState, BackendProjection, DesiredState, Obser
 log = logging.getLogger(__name__)
 
 _NFT_SCHEMA_MARKER = "policy_schema_v2"
-_BOGON_V4 = (
+# The bogon filter treats two kinds of source differently (bpf/include/trust_acl.h
+# holds the XDP copy). Martian sources can never be a legitimate peer on the
+# wire and are always dropped. Private and otherwise reserved sources are
+# dropped only when they start a conversation, unless the operator trusts them.
+_MARTIAN_V4 = (
     "0.0.0.0/8",
-    "10.0.0.0/8",
-    "100.64.0.0/10",
     "127.0.0.0/8",
-    "169.254.0.0/16",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
     "224.0.0.0/4",
     "240.0.0.0/4",
 )
-_BOGON_V6 = (
+_BOGON_V4 = (
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+)
+_MARTIAN_V6 = (
     "::/128",
     "::1/128",
     "::ffff:0:0/96",
+    "ff00::/8",
+)
+_BOGON_V6 = (
     "fc00::/7",
     "fe80::/10",
-    "ff00::/8",
 )
 
 
@@ -348,8 +356,10 @@ class NftablesBackend(PortBackend):
             _set_block(desired.config.NFT_TRUSTED_SET6, "ipv6_addr", trusted_v6, interval=True),
         ]
         if has_v4 and desired.bogon_filter_enabled:
+            blocks.append(_set_block("martian_v4", "ipv4_addr", list(_MARTIAN_V4), interval=True))
             blocks.append(_set_block("bogon_v4", "ipv4_addr", list(_BOGON_V4), interval=True))
         if has_v6 and desired.bogon_filter_enabled:
+            blocks.append(_set_block("martian_v6", "ipv6_addr", list(_MARTIAN_V6), interval=True))
             blocks.append(_set_block("bogon_v6", "ipv6_addr", list(_BOGON_V6), interval=True))
         rules = [
             "        iifname \"lo\" counter accept",
@@ -358,11 +368,17 @@ class NftablesBackend(PortBackend):
             rules.append("        ip frag-off & 0x3fff != 0 counter drop")
         if has_v6:
             rules.append("        exthdr frag exists counter drop")
-        if has_v4 and desired.bogon_filter_enabled:
-            rules.append("        ip saddr @bogon_v4 counter drop")
+        # Sources that are never valid on the wire drop first: neither trust
+        # nor a conntrack entry can vouch for them. IPv6 neighbour discovery
+        # uses the unspecified and link-local sources by design, so it is
+        # admitted ahead of the whole bogon policy, as the XDP path does.
+        # (Redirects stay with the conntrack rules below, which refuse them.)
         if has_v6 and desired.bogon_filter_enabled:
-            rules.append("        ip6 saddr @bogon_v6 counter drop")
-
+            rules.append("        meta l4proto ipv6-icmp icmpv6 type { nd-router-solicit, nd-router-advert, "
+                         "nd-neighbor-solicit, nd-neighbor-advert } counter accept")
+            rules.append("        ip6 saddr @martian_v6 counter drop")
+        if has_v4 and desired.bogon_filter_enabled:
+            rules.append("        ip saddr @martian_v4 counter drop")
         rules.extend(
             [
                 "        tcp sport 0 counter drop",
@@ -376,10 +392,24 @@ class NftablesBackend(PortBackend):
                 "        udp dport 0 counter drop",
                 "        udp length < 8 counter drop",
                 "        ct state invalid counter drop",
-                "        ct state established,related ct direction reply counter accept" if desired.endpoint_policy_enabled
-                else "        ct state established,related counter accept",
+                # Replies to connections this host opened itself.
+                "        ct state established,related ct direction reply counter accept",
             ]
         )
+
+        # Private and reserved sources are refused when they start a
+        # conversation. The rule follows the reply rule above, so answers
+        # from a private resolver, metadata service or NTP server still
+        # arrive, and trusted sources are exempt. conntrack recognises ICMP
+        # replies and related errors too; the XDP path admits only TCP and
+        # UDP replies from such sources.
+        if has_v4 and desired.bogon_filter_enabled:
+            rules.append(f"        ip saddr @bogon_v4 ip saddr != @{desired.config.NFT_TRUSTED_SET4} counter drop")
+        if has_v6 and desired.bogon_filter_enabled:
+            rules.append(f"        ip6 saddr @bogon_v6 ip6 saddr != @{desired.config.NFT_TRUSTED_SET6} counter drop")
+        if not desired.endpoint_policy_enabled:
+            # Without endpoint admission, established inbound flows continue here.
+            rules.append("        ct state established,related counter accept")
 
         if desired.endpoint_policy_enabled:
             rules.append("        jump endpoint_admission")
