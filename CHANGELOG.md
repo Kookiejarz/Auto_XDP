@@ -29,6 +29,10 @@ All notable changes to this project are documented in this file.
   on the wire (loopback, multicast, reserved).
 - The nftables backend no longer drops IPv6 neighbour discovery from
   link-local or unspecified sources while the bogon filter is on.
+- The nftables backend works again with a single-family table
+  (`[nftables] family = "ip"` or `"ip6"`). Its endpoint rules carried a family
+  selector that nft accepts only in an `inet` table, so every policy update
+  was refused.
 
 ### Changed
 - Sources listed in `[trusted_ips]` are exempt from the bogon filter in both

@@ -1760,6 +1760,14 @@ test_nftables_bogon_policy() {
         nftables "$_NS" "$_VETH" "$_VETH_IN" "$_HOST_IP" "$_NS_IP" "$_HOST_IP6"
 }
 
+test_nftables_single_family_tables() {
+    command -v nft >/dev/null 2>&1 || { echo "nft not found"; return 1; }
+    ip link set dev "$_VETH" xdpgeneric off 2>/dev/null || true
+    nft delete table inet axdp_integ 2>/dev/null || true
+    PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_nftables_families.py" \
+        "$_NS" "$_HOST_IP" "$_HOST_IP6"
+}
+
 test_syncookie_listener_handoff() (
     [[ $_SYNCOOKIE_LEVEL2 -eq 1 ]] || {
         echo "SKIP: kernel lacks bpf_sk_assign_tcp_reqsk"

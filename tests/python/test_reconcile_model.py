@@ -908,6 +908,31 @@ def test_nft_scope_precedes_trust_and_limits_and_transaction_failure_retains_sta
     assert result.unconfirmed and not result.closed_endpoints
 
 
+@pytest.mark.parametrize("family, address, other", [
+    ("ip", "198.51.100.10", "2001:db8::10"), ("ip6", "2001:db8::10", "198.51.100.10")])
+def test_nft_single_family_table_omits_the_family_selector(family, address, other):
+    mine, foreign, wildcard = (("tcp", address, 8080, "public"), ("tcp", other, 8080, "public"),
+                               ("udp", "*", 53, "public"))
+    desired = target({mine: EndpointPolicy(True, "grant"), foreign: EndpointPolicy(True, "grant"),
+                      wildcard: EndpointPolicy(True, "grant")}, NFT_FAMILY=family)
+    backend = NftablesBackend.__new__(NftablesBackend)
+    backend._config = desired.config
+    backend._policy_signature = None
+    backend.get_applied_state = lambda: AppliedState()
+    backend._remember_desired = lambda projection: None
+    with mock.patch.object(backend, "_install_ruleset") as install:
+        result = backend.apply_reconcile_plan(compute_reconcile_plan(desired, AppliedState()), False, desired)
+    rendered = backend._render_ruleset(install.call_args.args[0], replace=True)
+    # nft refuses `meta nfproto` outside an inet table; the table is the family.
+    assert "meta nfproto" not in rendered
+    keyword = "ip" if family == "ip" else "ip6"
+    assert f"        {keyword} daddr {address} tcp dport 8080 counter return" in rendered
+    assert other not in rendered
+    assert mine not in result.blocked_endpoints and not result.failures
+    assert result.blocked_endpoints[foreign] == "endpoint address family is outside the nftables table"
+    assert result.blocked_endpoints[wildcard] == "wildcard endpoint requires both nftables address families"
+
+
 def test_revocation_failure_preserves_protection_and_is_not_reported_closed():
     backend = xdp_backend()
     desired = target({KEY: EndpointPolicy(True, "grant", instance_id="new")})

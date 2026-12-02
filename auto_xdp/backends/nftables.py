@@ -335,7 +335,11 @@ class NftablesBackend(PortBackend):
             for family in families:
                 if family == 4 and desired.config.NFT_FAMILY == "ip6" or family == 6 and desired.config.NFT_FAMILY == "ip":
                     continue
-                match = " ".join(matches + [f"meta nfproto ipv{family}"])
+                # An inet table carries both families and must name the one a
+                # rule is for. A single-family table already is that family,
+                # and nft rejects `meta nfproto` there.
+                selector = [f"meta nfproto ipv{family}"] if desired.config.NFT_FAMILY == "inet" else []
+                match = " ".join(matches + selector)
                 if address:
                     match += f" {'ip' if family == 4 else 'ip6'} daddr {address}"
                 match += f" {key[0]} dport {key[2]}"
