@@ -33,6 +33,16 @@ All notable changes to this project are documented in this file.
   (`[nftables] family = "ip"` or `"ip6"`). Its endpoint rules carried a family
   selector that nft accepts only in an `inet` table, so every policy update
   was refused.
+- The sync daemon no longer wakes itself up. Processes it starts for a policy
+  update (`podman ps`, `docker ps`, `nft`, `bpftool`) and the `modprobe`
+  helpers the kernel ran for absent zone interfaces such as `tailscale0`/`wg0`
+  used to count as service changes, so an idle host updated its policy about
+  every 0.65 seconds and kept roughly a quarter of a CPU core busy. Services
+  that start or stop are still picked up immediately.
+- The daemon's process-event socket has an 8 MiB receive buffer instead of the
+  208 KiB default, so a burst of short-lived processes no longer overflows it
+  ("No buffer space available; reconnecting proc connector"), which cost five
+  seconds without process events and two extra policy updates each time.
 
 ### Changed
 - Sources listed in `[trusted_ips]` are exempt from the bogon filter in both

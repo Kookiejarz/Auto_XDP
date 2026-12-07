@@ -83,13 +83,14 @@ def test_failed_relay_connect_closes_the_socket(monkeypatch):
 
 def test_proc_storm_yields_and_overflow_is_reported(monkeypatch):
     sock = mock.Mock()
-    sock.recv.return_value = make_proc_event_message(proc_events._PROC_EVENT_EXEC)
+    sock.recv.return_value = make_proc_event_message(proc_events._PROC_EVENT_EXEC, 4242, 4242)
     monkeypatch.setattr(proc_events.select, "select", lambda *args: ([sock], [], []))
-    assert proc_events.drain_proc_events(sock)
+    connector = proc_events.ProcConnector(sock, proc_events.ProcessOrigins(1000))
+    assert connector.drain()
     assert 0 < sock.recv.call_count < 32
     sock.recv.side_effect = OSError(errno.ENOBUFS, "lost netlink messages")
     with pytest.raises(OSError) as exc:
-        proc_events.drain_proc_events(sock)
+        connector.drain()
     assert exc.value.errno == errno.ENOBUFS
 
 

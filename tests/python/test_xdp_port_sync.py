@@ -260,8 +260,9 @@ class FakeRateOuterMap:
         self.closed = True
 
 
-def make_proc_event_message(what: int) -> bytes:
-    payload = struct.pack("I", what)
+def make_proc_event_message(what: int, *ids: int) -> bytes:
+    """One connector datagram: struct proc_event with the IDs its kind carries."""
+    payload = struct.pack("=IIQ", what, 0, 0) + struct.pack(f"={len(ids)}i", *ids)
     cn = struct.pack("IIIIHH", proc_events_mod._CN_IDX_PROC, 1, 0, 0, len(payload), 0) + payload
     msg_len = proc_events_mod._NLMSG_HDRLEN + len(cn)
     hdr = struct.pack("IHHII", msg_len, proc_events_mod._NLMSG_MIN_TYPE, 0, 0, 0)
@@ -1733,17 +1734,19 @@ class RateMapEntriesPolicyTests(unittest.TestCase):
         )
 
     def test_drain_proc_events_detects_exec_and_exit_notifications(self):
-        payload = make_proc_event_message(proc_events_mod._PROC_EVENT_EXEC)
+        for what in (proc_events_mod._PROC_EVENT_EXEC, proc_events_mod._PROC_EVENT_EXIT):
+            payload = make_proc_event_message(what, 4242, 4242)
 
-        class FakeSocket:
-            def recv(self, size):
-                return payload
+            class FakeSocket:
+                def recv(self, size):
+                    return payload
 
-        fake_sock = FakeSocket()
-        with mock.patch.object(proc_events_mod.select, "select", side_effect=[([fake_sock], [], []), ([], [], [])]):
-            triggered = proc_events_mod.drain_proc_events(fake_sock)
+            fake_sock = FakeSocket()
+            connector = proc_events_mod.ProcConnector(fake_sock, proc_events_mod.ProcessOrigins(1000))
+            with mock.patch.object(proc_events_mod.select, "select", side_effect=[([fake_sock], [], []), ([], [], [])]):
+                triggered = connector.drain()
 
-        self.assertTrue(triggered)
+            self.assertTrue(triggered)
 
     def test_main_runs_one_sync_and_closes_backend(self):
         backend = mock.MagicMock()

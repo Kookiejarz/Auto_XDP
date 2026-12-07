@@ -10,7 +10,7 @@ import socket
 import threading
 import time
 
-from auto_xdp.discovery.proc_events import drain_proc_events, open_proc_connector
+from auto_xdp.discovery.proc_events import open_proc_connector
 from auto_xdp.telemetry.relay_client import MAX_MESSAGE_BYTES, MAX_READS_PER_POLL
 
 log = logging.getLogger(__name__)
@@ -161,7 +161,7 @@ class NotificationReceiver:
 
                 if nl is not None and nl in ready:
                     try:
-                        if drain_proc_events(nl):
+                        if nl.drain():
                             self._notify(immediate=False)
                     except OSError as exc:
                         log.warning("Netlink event error (%s); reconnecting proc connector.", exc)
