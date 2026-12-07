@@ -6,7 +6,6 @@ import errno
 import json
 import os
 import shutil
-import socket
 import struct
 import subprocess
 from pathlib import Path
@@ -16,6 +15,7 @@ from auto_xdp.bpf.syscall import (
     BPF_MAP_LOOKUP_BATCH, BPF_MAP_LOOKUP_ELEM,
     bpf, map_max_entries, map_value_size, obj_get,
 )
+from auto_xdp.discovery import links
 from auto_xdp.discovery.listeners import _build_systemd_socket_map
 from auto_xdp.bpf.maps import BpfZonePortMap
 
@@ -121,7 +121,9 @@ def read_xdp_ports(
     if not interfaces:
         return tcp_ports, udp_ports
     try:
-        indices = {socket.if_nametoindex(name) for name in interfaces}
+        # Not if_nametoindex(): for a name that is no interface the kernel
+        # runs modprobe twice, and this is asked again on every refresh.
+        indices = {links.link_index(name) for name in interfaces}
     except OSError as exc:
         raise RuntimeError(f"Cannot resolve selected interface: {exc}") from exc
     tcp_zone = _read_zone_ports(Path(bpf_pin_dir) / "tcp_zone_whitelist", "=IIQQ")

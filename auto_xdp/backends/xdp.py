@@ -1,7 +1,7 @@
 """XDP/BPF backend — syncs port whitelist and rate-limit maps directly."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import errno
 import hashlib
@@ -16,8 +16,9 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
-from typing import Collection, Mapping
+from typing import Collection, Iterator, Mapping
 
 from auto_xdp import config as cfg
 from auto_xdp.admin import handlers as handler_admin
@@ -51,6 +52,7 @@ from auto_xdp.bpf.maps import (
     XDP_CFG_FLAG_ICMP_REPLY,
 )
 from auto_xdp.policy import derived_syncookie_port_rate, rate_map_entries_v6
+from auto_xdp.discovery import links
 from auto_xdp.discovery.services import service_name
 from auto_xdp.state import (AppliedState, BackendProjection, DesiredState, ObservedState, ReconcilePlan,
                             ApplyResult, ApplyFailure, ApplyOperation, EndpointKey,
@@ -117,6 +119,101 @@ def _legacy_syncookie_policy(policy: EndpointPolicy) -> EndpointPolicy:
     if policy.syncookie_rate == derived_syncookie_port_rate(policy.syn_rate):
         return replace(policy, syncookie_rate=policy.syn_rate)
     return policy
+
+
+class _InterfaceLookups:
+    """Interface lookups, each made at most once while this object is in use.
+
+    The backend asks for the same few zone interfaces once per port and per
+    endpoint. Names are resolved one by one rather than from one
+    if_nameindex() listing because only a lookup by name accepts alternative
+    interface names. A failed lookup is kept as a failure, never as absence:
+    only the listing confirms that an interface is really gone. The listing
+    is taken with the first lookup that fails, so both describe one instant.
+    """
+
+    def __init__(self) -> None:
+        self._indexes: dict[str, int | None] = {}
+        self._errors: dict[str, OSError] = {}
+        self._listing: list[tuple[int, str]] | OSError | None = None
+        self._names: frozenset[str] = frozenset()
+        self._warned: set[str] = set()
+
+    def index(self, name: str) -> int | None:
+        """The interface index, or None when the lookup failed for any reason."""
+        try:
+            return self._indexes[name]
+        except KeyError:
+            pass
+        index: int | None = None
+        try:
+            index = links.link_index(name)
+        except OSError as exc:
+            self._errors[name] = exc
+            # Listed any later, an interface that came up in between would
+            # pass for a present one whose lookup fails, and block its grants.
+            try:
+                self.listing()
+            except OSError:
+                pass  # present() raises it for whoever needs the answer
+        self._indexes[name] = index
+        return index
+
+    def error(self, name: str) -> OSError:
+        """Why index(name) returned None."""
+        return self._errors[name].with_traceback(None)
+
+    def listing(self) -> list[tuple[int, str]]:
+        """Index and primary name of every present interface; OSError if unknown."""
+        if self._listing is None:
+            try:
+                self._listing = socket.if_nameindex()
+            except OSError as exc:
+                self._listing = exc
+            else:
+                self._names = frozenset(name for _, name in self._listing)
+        if isinstance(self._listing, OSError):
+            raise self._listing.with_traceback(None)
+        return self._listing
+
+    def present(self, name: str) -> bool:
+        """Whether the listing has this name; OSError if that cannot be told."""
+        self.listing()
+        return name in self._names
+
+    def warn_missing(self, name: str) -> None:
+        if name not in self._warned:
+            self._warned.add(name)
+            log.warning("Configured zone interface does not exist: %s", name)
+
+
+# Per thread, so concurrent backend calls can never see each other's lookups.
+_INTERFACE_ROUNDS = threading.local()
+
+
+@contextmanager
+def _interface_round(*, fresh: bool = False) -> Iterator[_InterfaceLookups]:
+    """Share interface lookups among the backend calls made inside this block.
+
+    Interfaces come and go and their indexes are reused, so the lookups are
+    dropped when the block that created them exits and never reach a later
+    round. A nested block joins the open one unless it asks for a fresh view.
+    """
+    stack: list[_InterfaceLookups] = _INTERFACE_ROUNDS.__dict__.setdefault("stack", [])
+    if stack and not fresh:
+        yield stack[-1]
+        return
+    stack.append(_InterfaceLookups())
+    try:
+        yield stack[-1]
+    finally:
+        stack.pop()
+
+
+def _interfaces() -> _InterfaceLookups:
+    """The open round's lookups; outside a round they last only for the caller."""
+    stack = getattr(_INTERFACE_ROUNDS, "stack", None)
+    return stack[-1] if stack else _InterfaceLookups()
 
 
 class XdpBackend(PortBackend):
@@ -334,23 +431,22 @@ class XdpBackend(PortBackend):
 
     def _desired_udp_zone_values(self, desired: BackendProjection) -> dict[tuple[int, int], int]:
         values: dict[tuple[int, int], int] = {}
+        ifaces = _interfaces()
         for zone, ports in desired.zone_udp_ports.items():
             for interface in desired.config.ZONES.get(zone, {}).get("interfaces", []):
                 if interface == "*":
                     continue
-                try:
-                    ifindex = socket.if_nametoindex(interface)
-                except OSError:
-                    log.warning("Configured zone interface does not exist: %s", interface)
+                ifindex = ifaces.index(interface)
+                if ifindex is None:
+                    ifaces.warn_missing(interface)
                     continue
                 values.update(((ifindex, port), 1) for port in ports)
         for zone, spec in desired.config.ZONES.items():
             for interface in spec.get("interfaces", []):
                 if interface == "*":
                     continue
-                try:
-                    ifindex = socket.if_nametoindex(interface)
-                except OSError:
+                ifindex = ifaces.index(interface)
+                if ifindex is None:
                     continue
                 for port in desired.udp_ports:
                     values.setdefault((ifindex, port), 0)
@@ -463,14 +559,14 @@ class XdpBackend(PortBackend):
             for port in desired.tcp_ports
         }
         zone_values: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+        ifaces = _interfaces()
         for zone, ports in desired.zone_tcp_ports.items():
             for interface in desired.config.ZONES.get(zone, {}).get("interfaces", []):
                 if interface == "*":
                     continue
-                try:
-                    ifindex = socket.if_nametoindex(interface)
-                except OSError:
-                    log.warning("Configured zone interface does not exist: %s", interface)
+                ifindex = ifaces.index(interface)
+                if ifindex is None:
+                    ifaces.warn_missing(interface)
                     continue
                 for port in ports:
                     zone_values[(ifindex, port)] = self._tcp_endpoint_value(
@@ -480,9 +576,8 @@ class XdpBackend(PortBackend):
             for interface in spec.get("interfaces", []):
                 if interface == "*":
                     continue
-                try:
-                    ifindex = socket.if_nametoindex(interface)
-                except OSError:
+                ifindex = ifaces.index(interface)
+                if ifindex is None:
                     continue
                 for port in desired.tcp_ports:
                     zone_values.setdefault((ifindex, port), (0, 0, 0, 0))
@@ -490,16 +585,16 @@ class XdpBackend(PortBackend):
 
     def _zone_state(self, zone_map: BpfZonePortMap) -> dict[str, set[int]]:
         active = zone_map.active_entries()
+        ifaces = _interfaces()
         result: dict[str, set[int]] = {}
         for zone, spec in self.config.ZONES.items():
             indices = set()
             for interface in spec.get("interfaces", []):
                 if interface == "*":
                     continue
-                try:
-                    indices.add(socket.if_nametoindex(interface))
-                except OSError:
-                    continue
+                ifindex = ifaces.index(interface)
+                if ifindex is not None:
+                    indices.add(ifindex)
             ports = {port for ifindex, port in active if ifindex in indices}
             if ports:
                 result[zone] = ports
@@ -926,13 +1021,16 @@ class XdpBackend(PortBackend):
             self._risk_maps.close()
 
     def get_applied_state(self) -> AppliedState:
+        with _interface_round():
+            zone_tcp_ports = self._zone_state(self.tcp_zone_map) if hasattr(self, "tcp_zone_map") else {}
+            zone_udp_ports = self._zone_state(self.udp_zone_map) if hasattr(self, "udp_zone_map") else {}
         return AppliedState(
             endpoint_policies=dict(getattr(self, "_endpoint_cache", {})),
             evidence={"endpoint_policies": "cached", "maps": "cached"},
             tcp_ports=self.tcp_map.active_ports(),
             udp_ports=self.udp_map.active_ports(),
-            zone_tcp_ports=self._zone_state(self.tcp_zone_map) if hasattr(self, "tcp_zone_map") else {},
-            zone_udp_ports=self._zone_state(self.udp_zone_map) if hasattr(self, "udp_zone_map") else {},
+            zone_tcp_ports=zone_tcp_ports,
+            zone_udp_ports=zone_udp_ports,
             sctp_ports=self.sctp_map.active_ports() if self.sctp_map is not None else set(),
             trusted_cidrs=self.trusted_map.active_keys(),
             tcp_syn_rate_limits=self.syn_rate_map.active() if self.syn_rate_map is not None else {},
@@ -1040,6 +1138,7 @@ class XdpBackend(PortBackend):
             groups |= {(proto, port) for port in wanted.keys() | current.keys()
                        if (wanted.get(port) or "off") != (current.get(port) or "off")}
         # A port granted on named zone interfaces is admitted by its zone entries.
+        ifaces = _interfaces()
         for proto, zone_ports, name in ((6, desired.zone_tcp_ports, "tcp_zone_map"),
                                         (17, desired.zone_udp_ports, "udp_zone_map")):
             zone_map = getattr(self, name, None)
@@ -1049,9 +1148,8 @@ class XdpBackend(PortBackend):
                 for interface in desired.config.ZONES.get(zone, {}).get("interfaces", ()):
                     if interface == "*":
                         continue
-                    try:
-                        ifindex = socket.if_nametoindex(interface)
-                    except OSError:
+                    ifindex = ifaces.index(interface)
+                    if ifindex is None:
                         continue  # absent interface: the grant is deferred, not admitted
                     for port in ports:
                         value = zone_map.value(ifindex, port)
@@ -1103,18 +1201,16 @@ class XdpBackend(PortBackend):
     def _scope_indexes(interfaces: tuple[str, ...]) -> list[int]:
         if not interfaces:
             return [0]
+        ifaces = _interfaces()
         indexes = []
-        present = None
         for name in interfaces:
-            try:
-                indexes.append(socket.if_nametoindex(name))
-            except OSError:
-                # Only a confirmed absence is deferred. Lookup/enumeration
-                # failures on a present interface must still fail closed.
-                if present is None:
-                    present = {name for _, name in socket.if_nameindex()}
-                if name in present:
-                    raise
+            index = ifaces.index(name)
+            if index is not None:
+                indexes.append(index)
+            # Only a confirmed absence is deferred. Lookup/enumeration
+            # failures on a present interface must still fail closed.
+            elif ifaces.present(name):
+                raise ifaces.error(name)
         return indexes
 
     def _scope_values(self, desired: DesiredState) -> tuple[
@@ -1123,6 +1219,7 @@ class XdpBackend(PortBackend):
         values: dict[bytes, int] = {}
         blocked: dict[EndpointKey, str] = {}
         deferred: dict[EndpointKey, str] = {}
+        ifaces = _interfaces()
         for key, policy in desired.endpoint_policies.items():
             try:
                 interfaces, families, address = endpoint_scope(key, desired.config)
@@ -1151,9 +1248,8 @@ class XdpBackend(PortBackend):
                 for interface in spec.get("interfaces", ()):
                     if interface == "*":
                         continue
-                    try:
-                        ifindex = socket.if_nametoindex(interface)
-                    except OSError:
+                    ifindex = ifaces.index(interface)
+                    if ifindex is None:
                         continue
                     deny = struct.pack("=IHBB16s", ifindex, port, proto, family, bytes(16))
                     values.setdefault(deny, 0)
@@ -1173,7 +1269,7 @@ class XdpBackend(PortBackend):
         indexes = None
         if interfaces:
             try:
-                indexes = {index for index, name in socket.if_nameindex() if name in interfaces}
+                indexes = {index for index, name in _interfaces().listing() if name in interfaces}
             except OSError:
                 return False
             if not indexes:
@@ -1536,6 +1632,17 @@ class XdpBackend(PortBackend):
         dry_run: bool,
         observed_state: ObservedState | None = None,
     ) -> ApplyResult:
+        # Every stage plans from one set of interface lookups. Whatever keeps
+        # or confirms an admission afterwards resolves the interfaces again.
+        with _interface_round():
+            return self._reconcile(desired_state, dry_run, observed_state)
+
+    def _reconcile(
+        self,
+        desired_state: DesiredState,
+        dry_run: bool,
+        observed_state: ObservedState | None,
+    ) -> ApplyResult:
         original = desired_state
         result = ApplyResult(dry_run=dry_run)
         self._apply_result = result
@@ -1760,8 +1867,11 @@ class XdpBackend(PortBackend):
         # ports this round touched.
         retained: set[tuple[int, int]] = set()
         if result.failures and "revoke" in completed and scope_map is not None:
-            retained = self._retained_groups(
-                projection, scope_map, scope_values, changed_groups, result.blocked_endpoints)
+            # Keeping an admission is a confirmation too: an interface that
+            # appeared during the round must unsettle its zone ports.
+            with _interface_round(fresh=True):
+                retained = self._retained_groups(
+                    projection, scope_map, scope_values, changed_groups, result.blocked_endpoints)
         return self._finish_apply(original, projection, result, dry_run, scope_map, retained)
 
     def _finish_apply(
@@ -1806,6 +1916,26 @@ class XdpBackend(PortBackend):
                 except (OSError, RuntimeError) as exc:
                     result.applied.evidence[name] = "unknown"
                     result.unconfirmed[name] = str(exc)
+        # An interface that appeared while this round was applied has no deny
+        # shadow or zone entry yet. Confirmation therefore never reuses the
+        # lookups the apply was planned with: it resolves the interfaces once
+        # more, after the readback. One that comes up later still is seen by
+        # the next round.
+        with _interface_round(fresh=True):
+            self._confirm_applied(desired_state, result, dry_run, scope_map)
+        if result.failures and not dry_run:
+            log.warning("%d XDP operation(s) failed this reconcile; kernel state may lag desired state.",
+                        len(result.failures))
+        self.last_apply_result = result
+        self._apply_result = None
+        return result
+
+    def _confirm_applied(
+        self, desired_state: BackendProjection, result: ApplyResult, dry_run: bool,
+        scope_map: BpfEndpointScopeMap | None,
+    ) -> None:
+        """Record what the kernel readback proves about each endpoint's admission."""
+        assert result.applied is not None
         evidence = dict(result.applied.evidence)
         result.applied = self.get_applied_state()
         result.applied.evidence.update(evidence)
@@ -1866,12 +1996,6 @@ class XdpBackend(PortBackend):
                     result.closed_endpoints.add(key)
                 if result.applied.endpoint_admission[key] == "unknown":
                     result.unconfirmed[str(key)] = "endpoint admission could not be confirmed"
-        if result.failures and not dry_run:
-            log.warning("%d XDP operation(s) failed this reconcile; kernel state may lag desired state.",
-                        len(result.failures))
-        self.last_apply_result = result
-        self._apply_result = None
-        return result
 
     def _apply_acl_delta(self, plan: ReconcilePlan, dry_run: bool) -> None:
         if self.acl_maps is None:

@@ -33,12 +33,20 @@ All notable changes to this project are documented in this file.
   (`[nftables] family = "ip"` or `"ip6"`). Its endpoint rules carried a family
   selector that nft accepts only in an `inet` table, so every policy update
   was refused.
+- The XDP backend looks up each zone interface once per policy update instead
+  of once per port and endpoint. With the default `tailscale0`/`wg0` zone
+  interfaces absent, an update on a host with many services no longer takes
+  seconds or starts thousands of `modprobe` helpers, and "Configured zone
+  interface does not exist" is logged once per update.
 - The sync daemon no longer wakes itself up. Processes it starts for a policy
   update (`podman ps`, `docker ps`, `nft`, `bpftool`) and the `modprobe`
   helpers the kernel ran for absent zone interfaces such as `tailscale0`/`wg0`
   used to count as service changes, so an idle host updated its policy about
   every 0.65 seconds and kept roughly a quarter of a CPU core busy. Services
   that start or stop are still picked up immediately.
+- Zone interfaces that do not exist are looked up without making the kernel run
+  `modprobe` at all, and so is the interface given to `axdp ports` and the
+  other port listings.
 - The daemon's process-event socket has an 8 MiB receive buffer instead of the
   208 KiB default, so a burst of short-lived processes no longer overflows it
   ("No buffer space available; reconnecting proc connector"), which cost five
