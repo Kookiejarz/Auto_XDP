@@ -99,6 +99,9 @@ class BpfFdMap(BpfBaseMap):
 
 
 class BpfArrayMap(CacheVerifyMixin, BpfFdMap):
+    # Slots compared at once when the whole array is read back.
+    _READ_RUN = 256
+
     def __init__(self, path: str, value_format: str = "=I", active_index: int = 0) -> None:
         super().__init__(path)
         self._max_entries: int = map_max_entries(self.fd)
@@ -173,10 +176,21 @@ class BpfArrayMap(CacheVerifyMixin, BpfFdMap):
                 return result
             # ENOENT: end of map; kernel has written the fetched count back to attr.
         fetched = struct.unpack_from("=I", attr, 32)[0]
-        for i in range(fetched):
-            value = struct.unpack_from(self._value_format, vals_buf, i * self._value_size)
-            if self._is_active(value):
-                result[struct.unpack_from("=I", keys_buf, i * 4)[0]] = value
+        # A port array has a slot for every port and a handful in use. Every
+        # reconcile reads all of its arrays back, so decoding slot by slot is
+        # most of what a reconcile with nothing to change costs. An all-zero
+        # value is never active: runs of them are skipped undecoded.
+        size = self._value_size
+        values = vals_buf.raw
+        blank = bytes(self._READ_RUN * size)
+        for start in range(0, fetched, self._READ_RUN):
+            stop = min(start + self._READ_RUN, fetched)
+            if values[start * size:stop * size] == blank[:(stop - start) * size]:
+                continue
+            for i in range(start, stop):
+                value = struct.unpack_from(self._value_format, values, i * size)
+                if self._is_active(value):
+                    result[struct.unpack_from("=I", keys_buf, i * 4)[0]] = value
         return result
 
     def _load_cache(self) -> None:

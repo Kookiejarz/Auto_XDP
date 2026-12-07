@@ -47,6 +47,9 @@ All notable changes to this project are documented in this file.
 - Zone interfaces that do not exist are looked up without making the kernel run
   `modprobe` at all, and so is the interface given to `axdp ports` and the
   other port listings.
+- A policy update with nothing to change uses less than half the CPU time it
+  did: unused slots of the per-port kernel maps are no longer decoded one by
+  one.
 - The daemon's process-event socket has an 8 MiB receive buffer instead of the
   208 KiB default, so a burst of short-lived processes no longer overflows it
   ("No buffer space available; reconnecting proc connector"), which cost five
