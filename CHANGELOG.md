@@ -44,6 +44,13 @@ All notable changes to this project are documented in this file.
   used to count as service changes, so an idle host updated its policy about
   every 0.65 seconds and kept roughly a quarter of a CPU core busy. Services
   that start or stop are still picked up immediately.
+- A thread ending inside another program no longer counts as a service
+  change while the program's main thread keeps running. Thread pools in
+  .NET, Java or Python containers end idle threads every few seconds, and
+  each one made the daemon rerun its policy update, on one host about 25
+  times a minute, up to a fifth of a CPU core. A program that exits is still
+  picked up at once, including one whose main thread exited before its other
+  threads.
 - Zone interfaces that do not exist are looked up without making the kernel run
   `modprobe` at all, and so is the interface given to `axdp ports` and the
   other port listings.

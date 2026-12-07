@@ -6,7 +6,7 @@ import os
 import select
 import socket
 import struct
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +35,8 @@ _SO_RCVBUFFORCE = 33
 # 8 MiB hold about 8,700 events, one second of the highest rate that host
 # produced with nobody reading at all. Only queued events take memory.
 _RECEIVE_BUFFER_BYTES = 4 << 20
+
+_PROC_ROOT = "/proc"
 
 _OWN, _KERNEL, _KERNEL_HELPER = range(3)
 
@@ -67,6 +69,27 @@ def _kernel_threads() -> Iterator[int]:
                 yield int(entry.name)
 
 
+def _leader_has_exited(process: int) -> bool:
+    """Whether a thread group's leader has exited, or the group is gone.
+
+    A leader that exits before the other threads stays a zombie until the
+    last of them is gone. Only the leader's own stat file is read: the
+    process's /proc/PID/stat would also add up the counters of every thread.
+    Whatever cannot be read counts as exited.
+    """
+    try:
+        fd = os.open(f"{_PROC_ROOT}/{process}/task/{process}/stat", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            stat = os.read(fd, 1024)
+        finally:
+            os.close(fd)
+        # The command may contain spaces and parentheses; the state follows its closing one.
+        state = stat.rsplit(b")", 1)[1].split(None, 1)[0]
+    except (OSError, IndexError):
+        return True
+    return state in (b"Z", b"X")
+
+
 class ProcessOrigins:
     """Tells the processes that cannot be a service starting or stopping.
 
@@ -80,16 +103,41 @@ class ProcessOrigins:
     by timing: a process is followed from its fork until its last thread
     exits, so its PID is forgotten before the kernel can hand it out again,
     and a service that starts in the same instant is still seen.
+
+    Any other process wakes the daemon when it execs or exits, but not
+    every time one of its threads ends. Thread pools (.NET, Java, Python
+    workers in containers) end threads all the time, while the process's
+    sockets stay open as long as any thread holds its file table, which the
+    threads of pthread_create, the Go runtime and io_uring all share. The
+    kernel reports a task's exit only after the task has let go of its files
+    and, if it leads the process, become a zombie. So the leader's exit
+    always wakes the daemon, and a thread that exits after it (the other
+    threads of an exit_group(), or all of them after pthread_exit() in main)
+    finds the leader a zombie or gone and wakes it too. A listener held only
+    in a thread's private file table (clone without CLONE_FILES, or
+    unshare(CLONE_FILES)) is left to the socket-state events and the
+    periodic reconcile, like one that a running process closes.
     """
 
-    def __init__(self, own_pid: int, kernel_threads: Iterable[int] = ()) -> None:
+    def __init__(
+        self,
+        own_pid: int,
+        kernel_threads: Iterable[int] = (),
+        *,
+        leader_has_exited: Callable[[int], bool] = _leader_has_exited,
+    ) -> None:
         self._own_pid = own_pid
         self._origin: dict[int, int] = dict.fromkeys(kernel_threads, _KERNEL)
         # Live threads per followed process: the leader may exit first.
         self._threads: dict[int, int] = dict.fromkeys(self._origin, 1)
+        self._leader_has_exited = leader_has_exited
 
-    def observe(self, what: int, ids: tuple[int, ...]) -> bool:
-        """Record one event; True when it may mean a listener came or went."""
+    def observe(self, what: int, ids: tuple[int, ...], *, woken: bool = False) -> bool:
+        """Record one event; True when it may mean a listener came or went.
+
+        *woken* says the caller wakes the daemon anyway: nothing is then
+        looked up only to answer.
+        """
         if what == _PROC_EVENT_FORK:
             _, parent, child_pid, child = ids
             if child_pid != child:
@@ -109,6 +157,8 @@ class ProcessOrigins:
             return False
         origin = self._origin.get(process)
         if origin is None:
+            if what == _PROC_EVENT_EXIT and ids[0] != process:
+                return not woken and self._leader_has_exited(process)
             return True
         if what == _PROC_EVENT_EXEC:
             if origin == _KERNEL:
@@ -137,9 +187,12 @@ class ProcConnector:
     def close(self) -> None:
         self._sock.close()
 
-    def feed(self, data: bytes) -> bool:
-        """Account for every event in one datagram; True if any calls for a sync."""
-        wake = False
+    def feed(self, data: bytes, woken: bool = False) -> bool:
+        """Account for every event in one datagram; True if any calls for a sync.
+
+        *woken* is True when an earlier datagram of the same read already does.
+        """
+        wake = woken
         offset = 0
         while offset + _NLMSG_HDRLEN <= len(data):
             nl_len = struct.unpack_from("I", data, offset)[0]
@@ -154,7 +207,8 @@ class ProcConnector:
                 if count is not None:
                     ids_off = event + _PROC_EVENT_HDRLEN
                     if ids_off + 4 * count <= end:
-                        if self._processes.observe(what, struct.unpack_from(f"={count}i", data, ids_off)):
+                        ids = struct.unpack_from(f"={count}i", data, ids_off)
+                        if self._processes.observe(what, ids, woken=wake):
                             wake = True
                     elif what != _PROC_EVENT_FORK:
                         # Without its IDs the process cannot be told apart.
@@ -177,8 +231,7 @@ class ProcConnector:
                 data = self._sock.recv(4096)
             except BlockingIOError:
                 break
-            if self.feed(data):
-                wake = True
+            wake = self.feed(data, wake)
         return wake
 
 

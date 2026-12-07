@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import os
+import platform
+import select
 import socket
+import subprocess
 import sys
+import time
 
 import pytest
 
@@ -29,8 +33,20 @@ def exit_(process: int, *, thread: int | None = None) -> bytes:
     return make_proc_event_message(EXIT, thread or process, process, 0, 17, SYSTEMD, SYSTEMD)
 
 
-def connector(kernel_threads=(KTHREADD, KWORKER)) -> ProcConnector:
-    return ProcConnector(None, ProcessOrigins(DAEMON, kernel_threads))
+class Proc:
+    """What /proc shows: the leaders of the processes in *exited* have exited."""
+
+    def __init__(self, exited=()) -> None:
+        self.exited = set(exited)
+        self.asked: list[int] = []
+
+    def __call__(self, process: int) -> bool:
+        self.asked.append(process)
+        return process in self.exited
+
+
+def connector(kernel_threads=(KTHREADD, KWORKER), *, proc: Proc | None = None) -> ProcConnector:
+    return ProcConnector(None, ProcessOrigins(DAEMON, kernel_threads, leader_has_exited=proc or Proc()))
 
 
 def wakes(conn: ProcConnector, *datagrams: bytes) -> list[bool]:
@@ -146,6 +162,73 @@ def test_what_a_kernel_helper_starts_is_an_ordinary_process():
         False, False, False, True, True]
 
 
+def test_a_thread_ending_in_a_running_process_does_not_wake_the_daemon():
+    proc = Proc()
+    conn = connector(proc=proc)
+    # A .NET, Java or Python thread pool lets idle workers go every few seconds.
+    assert wakes(
+        conn,
+        fork(SYSTEMD, 400), exec_(400),
+        fork(SYSTEMD, 400, thread=405), fork(SYSTEMD, 400, thread=406),
+        exit_(400, thread=405), exit_(400, thread=406),
+    ) == [False, True, False, False, False, False]
+    assert proc.asked == [400, 400]
+    # The process ending still does, without asking /proc.
+    assert wakes(conn, exit_(400)) == [True]
+    assert proc.asked == [400, 400]
+
+
+def test_the_last_thread_of_a_process_whose_leader_left_first_wakes_the_daemon():
+    proc = Proc()
+    conn = connector(proc=proc)
+    assert wakes(conn, fork(SYSTEMD, 400), exec_(400), fork(SYSTEMD, 400, thread=405)) == [False, True, False]
+    # pthread_exit() in main, or exit_group() with 405 still on its way out:
+    # the leader is a zombie, and the process's sockets close with 405.
+    proc.exited.add(400)
+    assert wakes(conn, exit_(400), exit_(400, thread=405)) == [True, True]
+
+
+def test_threads_of_the_daemon_and_of_followed_processes_never_ask_proc():
+    proc = Proc(exited={DAEMON, 300, 900})
+    conn = connector(proc=proc)
+    assert wakes(
+        conn,
+        fork(SYSTEMD, DAEMON, thread=1005), exit_(DAEMON, thread=1005),
+        fork(DAEMON, 300), exec_(300), fork(DAEMON, 300, thread=305), exit_(300, thread=305), exit_(300),
+        fork(KWORKER, 900), fork(KWORKER, 900, thread=905), exit_(900, thread=905), exit_(900),
+    ) == [False] * 11
+    assert proc.asked == []
+
+
+def test_a_thread_exit_after_a_wake_in_the_same_read_is_not_looked_up():
+    proc = Proc()
+    conn = connector(proc=proc)
+    assert conn.feed(exec_(410) + exit_(400, thread=405)) is True
+    assert conn.feed(exit_(400, thread=406), woken=True) is True
+    assert proc.asked == []
+    # Before the wake it must be: the answer depends on it.
+    assert conn.feed(exit_(400, thread=407) + exec_(420)) is True
+    assert proc.asked == [400]
+
+
+def test_a_drain_looks_up_thread_exits_only_until_something_wakes_the_daemon():
+    reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    reader.setblocking(False)
+    proc = Proc()
+    conn = ProcConnector(reader, ProcessOrigins(DAEMON, (KTHREADD, KWORKER), leader_has_exited=proc))
+    try:
+        for datagram in (exit_(400, thread=405), exec_(410), exit_(400, thread=406), exit_(500, thread=505)):
+            writer.send(datagram)
+        assert conn.drain() is True
+        assert proc.asked == [400]
+        writer.send(exit_(400, thread=407))
+        assert conn.drain() is False
+        assert proc.asked == [400, 400]
+    finally:
+        reader.close()
+        writer.close()
+
+
 def test_every_event_of_a_datagram_is_accounted_for():
     conn = connector()
     # The stranger's exec already decides the answer; the fork after it must still be recorded.
@@ -198,6 +281,84 @@ def test_a_host_without_proc_has_no_kernel_threads(monkeypatch):
     assert list(proc_events._kernel_threads()) == []
 
 
+def test_proc_tells_a_running_leader_from_one_that_exited(monkeypatch, tmp_path):
+    stats = {
+        "400": "400 (dotnet) S 1 400 400 0 -1 4194560 0 0",
+        "401": "401 (odd) name (x) R 1 401 401 0 -1 4194560 0 0",
+        "402": "402 (python3) D 1 402 402 0 -1 4194560 0 0",
+        "403": "403 (python3) Z 1 403 403 0 -1 4227076 0 0",
+        "404": "404 (python3) X 1 404 404 0 -1 4227076 0 0",
+        "405": "garbage",
+        "406": "406 (cut off) ",
+    }
+    for pid, text in stats.items():
+        (tmp_path / pid / "task" / pid).mkdir(parents=True)
+        (tmp_path / pid / "task" / pid / "stat").write_text(text)
+    # Only the leader's own stat file counts, not the process's.
+    (tmp_path / "408" / "task").mkdir(parents=True)
+    (tmp_path / "408" / "stat").write_text("408 (python3) S 1 408 408 0 -1 4194560 0 0")
+    monkeypatch.setattr(proc_events, "_PROC_ROOT", str(tmp_path))
+    # Whatever cannot be read as running counts as exited: waking once too often is cheap.
+    exited = [pid for pid in range(400, 409) if proc_events._leader_has_exited(pid)]
+    assert exited == [403, 404, 405, 406, 407, 408]
+
+
+def _stat_state(pid: int) -> str:
+    with open(f"/proc/{pid}/stat") as stat:
+        return stat.read().rsplit(")", 1)[1].split()[0]
+
+
+def _wait_for_state(pid: int, state: str) -> None:
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            if _stat_state(pid) == state:
+                return
+        except FileNotFoundError:
+            pytest.fail(f"process {pid} was reaped before it reached state {state} (is SIGCHLD ignored?)")
+        if time.monotonic() > deadline:
+            pytest.fail(f"process {pid} never reached state {state}")
+        time.sleep(0.01)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the running kernel's /proc")
+def test_the_running_kernel_shows_a_process_ending():
+    assert not proc_events._leader_has_exited(os.getpid())
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        _wait_for_state(child.pid, "Z")                 # exited, not reaped yet
+        assert proc_events._leader_has_exited(child.pid)
+    finally:
+        child.wait()
+    assert proc_events._leader_has_exited(child.pid)
+
+
+_SYS_EXIT = {"x86_64": 60, "aarch64": 93}.get(platform.machine())
+
+
+@pytest.mark.skipif(sys.platform != "linux" or _SYS_EXIT is None, reason="ends a thread of the running kernel")
+def test_the_running_kernel_keeps_a_leader_that_left_first_a_zombie():
+    # exit(2), not exit_group(2): only the main thread ends, the process goes on.
+    code = (
+        "import ctypes, threading, time\n"
+        "threading.Thread(target=time.sleep, args=(60,)).start()\n"
+        "print('started', flush=True)\n"
+        f"ctypes.CDLL(None).syscall({_SYS_EXIT}, 0)\n"
+    )
+    child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    try:
+        ready, _, _ = select.select([child.stdout], [], [], 10)
+        assert ready and child.stdout.readline() == "started\n"
+        _wait_for_state(child.pid, "Z")
+        threads = [tid for tid in os.listdir(f"/proc/{child.pid}/task") if tid != str(child.pid)]
+        assert threads and child.poll() is None          # the other thread still runs
+        assert proc_events._leader_has_exited(child.pid)
+    finally:
+        child.kill()
+        child.wait()
+        child.stdout.close()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="reads the running kernel's /proc")
 def test_the_running_kernels_threads_are_found():
     threads = set(proc_events._kernel_threads())
@@ -208,7 +369,7 @@ def test_the_running_kernels_threads_are_found():
 def test_the_receiver_notifies_for_a_service_but_not_for_a_helper(monkeypatch):
     reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     reader.setblocking(False)
-    conn = ProcConnector(reader, ProcessOrigins(DAEMON, (KTHREADD, KWORKER)))
+    conn = ProcConnector(reader, ProcessOrigins(DAEMON, (KTHREADD, KWORKER), leader_has_exited=Proc()))
     monkeypatch.setattr(events, "open_proc_connector", lambda: conn)
     monkeypatch.setattr(events, "_open_relay_client", lambda path: None)
     receiver = events.NotificationReceiver("unused")
@@ -275,7 +436,9 @@ PLAIN = ("setsockopt", socket.SOL_SOCKET, socket.SO_RCVBUF, proc_events._RECEIVE
 
 def test_the_receive_buffer_is_enlarged_before_any_event_can_be_queued(monkeypatch):
     sock = RecordingSocket()
-    assert open_with(monkeypatch, sock) is not None
+    conn = open_with(monkeypatch, sock)
+    assert conn is not None
+    assert conn._processes._leader_has_exited is proc_events._leader_has_exited
     # Forced: the plain request is capped by net.core.rmem_max, the default size.
     assert sock.calls[:3] == [FORCED, ("bind", (os.getpid(), 1)), ("send",)]
     assert proc_events._RECEIVE_BUFFER_BYTES >= 1 << 20
