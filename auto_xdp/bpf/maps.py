@@ -4,6 +4,7 @@ import ctypes
 import errno
 import ipaddress
 import logging
+import mmap
 import os
 import socket
 import struct
@@ -24,6 +25,7 @@ from auto_xdp.bpf.syscall import (
     map_create,
     map_get_fd_by_id,
     map_id as _map_id,
+    map_is_mmapable_array,
     map_max_entries,
     map_value_size,
     obj_get,
@@ -87,6 +89,10 @@ class CacheVerifyMixin:
 
 
 class BpfFdMap(BpfBaseMap):
+    # Requests that a subclass builds once and reuses; each begins with the
+    # descriptor. Requests built per call pack self.fd as a signed field.
+    _REQUEST_BUFFERS = ("_update_attr", "_lookup_attr", "_delete_attr", "_next_attr")
+
     def __init__(self, path: str) -> None:
         self.path = path
         self.fd = obj_get(path)
@@ -94,25 +100,48 @@ class BpfFdMap(BpfBaseMap):
     def close(self) -> None:
         fd = getattr(self, "fd", -1)
         if fd >= 0:
-            os.close(fd)
+            # The number is free for the next open() from here on. A request
+            # made through this wrapper afterwards has to carry -1, which the
+            # kernel refuses with EBADF, and never a number that may by then
+            # name another map.
             self.fd = -1
+            for name in self._REQUEST_BUFFERS:
+                request = getattr(self, name, None)
+                if request is not None:
+                    struct.pack_into("=i", request, 0, -1)
+            os.close(fd)
 
 
 class BpfArrayMap(CacheVerifyMixin, BpfFdMap):
     # Slots compared at once when the whole array is read back.
     _READ_RUN = 256
+    _mapping: mmap.mmap | None = None
 
-    def __init__(self, path: str, value_format: str = "=I", active_index: int = 0) -> None:
+    def __init__(self, path: str, value_format: str | None = "=I", active_index: int = 0) -> None:
+        """With no value schema (None), inspect only the leading port flag, read-only."""
         super().__init__(path)
+        try:
+            self._initialize(value_format, active_index)
+        except BaseException:
+            self.close()
+            raise
+
+    def _initialize(self, value_format: str | None, active_index: int) -> None:
         self._max_entries: int = map_max_entries(self.fd)
+        actual_value_size = map_value_size(self.fd)
+        self._flags_only = value_format is None
+        if value_format is None:
+            # Legacy TCP and UDP values and extended endpoint policies all
+            # use the first u32. Never write back a partially decoded value.
+            if actual_value_size < 4:
+                raise RuntimeError(f"Invalid BPF map value size {actual_value_size} for {self.path}")
+            value_format = f"=I{actual_value_size - 4}x"
         self._value_format = value_format
         self._value_size = struct.calcsize(value_format)
-        actual_value_size = map_value_size(self.fd)
         if actual_value_size != self._value_size:
-            self.close()
             raise OSError(
                 errno.EINVAL,
-                f"BPF map {path} value_size={actual_value_size}, expected {self._value_size}",
+                f"BPF map {self.path} value_size={actual_value_size}, expected {self._value_size}",
             )
         self._value_fields = len(struct.unpack(value_format, bytes(self._value_size)))
         self._active_index = active_index
@@ -122,16 +151,34 @@ class BpfArrayMap(CacheVerifyMixin, BpfFdMap):
         self._val = ctypes.create_string_buffer(self._value_size)
         self._update_attr = ctypes.create_string_buffer(128)
         self._lookup_attr = ctypes.create_string_buffer(128)
-        k_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(self._val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
-        struct.pack_into("=I4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
+        k_ptr = ctypes.addressof(self._key)
+        v_ptr = ctypes.addressof(self._val)
+        struct.pack_into("=i4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
+        struct.pack_into("=i4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
+        # The kernel stores ordinary array slots at an 8-byte stride even
+        # when the userspace value has only four bytes. Keep writes on bpf(2).
+        self._stride = (self._value_size + 7) & ~7
+        if self._max_entries == 65536:
+            try:
+                if map_is_mmapable_array(self.fd):
+                    self._mapping = mmap.mmap(self.fd, self._stride * self._max_entries,
+                                              flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+            except (OSError, ValueError, OverflowError) as exc:
+                log.debug("Using batch readback for %s: %s", self.path, exc)
         self._load_cache()
+
+    def close(self) -> None:
+        if self._mapping is not None:
+            self._mapping.close()
+            self._mapping = None
+        super().close()
 
     def _normalize_value(self, val: int | tuple[int, ...]) -> tuple[int, ...]:
         return (val, *(0 for _ in range(self._value_fields - 1))) if isinstance(val, int) else val
 
     def _update(self, port: int, val: tuple[int, ...]) -> None:
+        if self._flags_only:
+            raise OSError(errno.EPERM, "Port inventory is read-only")
         struct.pack_into("=I", self._key, 0, port)
         struct.pack_into(self._value_format, self._val, 0, *val)
         bpf(BPF_MAP_UPDATE_ELEM, self._update_attr)
@@ -145,19 +192,22 @@ class BpfArrayMap(CacheVerifyMixin, BpfFdMap):
         return bool(value[self._active_index])
 
     def _read_kernel(self) -> dict[int, tuple[int, ...]]:
-        result: dict[int, tuple[int, ...]] = {}
+        if self.fd < 0:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
         n = self._max_entries
+        if self._mapping is not None:
+            return self._decode_slots(self._mapping, n, self._stride)
         keys_buf = ctypes.create_string_buffer(4 * n)
         vals_buf = ctypes.create_string_buffer(self._value_size * n)
         out_batch = ctypes.create_string_buffer(4)
         attr = ctypes.create_string_buffer(56)
         # BPF_MAP_LOOKUP_BATCH attr: in_batch, out_batch, keys, values, count, map_fd, elem_flags, flags
         struct.pack_into(
-            "=QQQQIIQQ", attr, 0,
+            "=QQQQIiQQ", attr, 0,
             0,
-            ctypes.cast(out_batch, ctypes.c_void_p).value or 0,
-            ctypes.cast(keys_buf, ctypes.c_void_p).value or 0,
-            ctypes.cast(vals_buf, ctypes.c_void_p).value or 0,
+            ctypes.addressof(out_batch),
+            ctypes.addressof(keys_buf),
+            ctypes.addressof(vals_buf),
             n, self.fd, 0, 0,
         )
         try:
@@ -165,32 +215,49 @@ class BpfArrayMap(CacheVerifyMixin, BpfFdMap):
         except OSError as exc:
             if exc.errno != errno.ENOENT:
                 # Kernel too old or other error; fall back to sequential scan.
-                for port in range(n):
+                result: dict[int, tuple[int, ...]] = {}
+                # Inventory tolerates missing/unreadable ports. Reconcile
+                # must never turn a lookup failure into a policy change.
+                ports = range(1, min(n, 65536)) if self._flags_only else range(n)
+                for port in ports:
                     try:
                         value = self._lookup(port)
                         if self._is_active(value):
                             result[port] = value
                     except OSError as exc:
-                        if exc.errno != errno.ENOENT:
+                        if exc.errno != errno.ENOENT and not self._flags_only:
                             raise
                 return result
             # ENOENT: end of map; kernel has written the fetched count back to attr.
         fetched = struct.unpack_from("=I", attr, 32)[0]
+        # .raw would copy both full arrays before decoding any of the runs.
+        return self._decode_slots(vals_buf, fetched, self._value_size, keys_buf)
+
+    def _decode_slots(
+        self, values: ctypes.Array[ctypes.c_char] | mmap.mmap, count: int, stride: int,
+        keys: ctypes.Array[ctypes.c_char] | None = None,
+    ) -> dict[int, tuple[int, ...]]:
         # A port array has a slot for every port and a handful in use. Every
         # reconcile reads all of its arrays back, so decoding slot by slot is
         # most of what a reconcile with nothing to change costs. An all-zero
         # value is never active: runs of them are skipped undecoded.
-        size = self._value_size
-        values = vals_buf.raw
-        blank = bytes(self._READ_RUN * size)
-        for start in range(0, fetched, self._READ_RUN):
-            stop = min(start + self._READ_RUN, fetched)
-            if values[start * size:stop * size] == blank[:(stop - start) * size]:
+        result: dict[int, tuple[int, ...]] = {}
+        decode = struct.Struct(self._value_format).unpack_from
+        blank = bytes(self._READ_RUN * stride)
+        for start in range(0, count, self._READ_RUN):
+            stop = min(start + self._READ_RUN, count)
+            # Take one bounded copy so the zero check and decode see the
+            # same bytes. A shared mapping is not a transaction across slots.
+            chunk = values[start * stride:stop * stride]
+            assert isinstance(chunk, bytes)  # c_char array slices are bytes, unlike other ctypes arrays.
+            if chunk == blank[:len(chunk)]:
                 continue
-            for i in range(start, stop):
-                value = struct.unpack_from(self._value_format, values, i * size)
+            for offset in range(stop - start):
+                value = decode(chunk, offset * stride)
                 if self._is_active(value):
-                    result[struct.unpack_from("=I", keys_buf, i * 4)[0]] = value
+                    index = start + offset
+                    key = index if keys is None else struct.unpack_from("=I", keys, index * 4)[0]
+                    result[key] = value
         return result
 
     def _load_cache(self) -> None:
@@ -207,6 +274,8 @@ class BpfArrayMap(CacheVerifyMixin, BpfFdMap):
         return {port: value[0] for port, value in self._cache.items()}
 
     def map_id(self) -> int:
+        if self.fd < 0:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
         return _map_id(self.fd)
 
     def get(self, port: int) -> int:
@@ -260,13 +329,13 @@ class BpfZonePortMap(CacheVerifyMixin, BpfFdMap):
         self._lookup_attr = ctypes.create_string_buffer(128)
         self._delete_attr = ctypes.create_string_buffer(128)
         self._next_attr = ctypes.create_string_buffer(128)
-        k_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
-        next_k_ptr = ctypes.cast(self._next_key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(self._val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
-        struct.pack_into("=I4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
-        struct.pack_into("=I4xQ", self._delete_attr, 0, self.fd, k_ptr)
-        struct.pack_into("=I4xQQ", self._next_attr, 0, self.fd, 0, next_k_ptr)
+        k_ptr = ctypes.addressof(self._key)
+        next_k_ptr = ctypes.addressof(self._next_key)
+        v_ptr = ctypes.addressof(self._val)
+        struct.pack_into("=i4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
+        struct.pack_into("=i4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
+        struct.pack_into("=i4xQ", self._delete_attr, 0, self.fd, k_ptr)
+        struct.pack_into("=i4xQQ", self._next_attr, 0, self.fd, 0, next_k_ptr)
         self._load_cache()
 
     def _pack_key(self, ifindex: int, port: int) -> tuple[int, int]:
@@ -278,8 +347,8 @@ class BpfZonePortMap(CacheVerifyMixin, BpfFdMap):
         current_ptr = 0
         while True:
             struct.pack_into(
-                "=I4xQQ", self._next_attr, 0, self.fd, current_ptr,
-                ctypes.cast(self._next_key, ctypes.c_void_p).value or 0,
+                "=i4xQQ", self._next_attr, 0, self.fd, current_ptr,
+                ctypes.addressof(self._next_key),
             )
             try:
                 bpf(BPF_MAP_GET_NEXT_KEY, self._next_attr)
@@ -290,7 +359,7 @@ class BpfZonePortMap(CacheVerifyMixin, BpfFdMap):
             key_raw = bytes(self._next_key.raw[:8])
             yield key_raw
             ctypes.memmove(self._key, key_raw, 8)
-            current_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
+            current_ptr = ctypes.addressof(self._key)
 
     def _read_kernel(self) -> dict[tuple[int, int], tuple[int, ...]]:
         result: dict[tuple[int, int], tuple[int, ...]] = {}
@@ -365,13 +434,50 @@ class BpfEndpointScopeMap(CacheVerifyMixin, BpfFdMap):
         self._cache: dict[bytes, int] = self._read_kernel()
 
     def _read_kernel(self) -> dict[bytes, int]:
+        # Hash batches may end with data and ENOENT in the same call. Keep
+        # partial pages private until the whole traversal has completed.
+        capacity = 256
+        keys = ctypes.create_string_buffer(24 * capacity)
+        values = ctypes.create_string_buffer(4 * capacity)
+        cursor = ctypes.create_string_buffer(24)
+        attr = ctypes.create_string_buffer(56)
+        result: dict[bytes, int] = {}
+        previous = None
+        while True:
+            struct.pack_into("=QQQQIiQQ", attr, 0, ctypes.addressof(cursor) if previous is not None else 0,
+                             ctypes.addressof(cursor), ctypes.addressof(keys), ctypes.addressof(values),
+                             capacity, self.fd, 0, 0)
+            finished = False
+            try:
+                bpf(BPF_MAP_LOOKUP_BATCH, attr)
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC or (previous is None and exc.errno in
+                                                 (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS)):
+                    # A whole hash bucket must fit into one page. Restart
+                    # from scratch for oversized buckets or older kernels.
+                    return self._read_individually()
+                if exc.errno != errno.ENOENT:
+                    raise
+                finished = True
+            count = struct.unpack_from("=I", attr, 32)[0]
+            if count > capacity or (not finished and (not count or cursor.raw == previous)):
+                raise OSError(errno.EIO, "invalid BPF scope batch")
+            raw_keys = keys.raw
+            for index in range(count):
+                key = raw_keys[24 * index:24 * (index + 1)]
+                result[key] = struct.unpack_from("=I", values, index * 4)[0]
+            if finished:
+                return result
+            previous = cursor.raw
+
+    def _read_individually(self) -> dict[bytes, int]:
         result: dict[bytes, int] = {}
         current = None
         while True:
             key = ctypes.create_string_buffer(current, 24) if current is not None else None
             next_key = ctypes.create_string_buffer(24)
             attr = ctypes.create_string_buffer(128)
-            struct.pack_into("=I4xQQ", attr, 0, self.fd,
+            struct.pack_into("=i4xQQ", attr, 0, self.fd,
                              ctypes.addressof(key) if key is not None else 0,
                              ctypes.addressof(next_key))
             try:
@@ -382,7 +488,7 @@ class BpfEndpointScopeMap(CacheVerifyMixin, BpfFdMap):
                 raise
             current = next_key.raw
             value = ctypes.create_string_buffer(4)
-            struct.pack_into("=I4xQQ", attr, 0, self.fd,
+            struct.pack_into("=i4xQQ", attr, 0, self.fd,
                              ctypes.addressof(next_key), ctypes.addressof(value))
             try:
                 bpf(BPF_MAP_LOOKUP_ELEM, attr)
@@ -401,7 +507,7 @@ class BpfEndpointScopeMap(CacheVerifyMixin, BpfFdMap):
         key = ctypes.create_string_buffer(raw_key, 24)
         val = ctypes.create_string_buffer(struct.pack("=I", value), 4)
         attr = ctypes.create_string_buffer(128)
-        struct.pack_into("=I4xQQQ", attr, 0, self.fd,
+        struct.pack_into("=i4xQQQ", attr, 0, self.fd,
                          ctypes.addressof(key), ctypes.addressof(val), 0)
         try:
             bpf(BPF_MAP_UPDATE_ELEM, attr)
@@ -416,7 +522,7 @@ class BpfEndpointScopeMap(CacheVerifyMixin, BpfFdMap):
             return True
         key = ctypes.create_string_buffer(raw_key, 24)
         attr = ctypes.create_string_buffer(128)
-        struct.pack_into("=I4xQ", attr, 0, self.fd, ctypes.addressof(key))
+        struct.pack_into("=i4xQ", attr, 0, self.fd, ctypes.addressof(key))
         try:
             bpf(BPF_MAP_DELETE_ELEM, attr)
         except OSError as exc:
@@ -447,10 +553,10 @@ class BpfRuntimeConfigMap(BpfFdMap):
         self._val = ctypes.create_string_buffer(self._STRUCT_SIZE)
         self._update_attr = ctypes.create_string_buffer(128)
         self._lookup_attr = ctypes.create_string_buffer(128)
-        k_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(self._val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
-        struct.pack_into("=I4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
+        k_ptr = ctypes.addressof(self._key)
+        v_ptr = ctypes.addressof(self._val)
+        struct.pack_into("=i4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
+        struct.pack_into("=i4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
 
     def _lookup_raw(self) -> tuple[int, ...] | None:
         try:
@@ -496,11 +602,11 @@ class BpfSyncookieRuntimeMap(BpfFdMap):
         self._val = ctypes.create_string_buffer(self._STRUCT_SIZE)
         self._update_attr = ctypes.create_string_buffer(128)
         self._lookup_attr = ctypes.create_string_buffer(128)
-        key_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
-        val_ptr = ctypes.cast(self._val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", self._update_attr, 0,
+        key_ptr = ctypes.addressof(self._key)
+        val_ptr = ctypes.addressof(self._val)
+        struct.pack_into("=i4xQQQ", self._update_attr, 0,
                          self.fd, key_ptr, val_ptr, 0)
-        struct.pack_into("=I4xQQ", self._lookup_attr, 0,
+        struct.pack_into("=i4xQQ", self._lookup_attr, 0,
                          self.fd, key_ptr, val_ptr)
 
     def get(self) -> tuple[int, int, int, int, int] | None:
@@ -545,10 +651,10 @@ class BpfGlobalRlMap(BpfFdMap):
         self._val = ctypes.create_string_buffer(self._STRUCT_SIZE)
         self._update_attr = ctypes.create_string_buffer(128)
         self._lookup_attr = ctypes.create_string_buffer(128)
-        k_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(self._val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, BPF_F_LOCK)
-        struct.pack_into("=I4xQQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr, BPF_F_LOCK)
+        k_ptr = ctypes.addressof(self._key)
+        v_ptr = ctypes.addressof(self._val)
+        struct.pack_into("=i4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, BPF_F_LOCK)
+        struct.pack_into("=i4xQQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr, BPF_F_LOCK)
 
     def get(self) -> int | None:
         try:
@@ -590,13 +696,13 @@ class BpfLpmMap(CacheVerifyMixin, BpfFdMap):
         self._lookup_attr = ctypes.create_string_buffer(128)
         self._delete_attr = ctypes.create_string_buffer(128)
         self._next_attr = ctypes.create_string_buffer(128)
-        k_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
-        next_k_ptr = ctypes.cast(self._next_key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(self._val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
-        struct.pack_into("=I4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
-        struct.pack_into("=I4xQ", self._delete_attr, 0, self.fd, k_ptr)
-        struct.pack_into("=I4xQQ", self._next_attr, 0, self.fd, 0, next_k_ptr)
+        k_ptr = ctypes.addressof(self._key)
+        next_k_ptr = ctypes.addressof(self._next_key)
+        v_ptr = ctypes.addressof(self._val)
+        struct.pack_into("=i4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
+        struct.pack_into("=i4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
+        struct.pack_into("=i4xQ", self._delete_attr, 0, self.fd, k_ptr)
+        struct.pack_into("=i4xQQ", self._next_attr, 0, self.fd, 0, next_k_ptr)
         self._load_cache()
 
     def _pack_key(self, cidr_str: str) -> str:
@@ -637,7 +743,7 @@ class BpfLpmMap(CacheVerifyMixin, BpfFdMap):
     def _iter_raw_keys(self):
         current_ptr = 0
         while True:
-            struct.pack_into("=I4xQQ", self._next_attr, 0, self.fd, current_ptr, ctypes.cast(self._next_key, ctypes.c_void_p).value or 0)
+            struct.pack_into("=i4xQQ", self._next_attr, 0, self.fd, current_ptr, ctypes.addressof(self._next_key))
             try:
                 bpf(BPF_MAP_GET_NEXT_KEY, self._next_attr)
             except OSError as exc:
@@ -647,7 +753,7 @@ class BpfLpmMap(CacheVerifyMixin, BpfFdMap):
             key_raw = bytes(self._next_key.raw[:self._key_len])
             yield key_raw
             ctypes.memmove(self._key, key_raw, self._key_len)
-            current_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
+            current_ptr = ctypes.addressof(self._key)
 
     def _read_kernel(self) -> set[str]:
         result: set[str] = set()
@@ -742,13 +848,13 @@ class BpfAclMap(CacheVerifyMixin, BpfFdMap):
         self._lookup_attr = ctypes.create_string_buffer(128)
         self._delete_attr = ctypes.create_string_buffer(128)
         self._next_attr = ctypes.create_string_buffer(128)
-        k_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
-        next_k_ptr = ctypes.cast(self._next_key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(self._val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
-        struct.pack_into("=I4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
-        struct.pack_into("=I4xQ", self._delete_attr, 0, self.fd, k_ptr)
-        struct.pack_into("=I4xQQ", self._next_attr, 0, self.fd, 0, next_k_ptr)
+        k_ptr = ctypes.addressof(self._key)
+        next_k_ptr = ctypes.addressof(self._next_key)
+        v_ptr = ctypes.addressof(self._val)
+        struct.pack_into("=i4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
+        struct.pack_into("=i4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
+        struct.pack_into("=i4xQ", self._delete_attr, 0, self.fd, k_ptr)
+        struct.pack_into("=i4xQQ", self._next_attr, 0, self.fd, 0, next_k_ptr)
         self._load_cache()
 
     def _pack_key(self, cidr_str: str) -> str:
@@ -785,7 +891,7 @@ class BpfAclMap(CacheVerifyMixin, BpfFdMap):
     def _iter_raw_keys(self):
         current_ptr = 0
         while True:
-            struct.pack_into("=I4xQQ", self._next_attr, 0, self.fd, current_ptr, ctypes.cast(self._next_key, ctypes.c_void_p).value or 0)
+            struct.pack_into("=i4xQQ", self._next_attr, 0, self.fd, current_ptr, ctypes.addressof(self._next_key))
             try:
                 bpf(BPF_MAP_GET_NEXT_KEY, self._next_attr)
             except OSError as exc:
@@ -795,7 +901,7 @@ class BpfAclMap(CacheVerifyMixin, BpfFdMap):
             key_raw = bytes(self._next_key.raw[:self._key_len])
             yield key_raw
             ctypes.memmove(self._key, key_raw, self._key_len)
-            current_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
+            current_ptr = ctypes.addressof(self._key)
 
     def _read_kernel(self) -> dict[str, frozenset[int]]:
         result: dict[str, frozenset[int]] = {}
@@ -905,10 +1011,10 @@ class BpfSynRatePortsMap(CacheVerifyMixin, BpfFdMap):
         self._val = ctypes.create_string_buffer(8)
         self._update_attr = ctypes.create_string_buffer(128)
         self._delete_attr = ctypes.create_string_buffer(128)
-        k_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(self._val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
-        struct.pack_into("=I4xQ", self._delete_attr, 0, self.fd, k_ptr)
+        k_ptr = ctypes.addressof(self._key)
+        v_ptr = ctypes.addressof(self._val)
+        struct.pack_into("=i4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
+        struct.pack_into("=i4xQ", self._delete_attr, 0, self.fd, k_ptr)
         self._load_cache()
 
     def _read_kernel(self) -> dict[int, int]:
@@ -919,11 +1025,11 @@ class BpfSynRatePortsMap(CacheVerifyMixin, BpfFdMap):
         out_batch = ctypes.create_string_buffer(4)
         attr = ctypes.create_string_buffer(56)
         struct.pack_into(
-            "=QQQQIIQQ", attr, 0,
+            "=QQQQIiQQ", attr, 0,
             0,
-            ctypes.cast(out_batch, ctypes.c_void_p).value or 0,
-            ctypes.cast(keys_buf, ctypes.c_void_p).value or 0,
-            ctypes.cast(vals_buf, ctypes.c_void_p).value or 0,
+            ctypes.addressof(out_batch),
+            ctypes.addressof(keys_buf),
+            ctypes.addressof(vals_buf),
             n, self.fd, 0, 0,
         )
         try:
@@ -1017,7 +1123,7 @@ class BpfRateOuterMap(CacheVerifyMixin, BpfFdMap):
         attr = ctypes.create_string_buffer(56)
         in_batch = 0
         while True:
-            struct.pack_into("=QQQQIIQQ", attr, 0, in_batch,
+            struct.pack_into("=QQQQIiQQ", attr, 0, in_batch,
                              ctypes.addressof(cursor), ctypes.addressof(keys),
                              ctypes.addressof(values), batch_size, self.fd, 0, 0)
             finished = False
@@ -1042,9 +1148,9 @@ class BpfRateOuterMap(CacheVerifyMixin, BpfFdMap):
         key = ctypes.create_string_buffer(4)
         val = ctypes.create_string_buffer(4)
         attr = ctypes.create_string_buffer(64)
-        k_ptr = ctypes.cast(key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQ", attr, 0, self.fd, k_ptr, v_ptr)
+        k_ptr = ctypes.addressof(key)
+        v_ptr = ctypes.addressof(val)
+        struct.pack_into("=i4xQQ", attr, 0, self.fd, k_ptr, v_ptr)
         for port in range(self._max_entries):
             struct.pack_into("=I", key, 0, port)
             try:
@@ -1061,9 +1167,9 @@ class BpfRateOuterMap(CacheVerifyMixin, BpfFdMap):
         attr = ctypes.create_string_buffer(64)
         struct.pack_into("=I", key, 0, port)
         struct.pack_into("=I", val, 0, inner_fd)
-        k_ptr = ctypes.cast(key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", attr, 0, self.fd, k_ptr, v_ptr, 0)
+        k_ptr = ctypes.addressof(key)
+        v_ptr = ctypes.addressof(val)
+        struct.pack_into("=i4xQQQ", attr, 0, self.fd, k_ptr, v_ptr, 0)
         try:
             bpf(BPF_MAP_UPDATE_ELEM, attr)
             return True
@@ -1077,8 +1183,8 @@ class BpfRateOuterMap(CacheVerifyMixin, BpfFdMap):
         key = ctypes.create_string_buffer(4)
         attr = ctypes.create_string_buffer(64)
         struct.pack_into("=I", key, 0, port)
-        k_ptr = ctypes.cast(key, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQ", attr, 0, self.fd, k_ptr)
+        k_ptr = ctypes.addressof(key)
+        struct.pack_into("=i4xQ", attr, 0, self.fd, k_ptr)
         try:
             bpf(BPF_MAP_DELETE_ELEM, attr)
             return True
@@ -1163,10 +1269,10 @@ class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
         self._val = ctypes.create_string_buffer(self._STRUCT_SIZE)
         self._update_attr = ctypes.create_string_buffer(128)
         self._delete_attr = ctypes.create_string_buffer(128)
-        k_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(self._val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
-        struct.pack_into("=I4xQ", self._delete_attr, 0, self.fd, k_ptr)
+        k_ptr = ctypes.addressof(self._key)
+        v_ptr = ctypes.addressof(self._val)
+        struct.pack_into("=i4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
+        struct.pack_into("=i4xQ", self._delete_attr, 0, self.fd, k_ptr)
         self._load_cache()
 
     def _read_kernel(self) -> dict[int, tuple[int, ...]]:
@@ -1177,11 +1283,11 @@ class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
         out_batch = ctypes.create_string_buffer(4)
         attr = ctypes.create_string_buffer(56)
         struct.pack_into(
-            "=QQQQIIQQ", attr, 0,
+            "=QQQQIiQQ", attr, 0,
             0,
-            ctypes.cast(out_batch, ctypes.c_void_p).value or 0,
-            ctypes.cast(keys_buf, ctypes.c_void_p).value or 0,
-            ctypes.cast(vals_buf, ctypes.c_void_p).value or 0,
+            ctypes.addressof(out_batch),
+            ctypes.addressof(keys_buf),
+            ctypes.addressof(vals_buf),
             n, self.fd, 0, 0,
         )
         try:
@@ -1216,7 +1322,17 @@ class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
             log.warning("BPF port policy update failed path=%s port=%d: %s", self.path, port, exc)
             return False
 
-    def ensure_prefixes(self, ports: set[int], prefix_v4: int, prefix_v6: int, dry_run: bool = False) -> None:
+    @classmethod
+    def policy_fields(cls, rate: int, aggregate: int, prefix_v4: int, prefix_v6: int) -> tuple[int, ...]:
+        """Build a complete native value, including zeroed reserved fields."""
+        fields = list(cls.DEFAULT_FIELDS)
+        fields[0], fields[1] = rate, aggregate
+        fields[cls._PREFIX_V4_INDEX], fields[cls._PREFIX_V6_INDEX] = prefix_v4, prefix_v6
+        return tuple(fields)
+
+    def ensure_prefixes(self, ports: set[int], prefix_v4: int, prefix_v6: int, dry_run: bool = False) -> bool:
+        """Compatibility helper for direct users. Reconcile writes complete policies."""
+        success = True
         for port in sorted(ports):
             current = self._cache.get(port)
             if current is None:
@@ -1227,8 +1343,9 @@ class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
             for index in self._ZERO_INDICES:
                 updated[index] = 0
             fields = tuple(updated)
-            if fields != current:
-                self.set_fields(port, fields, dry_run)
+            if fields != current and not self.set_fields(port, fields, dry_run):
+                success = False
+        return success
 
     def rates_cleared(self, fields: tuple[int, ...]) -> bool:
         return not any(fields[:self._RATE_FIELDS])
@@ -1320,13 +1437,13 @@ class BpfSit4EndpointsMap(CacheVerifyMixin, BpfFdMap):
         self._lookup_attr = ctypes.create_string_buffer(128)
         self._delete_attr = ctypes.create_string_buffer(128)
         self._next_attr = ctypes.create_string_buffer(128)
-        k_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
-        nk_ptr = ctypes.cast(self._next_key, ctypes.c_void_p).value or 0
-        v_ptr = ctypes.cast(self._val, ctypes.c_void_p).value or 0
-        struct.pack_into("=I4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
-        struct.pack_into("=I4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
-        struct.pack_into("=I4xQ", self._delete_attr, 0, self.fd, k_ptr)
-        struct.pack_into("=I4xQQ", self._next_attr, 0, self.fd, 0, nk_ptr)
+        k_ptr = ctypes.addressof(self._key)
+        nk_ptr = ctypes.addressof(self._next_key)
+        v_ptr = ctypes.addressof(self._val)
+        struct.pack_into("=i4xQQQ", self._update_attr, 0, self.fd, k_ptr, v_ptr, 0)
+        struct.pack_into("=i4xQQ", self._lookup_attr, 0, self.fd, k_ptr, v_ptr)
+        struct.pack_into("=i4xQ", self._delete_attr, 0, self.fd, k_ptr)
+        struct.pack_into("=i4xQQ", self._next_attr, 0, self.fd, 0, nk_ptr)
         self._load_cache()
 
     def _pack_key(self, ip_str: str) -> None:
@@ -1337,9 +1454,9 @@ class BpfSit4EndpointsMap(CacheVerifyMixin, BpfFdMap):
         current_ptr = 0
         while True:
             struct.pack_into(
-                "=I4xQQ", self._next_attr, 0, self.fd,
+                "=i4xQQ", self._next_attr, 0, self.fd,
                 current_ptr,
-                ctypes.cast(self._next_key, ctypes.c_void_p).value or 0,
+                ctypes.addressof(self._next_key),
             )
             try:
                 bpf(BPF_MAP_GET_NEXT_KEY, self._next_attr)
@@ -1350,7 +1467,7 @@ class BpfSit4EndpointsMap(CacheVerifyMixin, BpfFdMap):
             key_raw = bytes(self._next_key.raw[:4])
             result.add(socket.inet_ntoa(key_raw))
             ctypes.memmove(self._key, key_raw, 4)
-            current_ptr = ctypes.cast(self._key, ctypes.c_void_p).value or 0
+            current_ptr = ctypes.addressof(self._key)
         return result
 
     def _load_cache(self) -> None:

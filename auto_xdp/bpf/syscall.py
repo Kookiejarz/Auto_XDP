@@ -25,16 +25,23 @@ BPF_MAP_GET_FD_BY_ID = 14
 BPF_OBJ_GET_INFO_BY_FD = 15
 BPF_MAP_LOOKUP_BATCH = 24
 BPF_F_LOCK = 4
+BPF_F_MMAPABLE = 1 << 10
 
+BPF_MAP_TYPE_ARRAY = 2
 BPF_MAP_TYPE_LRU_HASH = 9
 BPF_MAP_TYPE_ARRAY_OF_MAPS = 12
 
 
 def bpf(cmd: int, attr: ctypes.Array | bytearray | memoryview) -> int:
+    # Buffer addresses in this package come from ctypes.addressof(), never
+    # ctypes.cast(): cast() stores the source in its own _objects, so every
+    # buffer would then wait for the cyclic collector instead of its refcount.
+    # addressof() also rejects immutable bytes, which the kernel must not
+    # write into.
     if isinstance(attr, (bytearray, memoryview)):
         attr_ptr = ctypes.addressof(ctypes.c_char.from_buffer(attr))
     else:
-        attr_ptr = ctypes.cast(attr, ctypes.c_void_p).value or 0
+        attr_ptr = ctypes.addressof(attr)
     ret = _libc.syscall(
         NR_BPF,
         ctypes.c_int(cmd),
@@ -50,14 +57,14 @@ def bpf(cmd: int, attr: ctypes.Array | bytearray | memoryview) -> int:
 def obj_get(path: str) -> int:
     path_b = ctypes.create_string_buffer(path.encode() + b"\x00")
     attr = ctypes.create_string_buffer(128)
-    struct.pack_into("=Q", attr, 0, ctypes.cast(path_b, ctypes.c_void_p).value or 0)
+    struct.pack_into("=Q", attr, 0, ctypes.addressof(path_b))
     return bpf(BPF_OBJ_GET, attr)
 
 
 def _map_info_u32(fd: int, offset: int) -> int:
     info = ctypes.create_string_buffer(128)
     attr = ctypes.create_string_buffer(16)
-    info_ptr = ctypes.cast(info, ctypes.c_void_p).value or 0
+    info_ptr = ctypes.addressof(info)
     struct.pack_into("=IIQ", attr, 0, fd, len(info), info_ptr)
     bpf(BPF_OBJ_GET_INFO_BY_FD, attr)
     return struct.unpack_from("=I", info, offset)[0]
@@ -71,6 +78,11 @@ def map_max_entries(fd: int) -> int:
 def map_value_size(fd: int) -> int:
     """Return the value_size of an open BPF map fd."""
     return _map_info_u32(fd, 12)
+
+
+def map_is_mmapable_array(fd: int) -> bool:
+    """Check the live pin, which may predate the currently installed object."""
+    return bool(_map_info_u32(fd, 20) & BPF_F_MMAPABLE) and _map_info_u32(fd, 0) == BPF_MAP_TYPE_ARRAY
 
 
 def map_id(fd: int) -> int:

@@ -139,3 +139,109 @@ def install(monkeypatch: pytest.MonkeyPatch, root: Path) -> FakeBpf:
 @pytest.fixture
 def kernel(monkeypatch, tmp_path):
     return install(monkeypatch, tmp_path)
+
+
+RUNTIME = struct.Struct("=QQQQQQQQII")
+SCOPE_KEY = bytes(range(24))
+V6_KEY = u32(64) + socket.inet_pton(socket.AF_INET6, "2001:db8::")
+
+# name -> key size, value size, entries, how to open it, and the operations
+# that go to the kernel. Each of them changes or reads the map when it is open.
+WRAPPERS: dict[str, tuple[int, int, dict[bytes, bytes], Callable[[str], Any], list[Callable[[Any], Any]]]] = {
+    "array": (4, 4, {u32(1): u32(1)}, maps_mod.BpfArrayMap, [
+        lambda m: m.set(2, 1), lambda m: m.delete(1), lambda m: m.verify(), lambda m: m.refresh(),
+        lambda m: m.map_id()]),
+    "zone_ports": (8, 4, {u32(2, 80): u32(1)}, maps_mod.BpfZonePortMap, [
+        lambda m: m.set(3, 443), lambda m: m.delete(2, 80), lambda m: m.verify()]),
+    "endpoint_scopes": (24, 4, {SCOPE_KEY: u32(1)}, maps_mod.BpfEndpointScopeMap, [
+        lambda m: m.set(bytes(24), 1), lambda m: m.delete(SCOPE_KEY), lambda m: m.verify()]),
+    "runtime_config": (4, RUNTIME.size, {u32(0): RUNTIME.pack(1, 2, 3, 4, 5, 6, 7, 8, 0x1a, 0)},
+                       maps_mod.BpfRuntimeConfigMap, [
+        lambda m: m.get(), lambda m: m.get_cfg_flags(), lambda m: m.set((0,) * 8, 0x2)]),
+    "syncookie_runtime": (4, 24, {u32(0): struct.pack("=IIIIQ", 1, 2, 3, 4, 5)},
+                          maps_mod.BpfSyncookieRuntimeMap, [
+        lambda m: m.get(), lambda m: m.set(False, 6, 7, 8, 9)]),
+    "global_rate": (4, 40, {u32(0): struct.pack("=IIQQQQ", 0, 7, 0, 0, 0, 0)}, maps_mod.BpfGlobalRlMap, [
+        lambda m: m.get(), lambda m: m.set(9)]),
+    "lpm": (8, 4, {u32(24) + socket.inet_aton("192.0.2.0"): u32(1)},
+            lambda path: maps_mod.BpfLpmMap(path, socket.AF_INET), [
+        lambda m: m.set("198.51.100.0/24", 1), lambda m: m.delete("192.0.2.0/24"), lambda m: m.verify()]),
+    "acl": (20, cfg.ACL_VAL_SIZE, {V6_KEY: struct.pack("=IH", 1, 22).ljust(cfg.ACL_VAL_SIZE, b"\0")},
+            lambda path: maps_mod.BpfAclMap(path, socket.AF_INET6), [
+        lambda m: m.set("2001:db8:1::/64", [80]), lambda m: m.delete("2001:db8::/64"), lambda m: m.verify()]),
+    "syn_rate_ports": (4, 8, {u32(80): u32(100, 0)}, maps_mod.BpfSynRatePortsMap, [
+        lambda m: m.set(81, 5), lambda m: m.delete(80), lambda m: m.verify()]),
+    "rate_outer": (4, 4, {u32(8): u32(7)}, lambda path: maps_mod.BpfRateOuterMap(path, 4, 8, 16, "s4_"), [
+        lambda m: m.set(9, 16), lambda m: m.delete(8), lambda m: m.verify()]),
+    "port_policy": (4, 32, {u32(80): u32(1, 2, 3, 32, 128, 0, 0, 0)}, maps_mod.BpfPortPolicyMap, [
+        lambda m: m.set_fields(81, (4, 5, 6, 24, 64, 0, 0, 0)), lambda m: m.delete(80), lambda m: m.verify()]),
+    "sit4_endpoints": (4, 4, {socket.inet_aton("192.0.2.1"): u32(1)}, maps_mod.BpfSit4EndpointsMap, [
+        lambda m: m.set("192.0.2.2"), lambda m: m.delete("192.0.2.1"), lambda m: m.verify()]),
+}
+
+
+@pytest.mark.parametrize("reused_by", ["nothing", "another_map", "its_own_map_reopened"])
+@pytest.mark.parametrize("name", WRAPPERS)
+def test_a_closed_wrapper_fails_whatever_its_descriptor_number_names_now(kernel, name, reused_by):
+    key_size, value_size, entries, open_map, operations = WRAPPERS[name]
+    path = kernel.pin(name, key_size, value_size, entries)
+    victim_path = kernel.pin("victim", key_size, value_size, entries)
+    wrapper = open_map(path)
+    number = wrapper.fd
+    wrapper.close()
+    assert wrapper.fd == -1
+
+    holder = -1
+    if reused_by != "nothing":
+        holder = kernel.obj_get(victim_path if reused_by == "another_map" else path)
+        assert holder == number, "the freed number was not handed out again"
+    kernel.requests.clear()
+    try:
+        for operation in operations:
+            try:
+                result = operation(wrapper)
+            except OSError as exc:
+                assert exc.errno == errno.EBADF
+            else:
+                assert result in (False, None)
+    finally:
+        if holder >= 0:
+            os.close(holder)
+    assert kernel.requests == []
+    assert kernel.by_path[path].store == entries
+    assert kernel.by_path[victim_path].store == entries
+
+
+def test_the_composite_wrappers_close_every_map_they_hold(kernel):
+    v4 = kernel.pin("trusted4", 8, 4)
+    v6 = kernel.pin("trusted6", 20, 4)
+    trusted = maps_mod.BpfTrustedMaps(v4, v6)
+    trusted.close()
+    kernel.requests.clear()
+    assert trusted.set("192.0.2.1/32", 1) is False
+    assert trusted.set("2001:db8::1/128", 1) is False
+    assert kernel.requests == []
+
+
+def test_closing_twice_closes_the_descriptor_once(kernel):
+    path = kernel.pin("runtime_config", 4, RUNTIME.size, {u32(0): bytes(RUNTIME.size)})
+    wrapper = maps_mod.BpfRuntimeConfigMap(path)
+    wrapper.close()
+    # Whoever opens next gets the number; a second close must leave it alone.
+    holder = kernel.obj_get(path)
+    try:
+        wrapper.close()
+        os.fstat(holder)
+    finally:
+        os.close(holder)
+
+
+def test_an_open_wrapper_still_reaches_its_map(kernel):
+    path = kernel.pin("runtime_config", 4, RUNTIME.size, {u32(0): RUNTIME.pack(1, 2, 3, 4, 5, 6, 7, 8, 0x1a, 0)})
+    wrapper = maps_mod.BpfRuntimeConfigMap(path)
+    try:
+        assert wrapper.get() == (1, 2, 3, 4, 5, 6, 7, 8) and wrapper.get_cfg_flags() == 0x1a
+        assert wrapper.set((8, 7, 6, 5, 4, 3, 2, 1), 0x2)
+        assert kernel.by_path[path].store[u32(0)] == RUNTIME.pack(8, 7, 6, 5, 4, 3, 2, 1, 0x2, 0)
+    finally:
+        wrapper.close()

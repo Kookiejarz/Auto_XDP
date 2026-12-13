@@ -41,7 +41,7 @@ def bpf(cmd: int, attr: ctypes.Array) -> int:
 def obj_get(path: str) -> int:
     path_b = ctypes.create_string_buffer(path.encode() + b"\x00")
     attr = ctypes.create_string_buffer(128)
-    struct.pack_into("=Q", attr, 0, ctypes.cast(path_b, ctypes.c_void_p).value or 0)
+    struct.pack_into("=Q", attr, 0, ctypes.addressof(path_b))
     return bpf(BPF_OBJ_GET, attr)
 
 

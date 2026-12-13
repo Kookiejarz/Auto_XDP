@@ -1,23 +1,19 @@
 """Read active XDP/nftables ports, process attribution and configured rates."""
 from __future__ import annotations
 
-import ctypes
-import errno
 import json
 import os
 import shutil
-import struct
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from auto_xdp.bpf.syscall import (
-    BPF_MAP_LOOKUP_BATCH, BPF_MAP_LOOKUP_ELEM,
-    bpf, map_max_entries, map_value_size, obj_get,
-)
+from auto_xdp.bpf.maps import BpfArrayMap, BpfZonePortMap
 from auto_xdp.discovery import links
 from auto_xdp.discovery.listeners import _build_systemd_socket_map
-from auto_xdp.bpf.maps import BpfZonePortMap
+
+
+PortLists = tuple[list[int], list[int]]
 
 
 def _read_zone_ports(path: Path, value_format: str) -> dict[tuple[int, int], bool]:
@@ -52,7 +48,7 @@ def _merge_zone_ports(
 
 def read_xdp_ports(
     bpf_pin_dir: str, *, interfaces: list[str] | None = None,
-) -> tuple[list[int], list[int]]:
+) -> PortLists:
     """Read global ports, or effective ports for explicitly selected interfaces."""
     tcp_path = str(Path(bpf_pin_dir) / "tcp_whitelist")
     udp_path = str(Path(bpf_pin_dir) / "udp_whitelist")
@@ -63,63 +59,25 @@ def read_xdp_ports(
 
     def _read_array_ports(path: str) -> list[int]:
         try:
-            fd = obj_get(path)
+            array = BpfArrayMap(path, value_format=None)
         except OSError as exc:
             raise RuntimeError(f"Cannot open BPF map {path}: {exc}") from exc
         try:
-            n = map_max_entries(fd)
-            value_size = map_value_size(fd)
-            if value_size < 4:
-                raise RuntimeError(f"Invalid BPF map value size {value_size} for {path}")
-            keys_buf = ctypes.create_string_buffer(4 * n)
-            vals_buf = ctypes.create_string_buffer(value_size * n)
-            out_batch = ctypes.create_string_buffer(4)
-            attr = ctypes.create_string_buffer(56)
-            struct.pack_into(
-                "=QQQQIIQQ", attr, 0,
-                0,
-                ctypes.cast(out_batch, ctypes.c_void_p).value or 0,
-                ctypes.cast(keys_buf, ctypes.c_void_p).value or 0,
-                ctypes.cast(vals_buf, ctypes.c_void_p).value or 0,
-                n, fd, 0, 0,
-            )
-            try:
-                bpf(BPF_MAP_LOOKUP_BATCH, attr)
-            except OSError as exc:
-                if exc.errno != errno.ENOENT:
-                    # Sequential fallback for kernels without batch support
-                    k = ctypes.create_string_buffer(4)
-                    v = ctypes.create_string_buffer(value_size)
-                    la = ctypes.create_string_buffer(128)
-                    struct.pack_into(
-                        "=I4xQQ", la, 0, fd,
-                        ctypes.cast(k, ctypes.c_void_p).value or 0,
-                        ctypes.cast(v, ctypes.c_void_p).value or 0,
-                    )
-                    ports: list[int] = []
-                    for port in range(1, min(n, 65536)):
-                        try:
-                            struct.pack_into("=I", k, 0, port)
-                            bpf(BPF_MAP_LOOKUP_ELEM, la)
-                            if struct.unpack_from("=I", v, 0)[0]:
-                                ports.append(port)
-                        except OSError:
-                            continue
-                    return ports
-                # ENOENT means end-of-map; count in attr is updated.
-            fetched = struct.unpack_from("=I", attr, 32)[0]
-            return sorted({
-                struct.unpack_from("=I", keys_buf, i * 4)[0]
-                for i in range(fetched)
-                if struct.unpack_from("=I", vals_buf, i * value_size)[0]
-                and 0 < struct.unpack_from("=I", keys_buf, i * 4)[0] <= 65535
-            })
+            return sorted(port for port in array.active_ports() if 0 < port <= 65535)
         finally:
-            os.close(fd)
+            array.close()
 
-    tcp_ports, udp_ports = _read_array_ports(tcp_path), _read_array_ports(udp_path)
+    global_ports = _read_array_ports(tcp_path), _read_array_ports(udp_path)
+    return xdp_ports_for_interfaces(bpf_pin_dir, global_ports, interfaces)
+
+
+def xdp_ports_for_interfaces(
+    bpf_pin_dir: str, global_ports: PortLists, interfaces: list[str] | None,
+) -> PortLists:
+    """Apply zone overrides without changing the global counts for this sample."""
     if not interfaces:
-        return tcp_ports, udp_ports
+        return global_ports
+    tcp_ports, udp_ports = global_ports
     try:
         # Not if_nametoindex(): for a name that is no interface the kernel
         # runs modprobe twice, and this is asked again on every refresh.

@@ -1,6 +1,7 @@
 """Reading a port array back: every active slot, at a cost set by how many there are."""
 from __future__ import annotations
 
+from pathlib import Path
 import struct
 
 import pytest
@@ -11,6 +12,7 @@ from test_bpf_closed_maps import install, u32
 
 @pytest.fixture
 def kernel(monkeypatch, tmp_path):
+    monkeypatch.setattr(maps_mod, "map_is_mmapable_array", lambda fd: False)
     return install(monkeypatch, tmp_path)
 
 
@@ -75,5 +77,49 @@ def test_a_change_made_behind_the_cache_is_still_found(kernel):
         store[u32(22)] = u32(0)
         assert wrapper.verify() == 2
         assert wrapper.active_ports() == {40000}
+    finally:
+        wrapper.close()
+
+
+@pytest.mark.parametrize("fmt,item", [("=I", (7,)), ("=IIQQ", (1, 2, 3, 4))])
+def test_mapped_readback_uses_padded_slots_and_releases_mapping(kernel, monkeypatch, fmt, item):
+    path = kernel.pin("ports", 4, struct.calcsize(fmt))
+    kernel.by_path[path].max_entries = 65536
+    monkeypatch.setattr(maps_mod, "map_is_mmapable_array", lambda fd: True)
+    stride = (struct.calcsize(fmt) + 7) & ~7
+    data = bytearray(65536 * stride)
+    for slot in (0, 255, 256, 65535):
+        struct.pack_into(fmt, data, stride * slot, *item)
+    data[stride * 2 - 1] = 1  # Padding or an inactive policy's last field.
+    Path(path).write_bytes(data)
+    wrapper = maps_mod.BpfArrayMap(path, fmt)
+    mapping = wrapper._mapping
+    try:
+        assert mapping is not None and wrapper.active_ports() == {0, 255, 256, 65535}
+        assert wrapper.value(65535) == item
+        with pytest.raises(TypeError):
+            mapping[0] = 0
+        with open(path, "r+b") as stream:
+            stream.seek(256 * stride)
+            stream.write(bytes(stride))
+        assert wrapper.verify() == 1
+        assert wrapper.active_ports() == {0, 255, 65535}
+        assert not kernel.requests
+    finally:
+        wrapper.close()
+    assert mapping.closed
+    wrapper.close()
+
+
+def test_mapping_denied_falls_back_to_batch(kernel, monkeypatch):
+    path = pinned_array(kernel, 65536, "=I", {22: (1,)})
+    monkeypatch.setattr(maps_mod, "map_is_mmapable_array", lambda fd: True)
+    def unavailable(*args, **kwargs):
+        raise PermissionError("mapping denied")
+    monkeypatch.setattr(maps_mod.mmap, "mmap", unavailable)
+    wrapper = maps_mod.BpfArrayMap(path)
+    try:
+        assert wrapper.active_ports() == {22} and wrapper._mapping is None
+        assert kernel.requests == [("ports", maps_mod.BPF_MAP_LOOKUP_BATCH)]
     finally:
         wrapper.close()
