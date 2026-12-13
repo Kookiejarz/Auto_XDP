@@ -89,6 +89,7 @@ run_test() {
     local status=0
     local had_errexit=0
     local command_line=""
+    local work_dir=""
 
     command_line=$(_test_format_command "$@")
     test_log_info "START $name"
@@ -99,8 +100,14 @@ run_test() {
         set +e
     fi
 
-    output=$("$@" 2>&1)
+    # Each test gets a work directory of its own, removed when it ends.
+    work_dir=$(mktemp -d "${TMPDIR:-/tmp}/auto-xdp-test.XXXXXX") || work_dir=""
+    output=$(export TEST_WORK_DIR="$work_dir"; "$@" 2>&1)
     status=$?
+    if [[ -n "$work_dir" ]]; then
+        chmod -R u+rwx "$work_dir" 2>/dev/null
+        rm -rf "$work_dir"
+    fi
 
     if [[ $had_errexit -eq 1 ]]; then
         set -e
@@ -199,6 +206,64 @@ assert_file_contains() {
     local content
     content=$(<"$file")
     assert_contains "$content" "$needle" "$message"
+}
+
+# The installation paths of setup_xdp.sh, axdp and the runtime library, named
+# by the variables that hold them. use_test_install_paths moves each of them;
+# a test checks that sourcing the scripts leaves no other variable pointing at
+# the machine's own installation.
+TEST_INSTALL_PATH_VARIABLES=(
+    INSTALL_ROOT RELEASES_DIR CURRENT_LINK INSTALL_DIR PYTHON_LIB_DIR AUTO_XDP_PACKAGE_DIR
+    SYNC_SCRIPT RELAY_SCRIPT RUNNER_SCRIPT BPF_HELPER_INSTALLED XDP_OBJ_INSTALLED
+    SYNCOOKIE_OBJ_INSTALLED TC_SYNCOOKIE_OBJ_INSTALLED TC_EGRESS_OBJ_INSTALLED SOCK_STATE_OBJ_INSTALLED
+    CONFIG_DIR CONFIG_FILE TOML_CONFIG INSTALL_TRANSACTION_FILE MACHINE_STATE RUNTIME_STATE
+    APPROVAL_STORE RELAY_GROUP_MARKER HANDLERS_DIR
+    RUN_STATE_DIR INSTALL_LOCK_DIR BPF_PIN_DIR AXDP_CMD SYSTEMD_UNIT_DIR OPENRC_INIT_DIR
+)
+
+# Point every installation path into an empty directory of its own, so a test
+# sees a machine without Auto XDP (as CI does) and never reads or changes the
+# installation of the machine running it. Call it right after sourcing the
+# script under test; a test that needs a path of its own sets it afterwards.
+# It needs the work directory run_test gives each test, and stops the test
+# when there is none rather than fall back to the real paths.
+use_test_install_paths() {
+    if [[ -z "${TEST_WORK_DIR:-}" || ! -d "$TEST_WORK_DIR" ]]; then
+        printf 'use_test_install_paths: no test work directory; run the test with run_test\n' >&2
+        exit 1
+    fi
+    local root
+    root=$(mktemp -d "$TEST_WORK_DIR/install.XXXXXX") || exit 1
+    INSTALL_ROOT="$root/usr/local/lib/auto_xdp"
+    RELEASES_DIR="$INSTALL_ROOT/releases"
+    CURRENT_LINK="$INSTALL_ROOT/current"
+    INSTALL_DIR="$CURRENT_LINK"
+    PYTHON_LIB_DIR="$INSTALL_DIR/python"
+    AUTO_XDP_PACKAGE_DIR="$PYTHON_LIB_DIR/auto_xdp"
+    SYNC_SCRIPT="$INSTALL_DIR/xdp_port_sync.py"
+    RELAY_SCRIPT="$INSTALL_DIR/pkt_relay.py"
+    RUNNER_SCRIPT="$INSTALL_DIR/auto_xdp_start.sh"
+    BPF_HELPER_INSTALLED="$INSTALL_DIR/auto_xdp_bpf_helpers.py"
+    XDP_OBJ_INSTALLED="$INSTALL_DIR/xdp_firewall.o"
+    SYNCOOKIE_OBJ_INSTALLED="$INSTALL_DIR/xdp_syncookie.o"
+    TC_SYNCOOKIE_OBJ_INSTALLED="$INSTALL_DIR/tc_syncookie_handoff.o"
+    TC_EGRESS_OBJ_INSTALLED="$INSTALL_DIR/tc_egress_dispatch.o"
+    SOCK_STATE_OBJ_INSTALLED="$INSTALL_DIR/sock_state_track.o"
+    CONFIG_DIR="$root/etc/auto_xdp"
+    CONFIG_FILE="$CONFIG_DIR/auto_xdp.env"
+    TOML_CONFIG="$CONFIG_DIR/config.toml"
+    INSTALL_TRANSACTION_FILE="$CONFIG_DIR/install-transaction.json"
+    MACHINE_STATE="$CONFIG_DIR/machine-state.json"
+    RUNTIME_STATE="$CONFIG_DIR/runtime-state.json"
+    APPROVAL_STORE="$CONFIG_DIR/approval_requests.json"
+    RELAY_GROUP_MARKER="$CONFIG_DIR/.relay-group-created"
+    HANDLERS_DIR="$CONFIG_DIR/handlers"
+    RUN_STATE_DIR="$root/run/auto_xdp"
+    INSTALL_LOCK_DIR="$RUN_STATE_DIR/install.lock"
+    BPF_PIN_DIR="$root/sys/fs/bpf/xdp_fw"
+    AXDP_CMD="$root/usr/local/bin/axdp"
+    SYSTEMD_UNIT_DIR="$root/etc/systemd/system"
+    OPENRC_INIT_DIR="$root/etc/init.d"
 }
 
 finish_tests() {
