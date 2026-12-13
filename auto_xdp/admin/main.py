@@ -12,6 +12,7 @@ from auto_xdp.admin.runtime import (
     render_backend_json,
     render_backend_text,
 )
+from auto_xdp.admin.ssh_session import find_ssh_session
 
 
 def _cmd_backend(args: argparse.Namespace) -> int:
@@ -47,6 +48,18 @@ def _cmd_deactivate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ssh_session(args: argparse.Namespace) -> int:
+    session = find_ssh_session(os.environ, Path(args.proc_root), args.pid or os.getpid())
+    if session.detail:
+        print(session.detail, file=sys.stderr)
+    if session.kind == "listener":
+        for address, port in session.listeners:
+            print(f"listener {address} {port}")
+    else:
+        print(session.kind)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m auto_xdp.admin.main")
     parser.add_argument("--env-config", default="/etc/auto_xdp/auto_xdp.env")
@@ -63,6 +76,10 @@ def build_parser() -> argparse.ArgumentParser:
     deactivate = subparsers.add_parser("deactivate")
     deactivate.add_argument("--interface")
     deactivate.set_defaults(func=_cmd_deactivate)
+    ssh_session = subparsers.add_parser("ssh-session")
+    ssh_session.add_argument("--proc-root", default="/proc")
+    ssh_session.add_argument("--pid", type=int, default=0)
+    ssh_session.set_defaults(func=_cmd_ssh_session)
     return parser
 
 

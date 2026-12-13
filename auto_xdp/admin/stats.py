@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -14,6 +15,25 @@ from auto_xdp.telemetry.events import COUNTER_NAMES
 
 
 _NFT_CHAIN = "input"
+_AXDP_CMD = "/usr/local/bin/axdp"
+
+
+def _sudo_axdp_command() -> str:
+    """Spell axdp so that ``sudo`` finds it; mirrors sudo_axdp_command in the axdp wrapper.
+
+    RHEL-family sudoers set a secure_path without /usr/local/bin. The bare
+    name is kept only for the distro families whose stock sudoers resolve it.
+    """
+    try:
+        release = platform.freedesktop_os_release()
+    except OSError:
+        return _AXDP_CMD
+    ids = {release.get("ID", ""), *release.get("ID_LIKE", "").split()}
+    if ids & {"debian", "ubuntu", "suse", "arch", "alpine"} or any(
+        name.startswith("opensuse") for name in ids
+    ):
+        return "axdp"
+    return _AXDP_CMD
 
 
 def _decode_byte_counters(data: Any) -> tuple[int, int, int, int]:
@@ -100,7 +120,7 @@ def _read_xdp_rows(bpf_pin_dir: str) -> list[tuple[str, int, int]]:
     except (subprocess.CalledProcessError, json.JSONDecodeError, OSError) as exc:
         hint = ""
         if hasattr(os, "geteuid") and os.geteuid() != 0:
-            hint = " (reading pinned BPF maps needs root; try: sudo axdp stats)"
+            hint = f" (reading pinned BPF maps needs root; try: sudo {_sudo_axdp_command()} stats)"
         raise RuntimeError(f"Failed to read XDP counters: {exc}{hint}") from exc
 
     def _bytelist_to_int(lst: list) -> int:

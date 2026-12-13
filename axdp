@@ -33,6 +33,11 @@ PORTS_WATCH=0
 PORTS_INTERVAL=2
 IFACE=""
 BACKEND=""
+# A cold XDP load took about 15 s on a 2-vCPU host, and a fallback adds a
+# failed load, its diagnostic reload and an nftables sync on top of that.
+ENABLE_TIMEOUT=90
+CONFIG_UNREADABLE=0
+AXDP_INVOCATION=""
 
 usage() {
     cat <<'EOF'
@@ -40,7 +45,7 @@ Usage: axdp [command] [options]
 
 Commands:
   stats [args...]        Show Auto XDP statistics
-  tui [args...]          Open htop-like live TUI
+  tui [args...]          Open the live dashboard (traffic, events, maps, approvals)
   watch [args...]        Shorthand for: stats --watch
   ports [args...]        Show currently allowed TCP/UDP ports
   discover               Show discovered services and exposure decisions
@@ -48,7 +53,7 @@ Commands:
   explain PROTO/PORT     Explain one runtime endpoint authorization decision
   backend                Show active backend and runtime attachment state
   sync [args...]         Run one sync pass with automatic backend selection
-  check-update [args...] Compare installed files against GitHub and update
+  check-update [--yes] [--force]  Compare installed files against GitHub and update
   log-level [LVL]        Show or change daemon log level
   under-attack [on|off] Show or change under-attack mode
   start                  Start the installed service
@@ -104,6 +109,7 @@ Stats options:
 
 TUI options:
   --interval SEC       Refresh maps/ports/stats interval (default: 2)
+  --graph-interval SEC RX/TX sample interval (minimum 0.1, defaults to --interval)
   --socket PATH        pkt_relay Unix socket path
   --interface IFACE    Override interface autodetection
 
@@ -112,30 +118,54 @@ Ports options:
   --interval SEC       Refresh interval in seconds (default: 2)
 
 Check-update options:
-  --force              Apply all updates without prompting
+  -y, --yes            Approve the installation plan, and the settings resolved after
+                       it, without asking (unattended updates)
+  -f, --force          Also skip every other confirmation and replace without asking
+  Without a terminal and without either option the installer asks nobody: it
+  leaves the installation as it is and check-update exits with status 66.
 
 With no command, axdp runs: stats
 EOF
 }
 
+# An operator's start or restart lets the launcher attempt XDP again after an
+# automatic nftables fallback; the service manager's own restarts do not.
+# `start` on a running service starts nothing: released there, the attempt
+# would be made by the next automatic restart instead. "$@" tests for running.
+release_held_fallback() {
+    local action="$1"
+    shift
+    [[ "$action" == "restart" ]] \
+        || { [[ "$action" == "start" ]] && ! "$@" >/dev/null 2>&1; } || return 0
+    rm -f "${RUN_STATE_DIR}/xdp_fallback" 2>/dev/null || true
+}
+
 run_service_cmd() {
     local action="$1"
-    local service_status=0
+    local service_status=0 relay_action="$1"
 
     if command -v systemctl >/dev/null 2>&1 && [[ -d "$SYSTEMD_RUN_DIR" ]]; then
+        release_held_fallback "$action" systemctl is-active --quiet "$SERVICE_NAME"
         systemctl "$action" "$SERVICE_NAME" || service_status=$?
         if systemctl list-unit-files "${RELAY_SERVICE_NAME}.service" >/dev/null 2>&1; then
-            systemctl "$action" "$RELAY_SERVICE_NAME" || true
+            # The relay unit is PartOf the sync service: restarting that one
+            # has already restarted a running relay. Restarting the relay again
+            # would make two starts per command, and systemd refuses the sixth
+            # start in ten seconds. `start` joins the restart in progress and
+            # starts a relay that was not running.
+            [[ "$action" != "restart" ]] || relay_action=start
+            systemctl "$relay_action" "$RELAY_SERVICE_NAME" || true
         else
-            echo "Relay service not installed yet. Re-run setup_xdp.sh --force to install ${RELAY_SERVICE_NAME}." >&2
+            echo "Relay service not installed yet. Re-run setup_xdp.sh to install ${RELAY_SERVICE_NAME}." >&2
         fi
         return "$service_status"
     fi
 
     if command -v rc-service >/dev/null 2>&1; then
+        release_held_fallback "$action" rc-service "$SERVICE_NAME" status
         rc-service "$SERVICE_NAME" "$action" || service_status=$?
         rc-service "$RELAY_SERVICE_NAME" "$action" 2>/dev/null || \
-            echo "Relay service not installed yet. Re-run setup_xdp.sh --force to install ${RELAY_SERVICE_NAME}." >&2
+            echo "Relay service not installed yet. Re-run setup_xdp.sh to install ${RELAY_SERVICE_NAME}." >&2
         return "$service_status"
     fi
 
@@ -145,6 +175,7 @@ run_service_cmd() {
 
 run_status() {
     local service_status=0 backend_status=0
+    require_config
     run_service_cmd status || service_status=$?
     printf '\nAuto XDP protection health\n'
     run_backend "$@" || backend_status=$?
@@ -280,7 +311,8 @@ run_uninstall() {
         read -r -a uninstall_ifaces <<< "${IFACES:-${IFACE:-}}"
     fi
     if [[ ${#uninstall_ifaces[@]} -eq 0 ]]; then
-        printf 'Cannot determine protected interfaces. Retry with: sudo axdp uninstall IFACE...\n' >&2
+        printf 'Cannot determine protected interfaces. Retry with: sudo %s uninstall IFACE...\n' \
+            "$(sudo_axdp_command)" >&2
         return 1
     fi
 
@@ -380,7 +412,7 @@ sys.exit(any(row.get("kind") == "bpf" and
     if command -v nft >/dev/null 2>&1; then
         # Keep tracking alive if any data-plane detach could not be verified.
         if [[ $failures -eq 0 ]]; then
-            PYTHONPATH="${PYTHON_LIB_DIR}" python3 -m auto_xdp.bpf.conntrack --remove || failures=1
+            PYTHONPATH="${PYTHON_LIB_DIR}" python3 -c "$PY_BOOTSTRAP" auto_xdp.bpf.conntrack --remove || failures=1
         fi
         nft delete table "$NFT_FAMILY" "$NFT_TABLE" >/dev/null 2>&1 || true
         if nft list table "$NFT_FAMILY" "$NFT_TABLE" >/dev/null 2>&1; then
@@ -429,6 +461,7 @@ sys.exit(any(row.get("kind") == "bpf" and
 
     _remove_owned_tree "${BPF_PIN_DIR}_next" "xdp_fw_next" || failures=1
     _remove_owned_tree "${BPF_PIN_DIR}_rollback" "xdp_fw_rollback" || failures=1
+    _remove_owned_tree "${BPF_PIN_DIR}_verifier" "xdp_fw_verifier" || failures=1
     _remove_owned_tree "$BPF_PIN_DIR" "xdp_fw" || failures=1
     _remove_owned_tree "$INSTALL_ROOT" "auto_xdp" || failures=1
     _remove_owned_tree "$RUN_STATE_DIR" "auto_xdp" || failures=1
@@ -453,14 +486,36 @@ ensure_installed() {
 
 
 load_config() {
-    local cli_iface="$IFACE"
-    if [[ -f "$CONFIG_FILE" ]]; then
+    local cli_iface="$IFACE" config_dir="${CONFIG_FILE%/*}"
+    if [[ -f "$CONFIG_FILE" && -r "$CONFIG_FILE" ]]; then
         # shellcheck disable=SC1091
         source "$CONFIG_FILE"
+    elif [[ -f "$CONFIG_FILE" || ( -d "$config_dir" && ! -x "$config_dir" ) ]]; then
+        # The installed file is root-only (and behind an unsearchable directory
+        # its existence cannot even be checked). An ordinary user must still
+        # get usage errors and the require_root hint, so the failure waits for
+        # the first step that needs the settings: see require_config.
+        if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+            printf 'axdp: cannot read %s\n' "$CONFIG_FILE" >&2
+            exit 1
+        fi
+        CONFIG_UNREADABLE=1
     fi
     if [[ -n "$cli_iface" ]]; then
         IFACE="$cli_iface"
     fi
+}
+
+# Interfaces and install paths come from the environment file. A command that
+# uses them must not carry on with built-in defaults when the file is there
+# but could not be read.
+require_config() {
+    [[ $CONFIG_UNREADABLE -eq 1 ]] || return 0
+    printf 'axdp: cannot read %s (permission denied)\n' "$CONFIG_FILE" >&2
+    # Only an ordinary user gets here (load_config), so this prints the same
+    # hint as for any other command that needs root, and exits.
+    require_root "$AXDP_INVOCATION"
+    exit 77
 }
 
 # Fail fast with a uniform hint when a state-changing subcommand runs without
@@ -468,8 +523,26 @@ load_config() {
 # EPERM first (config rewrite, pinned map access, systemctl, ...).
 require_root() {
     [[ ${EUID:-$(id -u)} -eq 0 ]] && return 0
-    printf 'axdp %s needs root; try: sudo axdp %s\n' "$*" "$*" >&2
+    printf 'axdp %s needs root; try: sudo %s %s\n' "$*" "$(sudo_axdp_command)" "$*" >&2
     exit 77
+}
+
+# The spelling of this command that works after "sudo". sudoers on RHEL-family
+# hosts set a secure_path without /usr/local/bin, where "sudo axdp" answers
+# "command not found". An ordinary user can neither read that setting nor ask
+# sudo without a password prompt or a logged refusal, so the bare name is
+# kept only for the distro families whose stock sudoers resolve it; the full
+# path works everywhere.
+sudo_axdp_command() {
+    local ids=""
+    ids=$(sed -n -e 's/^ID=//p' -e 's/^ID_LIKE=//p' \
+        "${OS_RELEASE_FILE:-/etc/os-release}" 2>/dev/null | tr "\"'\n" '   ') || ids=""
+    case " $ids " in
+        *" debian "*|*" ubuntu "*|*" suse "*|*" opensuse"*|*" arch "*|*" alpine "*)
+            printf 'axdp\n' ;;
+        *)
+            printf '%s\n' "$AXDP_CMD" ;;
+    esac
 }
 
 # Drop CWD from sys.path before delegating to a module so an `auto_xdp/`
@@ -479,6 +552,7 @@ PY_BOOTSTRAP='import sys, runpy; sys.path[:] = [p for p in sys.path if p]; runpy
 run_py_module() {
     local module="$1"
     shift
+    require_config
     AUTO_XDP_APPROVAL_STORE="$APPROVAL_STORE" PYTHONPATH="${PYTHON_LIB_DIR}" \
         python3 -c "$PY_BOOTSTRAP" "$module" "$@"
 }
@@ -486,6 +560,7 @@ run_py_module() {
 require_admin_cli_runtime() {
     local command="$1"
 
+    require_config
     if PYTHONPATH="${PYTHON_LIB_DIR}" python3 -c '
 import sys
 sys.path[:] = [p for p in sys.path if p]
@@ -512,8 +587,12 @@ if sys.argv[1] not in choices:
     fi
 
     printf 'Installed auto_xdp Python support package is too old for: axdp %s\n' "$command" >&2
-    printf 'Refresh the installed package and wrapper with: sudo axdp check-update --force\n' >&2
-    printf 'Or reinstall from this checkout with: bash setup_xdp.sh --force\n' >&2
+    # Neither command is given --force here: that also answers every other
+    # question of the installer, and stops irqbalance.
+    printf 'Refresh the installed package and wrapper with: sudo %s check-update\n' \
+        "$(sudo_axdp_command)" >&2
+    printf 'Or reinstall from this checkout with: bash setup_xdp.sh\n' >&2
+    printf 'Both show their plan and ask before changing anything; add --yes to run them unattended.\n' >&2
     exit 1
 }
 
@@ -601,25 +680,103 @@ run_explain() {
 }
 
 run_allow() {
-    require_admin_cli_runtime allow
     require_root "allow"
+    require_admin_cli_runtime allow
     [[ -f "$TOML_CONFIG" ]] || run_config init
     run_admin_config allow "$@"
 }
 
 run_deny() {
-    require_admin_cli_runtime deny
     require_root "deny"
+    require_admin_cli_runtime deny
     run_admin_config deny "$@"
 }
 
+# sudo's env_reset drops SSH_CONNECTION, so the inherited environment alone
+# says nothing: the admin CLI also inspects the ancestors of this process. It
+# prints "none", "unknown" (SSH is involved but its listener cannot be named),
+# or one "listener ADDRESS PORT" line per SSH listener that has to stay
+# reachable. The address selects the ingress zone whose grant counts: a
+# wildcard sshd granted in the public zone is still blocked in every other one.
 remote_access_is_granted() {
-    [[ -n "${SSH_CONNECTION:-}" ]] || return 0
-    local _client_ip _client_port _server_ip server_port explanation
-    read -r _client_ip _client_port _server_ip server_port <<< "$SSH_CONNECTION"
-    [[ "$server_port" =~ ^[0-9]+$ ]] || return 1
-    explanation=$(run_admin_config explain "tcp/$server_port") || return 1
-    grep -q '^ALLOW$' <<< "$explanation" && ! grep -q '^BLOCK$' <<< "$explanation"
+    local session kind address port
+    session=$(SSH_CONNECTION="${SSH_CONNECTION:-}" run_admin_runtime \
+        ssh-session --proc-root "$AUTO_XDP_PROC_ROOT" --pid "$$") || return 1
+    [[ -n "$session" ]] || return 1
+    while read -r kind address port; do
+        case "$kind" in
+            none) ;;
+            listener)
+                [[ "$port" =~ ^[0-9]+$ ]] || return 1
+                run_admin_config check-ingress "tcp/$port" "$address" < /dev/null || return 1
+                ;;
+            *) return 1 ;;
+        esac
+    done <<< "$session"
+}
+
+# Progress of a wait, on standard error: what scripts read from standard
+# output stays as it is. A terminal gets one line, rewritten when its text
+# changes and erased when the wait ends. Anything else (a pipe, a log, a
+# TERM=dumb terminal) gets $2 once and no control characters. A closed or
+# full standard error must not end the command that is waiting (set -e).
+WAIT_STATUS_WIDTH=0
+WAIT_STATUS_SHOWN=""
+
+# The widest text that stays on one row of the terminal on standard error:
+# its last column is left free, where terminals differ on when they wrap.
+# Fails when the terminal does not say how wide it is.
+wait_status_room() {
+    local rows="" columns=""
+    read -r rows columns < <(stty size <&2 2>/dev/null) || true
+    [[ "$columns" =~ ^[1-9][0-9]*$ ]] || return 1
+    printf '%s\n' "$((columns - 1))"
+}
+
+# $1 is what is being waited for and $2 the seconds waited so far.
+wait_status() {
+    local what="$1" elapsed="... ${2}s" plain="$3" live="" room="" width=0
+    if [[ -t 2 && "${TERM:-dumb}" != dumb ]]; then
+        live="${what}${elapsed}"
+        [[ "$live" != "$WAIT_STATUS_SHOWN" ]] || return 0
+        WAIT_STATUS_SHOWN="$live"
+        # Padded to the previous width: a shorter text leaves no remainder.
+        width=$WAIT_STATUS_WIDTH
+        # A text wider than the terminal wraps, and the carriage return then
+        # rewrites only its last row: every update would leave a row behind.
+        # The seconds show that the wait is alive, so the description gives way.
+        if room=$(wait_status_room); then
+            (( room >= ${#elapsed} )) || return 0
+            (( ${#live} <= room )) || live="${what:0:room-${#elapsed}}${elapsed}"
+            (( width <= room )) || width=$room
+        fi
+        printf '\r%-*s' "$width" "$live" >&2 2>/dev/null || true
+        (( ${#live} <= width )) || width=${#live}
+        WAIT_STATUS_WIDTH=$width
+    elif [[ -z "$WAIT_STATUS_SHOWN" ]]; then
+        printf '%s\n' "$plain" >&2 2>/dev/null || true
+        WAIT_STATUS_SHOWN="$plain"
+    fi
+}
+
+wait_status_end() {
+    local room="" width=$WAIT_STATUS_WIDTH
+    if [[ $width -gt 0 ]]; then
+        ! room=$(wait_status_room) || (( width <= room )) || width=$room
+        printf '\r%*s\r' "$width" '' >&2 2>/dev/null || true
+    fi
+    WAIT_STATUS_WIDTH=0
+    WAIT_STATUS_SHOWN=""
+}
+
+# The launcher writes its PID here once select_backend has finished, then
+# execs the daemon in place: a live PID means that launch is the one running.
+# Anything observed earlier is what the previous launch left behind, or a
+# backend the launcher is about to replace.
+backend_settled() {
+    local pid=""
+    read -r pid 2>/dev/null < "${RUN_STATE_DIR}/backend_settled" || true
+    [[ "$pid" =~ ^[0-9]+$ && -d "$AUTO_XDP_PROC_ROOT/$pid" ]]
 }
 
 run_enable() {
@@ -636,6 +793,12 @@ run_enable() {
         echo "Allow it first, or use axdp enable --force from a recovery console." >&2
         return 1
     fi
+    # The marker of the launch being replaced must not pass for the new one.
+    # Removed while nothing has changed yet, so a failure needs no rollback.
+    if ! rm -f "${RUN_STATE_DIR}/backend_settled"; then
+        echo "Enable failed: cannot clear ${RUN_STATE_DIR}/backend_settled; policy mode left unchanged." >&2
+        return 1
+    fi
     run_admin_config policy mode enforce >/dev/null || return 1
     if ! run_service_cmd restart; then
         run_admin_config policy mode audit >/dev/null || true
@@ -643,21 +806,42 @@ run_enable() {
         echo "Enable failed; policy returned to audit mode." >&2
         return 1
     fi
-    # Service managers return before the launcher finishes attaching the data plane.
-    local deadline=$((SECONDS + 40)) backend_report
-    until backend_report=$(run_backend 2>&1); do
+    # Service managers return while the launcher is still choosing: it may try
+    # XDP for many seconds and then fall back, or replace an nftables table
+    # with XDP. Health only counts once that choice is final.
+    local deadline=$((SECONDS + ENABLE_TIMEOUT)) backend_report=""
+    local waiting_since=$SECONDS waiting_for=""
+    until backend_settled && backend_report=$(run_backend 2>&1); do
         if (( SECONDS >= deadline )); then
-            printf 'Enable failed: backend did not become healthy within 40 seconds.\n%s\n' \
-                "$backend_report" >&2
+            wait_status_end
+            if backend_settled; then
+                printf 'Enable failed: backend did not become healthy within %s seconds.\n' \
+                    "$ENABLE_TIMEOUT" >&2
+            else
+                printf 'Enable failed: the launcher did not finish selecting a backend within %s seconds.\n' \
+                    "$ENABLE_TIMEOUT" >&2
+                printf 'Data plane left in place (not selected by this launch):\n' >&2
+                backend_report=$(run_backend 2>&1) || true
+            fi
+            printf '%s\n' "$backend_report" >&2
             SYSTEMD_PAGER=cat PAGER=cat run_service_cmd status >&2 || true
             if ! run_disable audit; then
                 echo "Automatic rollback failed; check axdp status before retrying." >&2
             fi
             return 1
         fi
+        waiting_for="Loading the firewall and selecting its backend"
+        ! backend_settled || waiting_for="Waiting for the backend to report healthy"
+        wait_status "$waiting_for" "$((SECONDS - waiting_since))" \
+            "Loading the firewall and waiting for its backend to settle (up to ${ENABLE_TIMEOUT} seconds)..."
         sleep 0.2
     done
+    wait_status_end
     echo "Auto XDP enforcement enabled."
+    if [[ "$(sed -n 's/^Preferred *: *//p' <<< "$backend_report")" == "auto" \
+            && "$(sed -n 's/^Backend *: *//p' <<< "$backend_report")" == "nftables" ]]; then
+        echo "Note: XDP is not active. Backend preference \"auto\" settled on the nftables fallback."
+    fi
     printf '%s\n' "$backend_report"
 }
 
@@ -729,14 +913,20 @@ run_tui() {
 }
 
 run_check_update() {
-    local force=0
+    local -a setup_args=(--check-update)
+    local status=0
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --force|-f) force=1; shift ;;
+            --yes|-y) setup_args+=(--yes); shift ;;
+            --force|-f) setup_args+=(--force); shift ;;
             -h|--help)
-                printf 'Usage: axdp check-update [--force]\n'
-                printf '  --force   Apply all updates without prompting\n'
+                printf 'Usage: axdp check-update [--yes] [--force]\n'
+                printf '  -y, --yes     Approve the installation plan, and the settings resolved after\n'
+                printf '                it, without asking (unattended updates)\n'
+                printf '  -f, --force   Also skip every other confirmation and replace without asking\n'
+                printf 'Exit status: that of the installer. 66 means it had a question and no terminal\n'
+                printf 'to ask on; the installation was not changed. Use --yes.\n'
                 exit 0
                 ;;
             *)
@@ -757,23 +947,25 @@ run_check_update() {
     [[ "$source_ref" =~ ^[0-9a-fA-F]{40}$ ]] \
         || { printf 'GitHub returned an invalid commit SHA\n' >&2; exit 1; }
     local setup_url="https://raw.githubusercontent.com/Kookiejarz/Auto_XDP/${source_ref}/setup_xdp.sh"
-    local tmp_setup
-    tmp_setup=$(mktemp)
-    trap 'rm -f "$tmp_setup"' EXIT
+    # Not a local: the EXIT trap runs after this function has returned.
+    CHECK_UPDATE_SETUP=$(mktemp)
+    trap 'rm -f "$CHECK_UPDATE_SETUP"' EXIT
 
     printf 'Fetching setup_xdp.sh from GitHub...\n'
-    if ! curl --proto '=https' --tlsv1.2 -sSfL "$setup_url" -o "$tmp_setup"; then
+    if ! curl --proto '=https' --tlsv1.2 -sSfL "$setup_url" -o "$CHECK_UPDATE_SETUP"; then
         printf 'Failed to fetch setup_xdp.sh\n' >&2
         exit 1
     fi
 
-    if [[ $force -eq 1 ]]; then
-        AUTO_XDP_SOURCE_REF="$source_ref" AUTO_XDP_FORCE_REMOTE=1 \
-            bash "$tmp_setup" --check-update --force
-    else
-        AUTO_XDP_SOURCE_REF="$source_ref" AUTO_XDP_FORCE_REMOTE=1 \
-            bash "$tmp_setup" --check-update
+    AUTO_XDP_SOURCE_REF="$source_ref" AUTO_XDP_FORCE_REMOTE=1 \
+        bash "$CHECK_UPDATE_SETUP" "${setup_args[@]}" || status=$?
+    # The installer shows its plan and asks before it changes the installation.
+    # With nobody to ask it names its own flag and ends with a status that it
+    # keeps for this outcome (setup_xdp.sh --help); axdp takes the same flag.
+    if [[ $status -eq 66 ]]; then
+        printf 'The installation was not changed. To update without a terminal, run: axdp check-update --yes\n' >&2
     fi
+    return "$status"
 }
 
 
@@ -883,13 +1075,13 @@ run_approval() {
     shift || true
     case "$sub" in
         list|history)
-            require_admin_cli_runtime approval
             require_root "approval $sub"
+            require_admin_cli_runtime approval
             run_admin_config approval "$sub" "$@"
             ;;
         request|approve|reject|revoke)
-            require_admin_cli_runtime approval
             require_root "approval $sub"
+            require_admin_cli_runtime approval
             [[ -f "$TOML_CONFIG" ]] || run_config init
             run_admin_config approval "$sub" "$@"
             ;;
@@ -902,8 +1094,8 @@ run_approval() {
 }
 
 run_approval_api() {
-    require_admin_cli_runtime approval-api
     require_root "approval-api"
+    require_admin_cli_runtime approval-api
     run_admin_config approval-api "$@"
 }
 
@@ -989,6 +1181,14 @@ run_exclude() {
 main() {
     local cmd="${1:-stats}"
 
+    # Help never reads the root-only configuration.
+    case "$cmd" in
+        help|-h|--help)
+            usage
+            return 0
+            ;;
+    esac
+    AXDP_INVOCATION="${*:-stats}"
     load_config
 
     case "$cmd" in
@@ -1115,9 +1315,6 @@ main() {
         uninstall)
             shift || true
             run_uninstall "$@"
-            ;;
-        help|-h|--help)
-            usage
             ;;
         *)
             run_stats "$@"

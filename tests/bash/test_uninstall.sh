@@ -61,6 +61,7 @@ fi
 
 for path in \
     "$BPF_PIN_DIR" "${BPF_PIN_DIR}_next" "${BPF_PIN_DIR}_rollback" \
+    "${BPF_PIN_DIR}_verifier" \
     "$RUN_STATE_DIR" /etc/auto_xdp /usr/local/lib/auto_xdp \
     /usr/local/bin/axdp \
     /etc/systemd/system/xdp-port-sync.service \

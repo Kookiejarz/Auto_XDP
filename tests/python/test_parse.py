@@ -2,6 +2,8 @@
 
 from unittest import mock
 
+import pytest
+
 from auto_xdp.admin import stats
 from tests.python.support import REPO_ROOT
 
@@ -68,6 +70,38 @@ def test_missing_packet_totals_are_not_invented_from_overlapping_stages(tmp_path
         rows = {name: count for name, count, _ in stats._read_xdp_rows(str(pin))}
     assert rows["TCP_DROP"] == rows["SYN_RATE_DROP"] == 10
     assert rows["XDP_TOTAL"] == rows["XDP_DROP_TOTAL"] == -1
+
+
+@pytest.mark.parametrize(
+    ("os_release", "command"),
+    [
+        ({"ID": "rhel", "ID_LIKE": "centos fedora"}, "/usr/local/bin/axdp"),
+        ({"ID": "rocky", "ID_LIKE": "rhel centos fedora"}, "/usr/local/bin/axdp"),
+        ({"ID": "fedora"}, "/usr/local/bin/axdp"),
+        ({"ID": "gentoo"}, "/usr/local/bin/axdp"),
+        ({}, "/usr/local/bin/axdp"),
+        (OSError("no os-release"), "/usr/local/bin/axdp"),
+        ({"ID": "debian"}, "axdp"),
+        ({"ID": "ubuntu", "ID_LIKE": "debian"}, "axdp"),
+        ({"ID": "arch"}, "axdp"),
+        ({"ID": "opensuse-leap", "ID_LIKE": "suse opensuse"}, "axdp"),
+        ({"ID": "opensuse-tumbleweed"}, "axdp"),
+        ({"ID": "sles", "ID_LIKE": "suse"}, "axdp"),
+        ({"ID": "alpine"}, "axdp"),
+    ],
+)
+def test_unprivileged_counter_read_hints_a_command_sudo_can_run(tmp_path, os_release, command):
+    """RHEL-family sudoers leave /usr/local/bin out of secure_path: "sudo axdp" is not found there."""
+    pin = tmp_path / "xdp_fw"
+    pin.mkdir()
+    (pin / "pkt_counters").touch()
+    with mock.patch.object(stats.shutil, "which", return_value="bpftool"), \
+         mock.patch.object(stats.subprocess, "check_output", side_effect=OSError("Operation not permitted")), \
+         mock.patch.object(stats.platform, "freedesktop_os_release", side_effect=[os_release]), \
+         mock.patch.object(stats.os, "geteuid", return_value=1000), \
+         pytest.raises(RuntimeError) as failure:
+        stats._read_xdp_rows(str(pin))
+    assert str(failure.value).endswith(f"(reading pinned BPF maps needs root; try: sudo {command} stats)")
 
 
 def test_ipv6_fragment_header_is_always_fail_closed():
