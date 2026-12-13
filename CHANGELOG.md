@@ -5,6 +5,11 @@ All notable changes to this project are documented in this file.
 ## Unreleased
 
 ### Fixed
+- The installer checks all three staged shell entry points individually.
+  Upgrades check target XDP ownership before choosing a backend and preserve
+  unrelated attachments on removed interfaces unless explicitly approved.
+- The first reconciliation now schedules retries on discovery or apply
+  failure, including on backends without a separate map verifier.
 - A failed policy update no longer closes every authorized service. Ports that
   the update did not touch keep their confirmed admission; only the ports it
   was changing stay closed until an update completes. Everything is still
@@ -33,11 +38,80 @@ All notable changes to this project are documented in this file.
   (`[nftables] family = "ip"` or `"ip6"`). Its endpoint rules carried a family
   selector that nft accepts only in an `inet` table, so every policy update
   was refused.
+- The daemon, the dashboard and `axdp` port listings release kernel map read
+  buffers as soon as each read finishes instead of holding them until Python's
+  garbage collector runs. Memory use stays flat instead of climbing by tens of
+  megabytes (hundreds with the dashboard open on Python 3.14).
 - The XDP backend looks up each zone interface once per policy update instead
   of once per port and endpoint. With the default `tailscale0`/`wg0` zone
   interfaces absent, an update on a host with many services no longer takes
   seconds or starts thousands of `modprobe` helpers, and "Configured zone
   interface does not exist" is logged once per update.
+- `axdp tui` works on limited terminals such as serial consoles and rescue
+  shells: it starts on `vt100`, `ansi` and monochrome terminals instead of
+  exiting, marks the selected row and the active tab in reverse video where
+  colours are unavailable, and draws frames, meters and graphs in plain ASCII
+  when the locale is not UTF-8 (for example under `LC_ALL=C`) or when asked to
+  with `sudo AUTO_XDP_TUI_GLYPHS=ascii axdp tui`. A terminal it cannot use
+  (`TERM` unset or unknown, `dumb`, or output that is not a terminal) is
+  reported in one line that says what to change.
+- With SELinux in enforcing mode (seen on RHEL 10), the systemd service could
+  not use the XDP backend and ran on nftables without saying why. Its launcher
+  was left in systemd's own SELinux domain, where `ip` and `tc` may not use the
+  BPF programs the service loaded and the launcher cannot write its temporary
+  files. Both service units now start inside the service domain; reinstalling
+  or upgrading rewrites them. A handler egress dispatcher that cannot be
+  attached is now reported with the interface that failed and `tc`'s own
+  reason. The installer and `axdp` still have to be run from an unconfined
+  session (the default for root logins) on such hosts.
+- Upgrading with `bash setup_xdp.sh` as an ordinary user works again. The
+  installer reads the existing installation's root-only configuration and state
+  through sudo instead of stopping at "Validating candidate configuration".
+  Copies of root-only files are kept in a private directory and removed when
+  the installer exits.
+- An upgrade started from inside the source checkout no longer fails at the
+  backend step when the ICMP module is enabled. The runtime and the launcher
+  imported the `auto_xdp/` directory of the working directory instead of the
+  installed package, so the handler object was looked up in the checkout; `axdp
+  sync` run from a checkout of another version had the same problem. Every
+  Python start made by the runtime now ignores the working directory.
+- An interrupted installation is recovered no matter which directory the
+  installer is started from.
+- On distributions whose sudo does not search `/usr/local/bin` (RHEL,
+  AlmaLinux, Rocky Linux, Fedora), the commands printed by the installer
+  summary and by `axdp` are spelled `sudo /usr/local/bin/axdp ...`, so they run
+  as printed. Output is unchanged where `sudo axdp` works.
+- `axdp help`, usage errors and the `needs root; try: sudo ...` hint work again
+  for an ordinary user on an installed host. The CLI no longer stops with
+  `Permission denied` on the root-only `/etc/auto_xdp/auto_xdp.env`; commands
+  that need its settings say that the file cannot be read and exit 77.
+- `axdp enable` reports the backend the launcher actually settled on. It used
+  to print whichever backend looked healthy right after the service restart,
+  which could be XDP a few seconds before a fallback to nftables, or the
+  reverse. It now waits until the launcher has finished choosing (up to 90
+  seconds instead of 40) and says so when backend preference `auto` ended on
+  the nftables fallback.
+- `sudo axdp enable` checks the SSH session it is run from again. sudo removes
+  `SSH_CONNECTION`, so the lock-out guard was silently skipped; the session is
+  now found through the parent processes, also behind `su` and inside a tmux or
+  screen started over SSH. The check follows the zone of the address the
+  session arrived on, so a wildcard sshd granted in the public zone is not
+  refused because other zones have no grant. `--force` and use from a local
+  console are unchanged.
+- With `preferred_backend = "auto"`, a host that fell back to nftables after
+  one failed XDP activation no longer stays on nftables for good. XDP is
+  attempted again on the first start after a boot, after `axdp disable`, and
+  when `axdp restart`, `axdp enable` or `axdp start` (of a stopped service) is
+  run; nftables keeps filtering during the attempt and stays in place if it
+  fails. Restarts by the service manager and `axdp sync` keep the fallback, so
+  a crashing service does not reload XDP every few seconds.
+- Applying a built-in module (ICMP, SYN cookie, Minecraft) with `axdp handler
+  apply` or from the dashboard now waits until the restarted policy controller
+  has finished loading before it reports the result, so the program it names is
+  the one that stays. It used to report the program loaded by the apply itself,
+  which the controller replaced a few seconds later. An apply takes
+  correspondingly longer, and fails if the controller has not finished starting
+  after 90 seconds.
 - The sync daemon no longer wakes itself up. Processes it starts for a policy
   update (`podman ps`, `docker ps`, `nft`, `bpftool`) and the `modprobe`
   helpers the kernel ran for absent zone interfaces such as `tailscale0`/`wg0`
@@ -54,6 +128,26 @@ All notable changes to this project are documented in this file.
 - Zone interfaces that do not exist are looked up without making the kernel run
   `modprobe` at all, and so is the interface given to `axdp ports` and the
   other port listings.
+- A container started within five seconds of the previous policy update is
+  picked up when the container listing is next refreshed, instead of waiting
+  for the 30-second periodic check.
+- A UDP port that a service opens some seconds after it started (.NET, Java,
+  DNS servers, a game server's query port), a UDP socket that a running
+  program opens or closes, and with the nftables backend any such listener,
+  are picked up within about two seconds instead of at the 30-second periodic
+  check. None of them comes with a process start or exit of its own, and only
+  TCP listeners on the XDP backend had a kernel event. The daemon now reads the
+  kernel's socket tables once a second for them (about a third of a
+  millisecond of CPU time) and updates its policy only for a listener that has
+  lasted two readings. A UDP socket that sends queries counts only while it has
+  no peer and only if it lasts over a second, so the per-query source ports of
+  DNS resolvers that connect them (unbound, systemd-resolved, glibc) or close
+  them within a second cause no updates. Updates it asks for back to back are
+  spaced 2, 4, 8 and 16 seconds apart and then 30, and an update for another
+  reason once such a pause is over takes the next turn, so a steady stream of
+  listeners that each last a few seconds (a media server's per-call ports)
+  costs at most one update every 30 seconds after its first minute, and on a
+  host that has nothing else to update for, none beyond the periodic one.
 - A policy update with nothing to change uses less than half the CPU time it
   did: unused slots of the per-port kernel maps are no longer decoded one by
   one.
@@ -61,8 +155,142 @@ All notable changes to this project are documented in this file.
   208 KiB default, so a burst of short-lived processes no longer overflows it
   ("No buffer space available; reconnecting proc connector"), which cost five
   seconds without process events and two extra policy updates each time.
+- A reinstall or upgrade keeps the interfaces the existing installation covers
+  again when `config.toml` has the `[interfaces]` table the installer writes
+  (`mode = "auto"`, `include` and `exclude` empty). That table counted as an
+  interface policy, so every run discovered interfaces anew. On a Docker host
+  an upgrade that had covered only `eth0` attached XDP to `docker0` and every
+  `br-*` bridge as well, where the bogon filter dropped the containers' own
+  outgoing traffic (private source addresses). A table that includes or
+  excludes interfaces, or sets `mode = "explicit"`, still decides on its own.
+- When a reinstall stops covering an interface, it removes the handler egress
+  dispatcher (`tc` egress filter, pref 49153) from it along with the XDP
+  program. It used to stay attached until removed by hand.
+- A first installation on a host that runs Docker, Podman or CNI containers no
+  longer selects the container bridges (`docker0`, `br-*`, `podman0`, `cni0`).
+  Automatic interface selection keeps a bridge only while an Ethernet, bond,
+  VLAN or TAP port is enslaved to it; a bridge whose ports are all veth, or
+  that has none, receives only what the host's containers send, and XDP there
+  dropped their outgoing traffic as bogons. `axdp status` no longer lists such
+  bridges as interfaces the installation leaves unprotected. A bridge named in
+  `[interfaces] include` or on the installer's command line is still covered.
+- With `[abuseipdb] enabled = true`, starting or reloading the firewall no
+  longer logs "Bad file descriptor" errors or attaches the new firewall
+  generation with an empty blocklist. A reload carries the running blocklist
+  over, so listed addresses stay blocked across it; on a cold start the
+  blocklist is empty until the daemon's first refresh a few seconds later, and
+  the start says so.
+- Rebuilding the daemon's backend while the AbuseIPDB blocklist is being
+  written to the kernel map ends the write at once instead of finishing it or
+  writing to maps that were already closed.
+- A blocklist download that the server cut short, or a `base_url` without
+  `https://`, no longer stops AbuseIPDB updates until the next restart: the
+  failed download is logged and tried again.
+- After a failed AbuseIPDB refresh the next attempt comes after 60 seconds,
+  then 120, 240 and so on up to `refresh_seconds`, instead of a full refresh
+  interval later, so a first download that fails on a cold start no longer
+  leaves the blocklist empty for an hour. Each failed refresh logs one line
+  that says what failed, what the blocklist holds now and when the next attempt
+  is.
+- With several `[abuseipdb]` sources, a source that cannot be downloaded no
+  longer takes its addresses out of the blocklist: the other sources' addresses
+  are added and nothing is removed until every source can be fetched again.
+- The AbuseIPDB sources `s10090d` and `s100120d` can be loaded: the kernel
+  blocklist map holds 1,048,576 addresses instead of 262,144 and uses memory
+  only for the addresses that are loaded (about 14 MB per 100,000). The
+  installer's reload, or the first start of the service after an upgrade,
+  replaces a firewall generation that still has the smaller map and carries the
+  running blocklist over. A blocklist that does not fit the map is refused
+  before anything is written, and the log line gives the number of addresses
+  and the size of the map.
+- An unknown name in `[abuseipdb] sources`, a value that is not a list, or
+  `enabled = true` with an empty list is a configuration error named in one
+  line instead of a warning at every refresh or a silent fallback to `s1003d`.
+- `axdp enable` and `axdp mode enforce` start the firewall in a third of the
+  time or less: the check of the pinned map layout reads one bpftool listing
+  instead of starting about 55 bpftool processes (12 seconds down to under half
+  a second on a 2-vCPU host).
+- Several `axdp` service commands in a row (for example `axdp restart`, `axdp
+  enable` and `axdp mode enforce` within ten seconds) no longer leave the
+  packet event relay failed. systemd refused it ("start of the service was
+  attempted too often"; "Start request repeated too quickly" in the journal)
+  while the commands still exited 0. These commands, the installer and a
+  rollback started the relay twice; they now start it once.
+- A successful `axdp check-update` no longer risks ending with an "unbound
+  variable" error when it removes the downloaded installer.
+- `axdp tui` ends quietly with exit status 130 on Ctrl-C instead of printing a
+  Python traceback; during a module change it still lets the change finish and
+  prints how it ended.
+- Dashboard: the traffic panel no longer leaves stray characters such as `peak
+  1.00 Mb/s/s` between full redraws, and changing the graph interval no longer
+  clears an unrelated message in the footer, such as the result of a failed
+  Apply.
+- Dashboard: event fields the relay reports as null are shown as `-` instead of
+  the text `None`.
+- Dashboard: the traffic graph is drawn in plain ASCII wherever the rest of the
+  dashboard is (non-UTF-8 locale or `AUTO_XDP_TUI_GLYPHS=ascii`).
+- Dashboard: panel footers no longer end in a cut value. The Maps memory total
+  and unknown count, the Sources page's GeoIP database dates (now shown as the
+  build day) and the Overview ports hints are each shown whole or left out.
+- Declining the installer's transaction summary ends the run with exit status 1
+  instead of 0, so `bash setup_xdp.sh && next-command` stops. A run that needs
+  an answer and has no terminal to ask on ends with exit status 66, a status no
+  other outcome uses; `--help` lists the exit statuses.
+- When the installer's output is redirected to a file or a pipe, the
+  transaction summary, `Transaction cancelled.` and what a refusal leaves
+  unchanged are also shown on the terminal that asks `Is this ok [y/N]`.
+- An upgrade started without root no longer asks for approval of a plan that
+  says `pending` for interfaces and policy: the summary states what it cannot
+  read yet, and the installer asks once more, with the resolved interfaces,
+  policy mode and downloads, before it changes the runtime, the firewall or a
+  service. `--yes` and `--force` skip both questions and record the resolved
+  settings in the output.
+- An installation started as an ordinary user passes `--yes` on to its
+  privileged backend phase, so an approved run is no longer asked about
+  irqbalance there, and a non-root upgrade is no longer asked whether to unload
+  Auto XDP's own XDP program.
+- A `config.toml` the installer cannot use (a syntax error, an unknown
+  `policy.mode`, a value of the wrong type) is reported in one `[ERR]` line
+  that names the file and the reason and says the installation was not changed,
+  instead of a Python traceback. Starting the installer without its
+  accompanying files stops with `The installer's sources are incomplete`.
+- The installer's `Transaction failed during ...` line no longer names a check
+  that was merely reported as missing earlier in the same step.
+- Upgrades no longer accumulate old releases under
+  `/usr/local/lib/auto_xdp/releases`: after a successful install the active
+  release, its rollback target and the newest other one are kept and the rest
+  are removed. Only directories the installer named itself are removed; the
+  transaction summary and the result list what is kept and removed, and a
+  release that cannot be removed is a warning.
+- The release of an installation that failed or was interrupted is removed when
+  it rolls back, or before the next installation starts, and no longer takes
+  the place of a working release when old releases are pruned. A first
+  installation that fails before its release goes into service says so instead
+  of reporting the release as retained or adopted just before removing it.
+- After recovering an interrupted installation, the transaction summary and the
+  result name the same rollback target and the same removed releases; where the
+  summary could not read the installation state, the resolved settings show the
+  difference before anything is changed.
+- Hints printed after a failed prerequisite, and by `axdp` for an outdated
+  installed package or a relay service that is not installed yet, no longer
+  recommend `--force`: they name the plain command, which shows its plan and
+  asks, and `--yes` for unattended use.
 
 ### Changed
+- The sync daemon subscribes to listener changes and can still read older
+  relays. A burst of samples shares a wakeup. A full sample queue no longer
+  prevents a subscribed daemon from receiving a listener change hint.
+- Protected TCP endpoints reuse policy inputs and fingerprints within a
+  projection. The dashboard shares global port reads within a refresh
+  and uses read-only array mappings when available.
+- The source installer previews its changes and asks for confirmation before
+  requesting privileges or installing dependencies. Use `--yes` in unattended
+  jobs. Installation progress now shows five stages and a final result.
+- Dashboard: the header now states the firewall's health in one place (`● OK`,
+  or the first problem and how many more there are). The events page shows one
+  packet per line. Table headers use one style on every page, module rows are
+  coloured by state and show file paths only for the selected row, the traffic
+  graphs state their peak, and small map tables report whole percentages.
 - Sources listed in `[trusted_ips]` are exempt from the bogon filter in both
   the XDP and nftables backends. A private management or VPC network can now be
   trusted instead of turning the filter off; trust still never opens a port
@@ -78,6 +306,88 @@ All notable changes to this project are documented in this file.
   (bogon filtering off, per-address rate-limit buckets, no global UDP cap).
 - New configurations leave under-attack mode off, so packet decisions are
   visible in `axdp tui` by default. Existing configuration files are unchanged.
+- Floods no longer make every CPU queue behind packet-event recording or the
+  ICMP rate limiter. Each CPU records at most 256 drop events and 64 allow
+  events per second and counts the rest under the new `EVENT_RATE_LIMITED` and
+  `EVENT_ALLOW_RATE_LIMITED` counters (both in `axdp stats`; sampled drops are
+  flagged in the dashboard header). Pass/drop decisions and all other counters
+  are unchanged. The first start after upgrading reloads the XDP program, and
+  protocol handlers built against the previous headers must be rebuilt.
+- Starting, reloading and installing the XDP firewall no longer requests a full
+  verifier log on every program load, which took several seconds and wrote a
+  temporary file of about 90 MB each time. Set `AUTO_XDP_VERIFIER_SUMMARY=1` in
+  the installer's or launcher's environment to get the verifier summary line
+  back. A failed load is still diagnosed with `bpftool -d`, and its report is
+  limited to the verifier summary and the last 200 lines of each log
+  (`AUTO_XDP_VERIFIER_LOG_LINES`) instead of the whole log.
+- `axdp backend` and `axdp status` say why a host is on nftables and how to get
+  XDP tried again: the cause of the failed activation is shown as `Fallback`,
+  with a `Retry XDP` line. nftables selected by the installer, or with
+  `preferred_backend = "nftables"`, is kept as before.
+- Dashboard: applying, saving or installing a module on the Handlers page no
+  longer freezes the screen. It shows a spinner, the step in progress (for
+  example `loading programs and syncing policy`) and the seconds elapsed, and
+  ignores keys until the change is complete. A successful Apply then shows the
+  state read back from the kernel, such as `● loaded · program 57` in green, or
+  what is true instead and why, and keeps following the Handlers list while the
+  page stays open. Ctrl-C while waiting for another handler change leaves at
+  once with nothing changed; once a change has begun it is completed first.
+  Terminals without UTF-8 get an ASCII spinner.
+- The installer shows its logo and the `Auto XDP Installer` header again, at
+  the start of the run before the transaction summary. Its own progress lines
+  read `Auto XDP Transaction Summary` and `Auto XDP [n/5] ...`, so logs that
+  also contain package-manager output (dnf's `Transaction Summary`, dnf5's
+  `[1/5]` progress) can be checked reliably.
+- The installer's `--yes` approves exactly what the transaction summary states.
+  With `--check-update`, local files that differ from GitHub are reported and
+  kept (`--force` replaces them), and a running irqbalance is left alone. On a
+  first installation that enforces, an XDP program attached by another tool is
+  listed in the summary and unloaded without a second question once the summary
+  is approved; one the summary could not list is asked about on a terminal and
+  stops a `--yes` run, naming `--force`. `--help` and the README describe what
+  `--yes` and `--force` each approve.
+- The installer's `Source` line, the result summary and `release.json` say
+  `with uncommitted changes` when the checkout being installed differs from its
+  `HEAD`.
+- With `[geoip] enabled = true`, the installer provides the dashboard's
+  `maxminddb` reader: it uses version 2.7 or newer from the system Python, or
+  downloads one pinned, SHA-256-verified release (3.3.0, pure Python) from PyPI
+  into the release. An upgrade carries that reader over from the release it
+  replaces when its files match the pinned ones, so an upgrade without a route
+  to PyPI keeps the country and ASN columns. The transaction summary says
+  whether the reader is carried over or downloaded, a failed download is a
+  warning, and nothing is downloaded while GeoIP is off.
+- `axdp check-update` accepts `--yes` / `-y` for unattended updates and passes
+  it to the installer. Without a terminal it says to run `axdp check-update
+  --yes` and exits with the installer's status 66; `axdp help` and `axdp
+  check-update --help` describe that status.
+- `axdp enable` and `axdp mode enforce` say what they are waiting for while the
+  firewall loads: one status line with the elapsed seconds on a terminal
+  (shortened to stay on one row of a narrow one), a single plain line
+  otherwise, both on standard error so scripts reading standard output see no
+  change.
+- The launcher reports irqbalance as information instead of a warning: it may
+  re-place NIC interrupts, filtering is unaffected, and the remedy named
+  survives a reboot (`systemctl disable --now irqbalance`, or `rc-service` /
+  `rc-update` where systemd does not run it, then `axdp restart`). Nothing is
+  said on single-CPU hosts or for interfaces without interrupts of their own.
+- Dashboard: the Overview draws received and sent traffic as a graph sampled on
+  its own clock (`g` on the Overview or `axdp tui --graph-interval SEC`,
+  minimum 0.1 s) and gives recent events the full width; the Host resources
+  panel (CPU, memory, load) is removed, and `axdp help` describes `axdp tui` as
+  the live dashboard instead of "htop-like".
+- Dashboard: the table that has the focus is marked with `›` and a highlighted
+  title; where colours are unavailable the title is bold instead, so reverse
+  video still marks only the selected row, the active tab and input fields.
+- Dashboard: `d` on the Events page shows each packet's endpoints, interface,
+  length and reason under its row; the country and ASN columns and the
+  source-network line appear only when a GeoIP database is enabled and could be
+  opened. With `[geoip] enabled = true` and no `maxminddb` reader, the Sources
+  and Health pages say to rerun `setup_xdp.sh`, which installs it.
+- `config.toml`: the `[abuseipdb]` comments list the eight source names, say
+  that each list contains the shorter ones, give the size and kernel memory of
+  the 3d, 60d and 120d lists, and state that `enabled = false` leaves earlier
+  entries in the kernel map unused.
 
 ### Documentation
 - Refreshed the README with a theme-aware logo, grouped icon badges, clearer

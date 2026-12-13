@@ -117,6 +117,45 @@ Install the latest published release:
 )
 ```
 
+When installing from this checkout, run `bash setup_xdp.sh` and review the
+transaction summary. Enter `y` to start, or press Enter to cancel; a cancelled
+run exits with status 1.
+
+For unattended installs, pass `--yes`. It approves exactly what the summary
+states, including the settings the summary announces as resolved after the
+prerequisite checks. Nothing else is approved: with `--check-update`, local
+files that differ from GitHub are reported and kept, a running `irqbalance` is
+left alone, and an XDP program that another tool attached is unloaded only when
+the summary listed it (otherwise the run stops and says so). `--force` approves
+all of these without asking. Without a terminal and without either flag the
+installer changes nothing and exits with status 66, which no other outcome
+uses.
+
+On an upgrade, the installer compares the XDP program on each target with
+the pinned Auto XDP generations, including any interrupted switch. If it
+cannot identify the program, it stops before switching backends. Check the
+attachment before considering `--force`. When retiring an interface, the
+installer rechecks the XDP program ID after the switch and only removes a
+TC dispatcher whose ID matches a previous Auto XDP pin.
+
+An upgrade started without root cannot read the saved configuration before
+`sudo` is available. The summary says so, and the installer asks once more when
+it knows the interfaces and the policy mode, before it changes the runtime, the
+firewall, or a service.
+
+With `[geoip] enabled = true` and no `maxminddb` 2.7 or newer in the system
+Python, the installer downloads one pinned, checksum-verified `maxminddb`
+release from PyPI for the dashboard. An upgrade carries that reader over from
+the release it replaces when its files are exactly the pinned ones, so it is
+not downloaded again and an upgrade without a route to PyPI keeps the country
+and ASN columns. The summary says which of the two will happen.
+
+After an upgrade, the active release, its rollback target, and the newest
+other release stay in `/usr/local/lib/auto_xdp/releases`; the summary names the
+older ones that are removed. The release of an installation that failed or was
+interrupted is not kept: it is removed when that installation rolls back, or
+before the next one starts.
+
 For [source installation, interface selection, and upgrades](https://github.com/Kookiejarz/Auto_XDP/wiki/Installation-and-Upgrade),
 see the installation guide.
 
