@@ -69,8 +69,16 @@ preferred_backend = "auto"
 [interfaces]
 # auto reads kernel interface types, not name prefixes. Loopback, veth,
 # dummy/ifb/netkit and non-Ethernet (e.g. TUN/WireGuard) links are excluded.
-# Bridges, bonds, VLANs, TAP and unknown types remain candidates. Use exclude
-# for container bridges you do not want covered, or include for a stable list.
+# Bonds, VLANs, TAP and unknown types remain candidates, and so does a bridge
+# with such a port enslaved. A bridge with only veth ports or none (Docker's
+# docker0 and br-*, Podman, CNI) is left out: only the host's own containers
+# send into it. Name it in include to cover it anyway. Use exclude for other
+# interfaces you do not want covered, or include for a stable list.
+# With include and exclude both empty, a reinstall or upgrade keeps the
+# interfaces the existing installation covers; discovery runs on a first
+# install or when none of them exists any more. A non-empty exclude discovers
+# again on every run. To change the interfaces, set include, or pass them or
+# --all-interfaces to the installer.
 mode = "auto"
 include = []
 exclude = []
@@ -95,8 +103,13 @@ max_history_send = 5000
 # TUI-side event scrollback kept in the local client process.
 tui_max_events = 500
 
-# Optional local IP information for the TUI; no online lookup or auto-download.
-# Install the geoip extra in the Python environment used by axdp tui.
+# Optional local IP information for the TUI. Lookups read the local databases
+# named below: nothing is looked up online and no database is downloaded.
+# The reader is the maxminddb Python package. With enabled = true, setup_xdp.sh
+# uses maxminddb 2.7 or newer when the system Python has it, and otherwise
+# downloads one pinned, checksum-verified release from PyPI into the installed
+# release; run the installer again after enabling. With enabled = false it
+# downloads nothing.
 [geoip]
 enabled = false
 country_db = "" # e.g. /usr/share/GeoIP/GeoLite2-Country.mmdb
@@ -296,16 +309,29 @@ enabled = []
 [abuseipdb]
 # Threat-intel blocklist: drops source IPs listed in borestad/blocklist-abuseipdb.
 # No API key required. trusted_ips still bypass AbuseIPDB (trusted wins).
-# enabled = false  →  maps stay empty, no traffic blocked (fail-open).
+# enabled = false  →  nothing is downloaded and the blocklist is not consulted,
+# so it blocks no traffic (fail-open). Entries loaded while it was enabled
+# stay in the kernel map, unused, until the firewall is next reloaded.
 enabled = false
 
-# Blocklist sources to fetch (confidence score 100 = max confidence).
-# Available windows: 1d, 3d, 7d, 14d, 30d, 60d, 90d, 120d.
+# Blocklist sources to fetch (confidence score 100 = max confidence), one per
+# reporting window: s1001d, s1003d, s1007d, s10014d, s10030d, s10060d,
+# s10090d, s100120d (1 to 120 days). Any other name is a configuration error.
 # Shorter windows = fewer stale entries (esp. for IPv6 SLAAC privacy churn).
+# Each list contains the shorter ones, so one source is enough.
+# As published on 2026-12-02: 3d about 97,000 addresses (12 MB of kernel
+# memory once loaded), 60d about 230,000 (30 MB), 120d about 360,000 (49 MB).
+# The kernel map holds 1,048,576 addresses and all of these fit, with room
+# for the old and the new list together while one replaces the other. A list
+# that does not fit is not loaded in part: the blocklist stays as it was and
+# every refresh logs "map update failed" with the two numbers.
 # Example: sources = ["s1003d"]  or  sources = ["s10030d"]
 sources = ["s1003d"]
 
 # Refresh interval in seconds. Minimum 60s. Recommended: 3600 (1 hour).
+# A refresh that fails is tried again after 60s, then 120s, 240s, ... up to
+# this interval. While one of several sources cannot be downloaded, the
+# addresses of the others are added and none is removed.
 refresh_seconds = 3600
 
 [port_handlers]

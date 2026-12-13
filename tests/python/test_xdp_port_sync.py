@@ -37,8 +37,10 @@ import auto_xdp.state as state_mod
 
 @pytest.fixture(autouse=True)
 def isolated_bpf_pins(tmp_path, monkeypatch):
-    # Fake maps must not inspect the host's root-only BPF filesystem.
+    # Fake maps must not inspect the host's root-only BPF filesystem, and the
+    # backend must not read the running service's state under /run/auto_xdp.
     monkeypatch.setattr(cfg, "BPF_PIN_DIR", str(tmp_path / "bpf"))
+    monkeypatch.setenv("RUN_STATE_DIR", str(tmp_path / "run"))
 
 
 def make_addr(ip: str, port: int):
@@ -2343,7 +2345,7 @@ class SyncerVerifyTriggerTests(unittest.TestCase):
         # after each of them the retries start over at the debounce delay.
         times = self._watch_failing_applies(seconds=16.0, events=(6.0, 12.0))
         gaps = [round(later - earlier, 1) for earlier, later in zip(times, times[1:])]
-        after_last_event = [at for at in times if at > 12.0]
+        after_last_event = [at for at in times if at >= 12.0]
         self.assertEqual([round(at - after_last_event[0], 1) for at in after_last_event[1:3]], [0.4, 1.4], times)
         self.assertLess(len(times), 16)
         self.assertEqual(gaps[:3], [0.4, 1.0, 2.0])

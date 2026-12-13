@@ -120,6 +120,7 @@ tc_tcp_handlers prog_array 4 4 65536
 tc_udp_handlers prog_array 4 4 65536
 tc_proto_handlers prog_array 4 4 256
 handler_eg_stats percpu_array 4 8 6
+abuseipdb_v4 lpm_trie 8 4 1048576
 hblk4 ${rate4}
 hblk6 ${rate6}
 udp_hv4 ${rate4}

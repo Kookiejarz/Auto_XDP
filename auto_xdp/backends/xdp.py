@@ -254,6 +254,10 @@ class XdpBackend(PortBackend):
     # Why a config reload could not activate ICMP; while set, the reply gate
     # is left out of the runtime flags this backend writes and confirms.
     _icmp_gate_held: str | None = None
+    # Opened by start_background_refresh() or carry_over_blocklist(), never
+    # by a reconcile: the data path alone reads the blocklist.
+    _risk_maps: BpfRiskMaps | None = None
+    _abuseipdb_syncer: AbuseIPDBSyncer | None = None
     # SYN-cookie SYN-ACKs must decline ECN where the listener would.
     _TCP_ECN_SYSCTL = Path("/proc/sys/net/ipv4/tcp_ecn")
 
@@ -435,25 +439,59 @@ class XdpBackend(PortBackend):
             log.debug("rate outer maps opened; per-port rate-limit isolation active.")
         except OSError as exc:
             log.debug("rate outer maps unavailable (%s); per-port rate-limit isolation inactive.", exc)
-        self._risk_maps: BpfRiskMaps | None = None
-        self._abuseipdb_syncer: AbuseIPDBSyncer | None = None
+
+    def _open_risk_maps(self) -> BpfRiskMaps | None:
+        if self._risk_maps is None:
+            try:
+                self._risk_maps = BpfRiskMaps(self.config.ABUSEIPDB_RISK_MAP_PATH4)
+            except OSError as exc:
+                log.warning("AbuseIPDB map unavailable (%s); the blocklist cannot be loaded.", exc)
+        return self._risk_maps
+
+    def start_background_refresh(self) -> None:
+        """Start the work that only a long-running owner of this backend wants.
+
+        Downloading and loading the AbuseIPDB blocklist takes seconds on a
+        thread of its own. A caller that reconciles once and leaves would be
+        closing the map under that thread, and whatever part of the list had
+        been written by then is what its generation would enforce.
+        """
+        if not self.config.ABUSEIPDB_ENABLED or self._abuseipdb_syncer is not None:
+            return
+        risk_maps = self._open_risk_maps()
+        if risk_maps is None:
+            return
+        self._abuseipdb_syncer = AbuseIPDBSyncer(
+            risk_maps,
+            base_url=self.config.ABUSEIPDB_BASE_URL,
+            sources=self.config.ABUSEIPDB_SOURCES,
+            refresh_seconds=self.config.ABUSEIPDB_REFRESH_SECONDS,
+        )
+        self._abuseipdb_syncer.start()
+
+    def carry_over_blocklist(self, live_pin_dir: str) -> int | None:
+        """Give this candidate generation the blocklist the running one enforces.
+
+        A candidate's maps are created empty. Attached like that it would
+        block no listed address until the daemon's first refresh had loaded
+        the list again. Returns the number of entries carried over, or None
+        when there is no running blocklist to copy: on a cold start that
+        first refresh is what fills the map.
+        """
+        own_path = self.config.ABUSEIPDB_RISK_MAP_PATH4
+        live_path = os.path.join(live_pin_dir, os.path.basename(own_path))
+        if (not self.config.ABUSEIPDB_ENABLED or os.path.abspath(live_path) == os.path.abspath(own_path)
+                or not os.path.exists(live_path)):
+            return None
+        risk_maps = self._open_risk_maps()
+        if risk_maps is None:
+            return None
         try:
-            if self.runtime_config_map is not None:
-                self._risk_maps = BpfRiskMaps(
-                    self.config.ABUSEIPDB_RISK_MAP_PATH4,
-                    self.runtime_config_map,
-                )
-            if self.config.ABUSEIPDB_ENABLED and self._risk_maps is not None:
-                self._abuseipdb_syncer = AbuseIPDBSyncer(
-                    self._risk_maps,
-                    base_url=self.config.ABUSEIPDB_BASE_URL,
-                    sources=self.config.ABUSEIPDB_SOURCES,
-                    refresh_seconds=self.config.ABUSEIPDB_REFRESH_SECONDS,
-                )
-                self._abuseipdb_syncer.start()
-            log.debug("AbuseIPDB risk maps opened.")
+            return risk_maps.carry_over(live_path)
         except OSError as exc:
-            log.debug("AbuseIPDB maps unavailable (%s); AbuseIPDB blocking inactive.", exc)
+            log.warning("AbuseIPDB blocklist could not be carried over from %s (%s); "
+                        "the daemon's first refresh loads it.", live_pin_dir, exc)
+            return None
 
     def _desired_udp_zone_values(self, desired: BackendProjection) -> dict[tuple[int, int], int]:
         values: dict[tuple[int, int], int] = {}
@@ -1019,6 +1057,13 @@ class XdpBackend(PortBackend):
             return True
 
     def close(self) -> None:
+        # The refresh thread writes its map until stop() returns.
+        if self._abuseipdb_syncer is not None:
+            self._abuseipdb_syncer.stop()
+            self._abuseipdb_syncer = None
+        if self._risk_maps is not None:
+            self._risk_maps.close()
+            self._risk_maps = None
         if hasattr(self, "endpoint_map"):
             self.endpoint_map.close()
         self.tcp_map.close()
@@ -1051,10 +1096,6 @@ class XdpBackend(PortBackend):
         for outer in (self.syn4_outer, self.syn6_outer, self.udprt4_outer, self.udprt6_outer):
             if outer is not None:
                 outer.close()
-        if self._abuseipdb_syncer is not None:
-            self._abuseipdb_syncer.stop()
-        if self._risk_maps is not None:
-            self._risk_maps.close()
 
     def get_applied_state(self) -> AppliedState:
         with _interface_round():

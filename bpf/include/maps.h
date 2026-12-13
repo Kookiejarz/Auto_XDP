@@ -316,11 +316,17 @@ struct {
 // AbuseIPDB threat-intel blocklist (IPv4 only — upstream does not publish
 // IPv6 lists). Populated by Python syncer from borestad/blocklist-abuseipdb.
 // max_entries is a ceiling, not a preallocation: BPF_F_NO_PREALLOC means
-// memory only grows with actual inserts. Sized with headroom to fit
-// s100-90d (~267k entries) without truncation.
+// memory only grows with actual inserts, by about 140 bytes of kernel
+// memory per address (x86_64, kernel 6.12). The syncer writes a new list
+// before it removes the old one, so the map has to hold both for a moment.
+// The ceiling leaves room for that with the largest list upstream publishes,
+// s100-120d (about 360,000 addresses on 2026-12-02), even when old and new
+// have no address in common, and for that list to grow to 2.9 times its
+// size. The syncer refuses a list that cannot fit and leaves the map as it
+// was rather than partly loaded.
 struct {
     __uint(type, BPF_MAP_TYPE_LPM_TRIE);
-    __uint(max_entries, 262144);
+    __uint(max_entries, 1048576);
     __type(key, struct trusted_v4_key);
     __type(value, __u32);
     __uint(map_flags, BPF_F_NO_PREALLOC);

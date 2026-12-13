@@ -10,7 +10,8 @@ from auto_xdp import config as cfg
 from auto_xdp.backends import NftablesBackend, PortBackend, XdpBackend
 from auto_xdp.config import apply_toml_config, load_toml_config
 from auto_xdp.state import ApplyResult
-from auto_xdp.discovery.listeners import DiscoveryError, get_listening_ports
+from auto_xdp.discovery.listener_check import ListenerCheck, listening_sockets
+from auto_xdp.discovery.listeners import DiscoveryError, container_listing_refresh_in, get_listening_ports
 from auto_xdp.discovery.notifications import NotificationReceiver
 from auto_xdp.policy import resolve_desired_state
 
@@ -30,6 +31,11 @@ DEBOUNCE_MAX_WAIT_SECONDS = 1.0
 # Event-triggered reconciles also perform a full discovery, so this interval is
 # the maximum time the daemon may go without re-reading the system state.
 FULL_RECONCILE_INTERVAL_SECONDS = 30.0
+# How often the socket tables are read for listeners that came or went with
+# no event of their own (a late UDP bind, any listener under nftables). A
+# listener counts after two readings, so it is noticed within two intervals
+# (ListenerCheck spaces out reconciles it requests back to back).
+LISTENER_CHECK_INTERVAL_SECONDS = 1.0
 # A reconcile that failed or could not be confirmed is retried on its own, at
 # first after the debounce delay and then with doubling pauses up to the full
 # reconcile interval. Discovery events and reloads still sync immediately.
@@ -186,15 +192,18 @@ def watch(
     last_event_t: float | None = None
     first_event_t: float | None = None
     immediate = False
-    last_reconcile_t = 0.0
+    last_reconcile_t: float | None = None
     apply_retry_at: float | None = None
     apply_retry_delay: float | None = None
     last_stale_check_t = 0.0
+    container_refresh_at: float | None = None
     last_conntrack_check_t: float | None = None
     conntrack_check_interval = CONNTRACK_CHECK_INTERVAL_SECONDS
     reload_requested = False
-    mode_only_synced = False
+    last_verification_t: float | None = None
     notifications = NotificationReceiver(cfg.RINGBUF_SOCKET_PATH, monotonic=monotonic)
+    listener_check = ListenerCheck(lambda **options: listening_sockets(**options), monotonic=monotonic)
+    next_listener_check = monotonic() + LISTENER_CHECK_INTERVAL_SECONDS
 
     def _on_sighup(signum: int, frame: object) -> None:
         nonlocal reload_requested
@@ -204,59 +213,62 @@ def watch(
     previous_sighup = signal.signal(signal.SIGHUP, _on_sighup)
 
     def _sync() -> dict[str, object]:
+        nonlocal container_refresh_at
+        listener_check.reconcile_started()
         if mode is None and not explain:
-            return sync_once(backend, dry_run)
-        return sync_once(backend, dry_run, mode=mode, explain=explain)
+            report = sync_once(backend, dry_run)
+        else:
+            report = sync_once(backend, dry_run, mode=mode, explain=explain)
+        # A round that reused a container listing may have missed a container
+        # that the events behind it announced; no further event will follow.
+        stale_for = container_listing_refresh_in()
+        container_refresh_at = None if stale_for is None else monotonic() + stale_for
+        return report
+
+    def _retry(retried: bool) -> float:
+        nonlocal apply_retry_at, apply_retry_delay
+        # A new event or reload can resolve the error. Back off only when
+        # the previous scheduled retry itself failed.
+        if apply_retry_delay is None or not retried:
+            apply_retry_delay = min(cfg.DEBOUNCE_SECONDS, APPLY_RETRY_MAX_SECONDS)
+        else:
+            apply_retry_delay = min(max(apply_retry_delay * 2, APPLY_RETRY_MIN_SECONDS),
+                                    APPLY_RETRY_MAX_SECONDS)
+        apply_retry_at = monotonic() + apply_retry_delay
+        return apply_retry_delay
+
+    def _verify() -> bool:
+        """Has a standalone map check found drift or failed to read the maps?"""
+        nonlocal last_verification_t
+        if backend is None or not hasattr(backend, "verify_kernel_state"):
+            return False
+        try:
+            return bool(backend.verify_kernel_state())
+        except (OSError, RuntimeError) as exc:
+            log.error("Kernel verification failed, keeping existing policy: %s", exc)
+            return True
+        finally:
+            last_verification_t = monotonic()
 
     try:
         notifications.start()
         while True:
-            # Observe/audit are useful without root or an installed backend.
-            needs_backend = (mode or cfg.POLICY_MODE) not in {"observe", "audit"}
-            if not needs_backend:
-                if backend is not None:
-                    backend.close()
-                    backend = None
-                if not mode_only_synced:
-                    try:
-                        _sync()
-                        last_reconcile_t = monotonic()
-                        mode_only_synced = True
-                    except DiscoveryError as exc:
-                        log.error("Initial discovery failed; retrying: %s", exc)
-                        last_reconcile_t = monotonic()
-                        continue
-            # Re-initialize backend if needed
-            elif backend is None:
-                mode_only_synced = False
-                try:
-                    backend = open_backend(backend_name)
-                    log.info("Backend initialized.")
-                    _sync()
-                    last_reconcile_t = monotonic()
-                    last_event_t = first_event_t = None
-                    immediate = False
-                except DiscoveryError as exc:
-                    log.error("Initial discovery failed; keeping existing policy: %s", exc)
-                    last_reconcile_t = monotonic()
-                    continue
-                except (OSError, RuntimeError) as exc:
-                    log.error("Failed to open backend: %s. Retrying in 5s...", exc)
-                    time.sleep(5)
-                    continue
-
             now = monotonic()
-            timeout = min(1.0, max(0.0, FULL_RECONCILE_INTERVAL_SECONDS - (now - last_reconcile_t)))
+            initial = last_reconcile_t is None
+            timeout = 1.0
+            if last_reconcile_t is not None:
+                timeout = min(timeout, max(0.0, FULL_RECONCILE_INTERVAL_SECONDS - (now - last_reconcile_t)))
             if last_event_t is not None and first_event_t is not None:
                 timeout = min(timeout, max(0.0, min(
                     cfg.DEBOUNCE_SECONDS - (now - last_event_t),
                     DEBOUNCE_MAX_WAIT_SECONDS - (now - first_event_t),
                 )))
-            if apply_retry_at is not None:
-                timeout = min(timeout, max(0.0, apply_retry_at - now))
+            for due_at in (apply_retry_at, container_refresh_at, next_listener_check):
+                if due_at is not None:
+                    timeout = min(timeout, max(0.0, due_at - now))
             if immediate:
                 timeout = 0.0
-            notification = notifications.wait(timeout)
+            notification = None if initial else notifications.wait(timeout)
             if notification is not None:
                 first_event_t = (notification.first_seen if first_event_t is None
                                  else min(first_event_t, notification.first_seen))
@@ -305,13 +317,18 @@ def watch(
                     )
                     backend.close()
                     backend = None
-                last_event_t = monotonic() - cfg.DEBOUNCE_SECONDS
-                first_event_t = last_event_t
                 immediate = True
-                continue  # Re-evaluate mode and backend ownership after publishing config.
 
-            if backend is None and needs_backend:
-                continue
+            # Observe/audit can run without root or an installed backend.
+            needs_backend = (mode or cfg.POLICY_MODE) not in {"observe", "audit"}
+            if not needs_backend and backend is not None:
+                backend.close()
+                backend = None
+
+            if monotonic() >= next_listener_check:
+                next_listener_check = monotonic() + LISTENER_CHECK_INTERVAL_SECONDS
+                if listener_check.changed():
+                    immediate = True
 
             now = monotonic()
             event_due = immediate or (
@@ -321,55 +338,78 @@ def watch(
                 )
             )
             retry_due = apply_retry_at is not None and now >= apply_retry_at
-            if event_due or retry_due or now - last_reconcile_t >= FULL_RECONCILE_INTERVAL_SECONDS:
-                log.debug("Sync triggered by %s.", "event" if event_due else
-                          "apply retry" if retry_due else "periodic safety check")
-                apply_retry_at = None
+            refresh_due = container_refresh_at is not None and now >= container_refresh_at
+            if (event_due or retry_due or refresh_due or last_reconcile_t is None
+                    or now - last_reconcile_t >= FULL_RECONCILE_INTERVAL_SECONDS):
+                log.debug("Sync triggered by %s.", "startup" if initial else "event" if event_due else
+                          "apply retry" if retry_due else
+                          "aged container listing" if refresh_due else "periodic safety check")
+                apply_retry_at = container_refresh_at = None
                 retried = retry_due and not event_due
                 # Consume only this round's hints; the receiver retains new ones during apply.
                 last_event_t = first_event_t = None
                 immediate = False
+                if needs_backend and backend is None:
+                    try:
+                        backend = open_backend(backend_name)
+                        last_verification_t = last_conntrack_check_t = None
+                        conntrack_check_interval = CONNTRACK_CHECK_INTERVAL_SECONDS
+                        # A dry run writes nothing, the blocklist included.
+                        if not dry_run and hasattr(backend, "start_background_refresh"):
+                            backend.start_background_refresh()
+                        log.info("Backend initialized.")
+                    except (OSError, RuntimeError) as exc:
+                        log.error("Failed to open backend: %s. Retrying in 5s...", exc)
+                        if backend is not None:
+                            backend.close()
+                            backend = None
+                        last_reconcile_t = monotonic()
+                        apply_retry_at = last_reconcile_t + 5.0
+                        apply_retry_delay = None
+                        continue
                 try:
                     _sync()
-                    last_reconcile_t = monotonic()
                 except DiscoveryError as exc:
-                    log.error("Discovery failed; keeping existing policy: %s", exc)
-                    last_reconcile_t = monotonic()
-                    last_event_t = monotonic()
-                    first_event_t = last_event_t
+                    delay = _retry(retried)
+                    log.error("Discovery failed (%s), keeping existing policy and retrying in %.1fs.", exc, delay)
                     continue
                 except (OSError, RuntimeError) as exc:
-                    log.error("Sync error: %s", exc)
-                    log.warning("Backend may be broken; will attempt to re-initialize.")
                     if backend is not None:
                         backend.close()
-                    backend = None
+                        backend = None
+                    delay = _retry(retried)
+                    log.error("Sync error, retrying in %.1fs: %s", delay, exc)
                     continue
+                finally:
+                    last_reconcile_t = monotonic()
 
                 result = getattr(backend, "last_apply_result", None)
-                apply_failures = len(result.failures) + len(result.unconfirmed) if isinstance(result, ApplyResult) else getattr(backend, "last_apply_failures", 0)
-                if isinstance(result, ApplyResult) and result.dry_run:
-                    apply_failures = 0  # nothing was written, so nothing can be corrected
-                if backend is not None and apply_failures and hasattr(backend, "verify_kernel_state"):
-                    # A persistent cause (bad configuration, missing module)
-                    # must not turn into a tight discovery/apply loop. Only a
-                    # retry that failed again lengthens the pause; after a round
-                    # that an event or reload triggered, something changed, so
-                    # the first retry is prompt again.
-                    if apply_retry_delay is None or not retried:
-                        apply_retry_delay = cfg.DEBOUNCE_SECONDS
-                    else:
-                        apply_retry_delay = min(
-                            max(apply_retry_delay * 2, APPLY_RETRY_MIN_SECONDS), APPLY_RETRY_MAX_SECONDS)
-                    log.warning(
-                        "Reconcile had %d failed or unconfirmed operation(s); verifying kernel "
-                        "state and retrying in %.1fs.",
-                        apply_failures, apply_retry_delay,
-                    )
-                    backend.verify_kernel_state()
-                    apply_retry_at = monotonic() + apply_retry_delay
+                read_back = False
+                if isinstance(result, ApplyResult):
+                    apply_failures = len(result.failures) + len(result.unconfirmed)
+                    # XDP finishes every real apply with a full map readback,
+                    # including on partial failure. Avoid immediately repeating it.
+                    if result.applied is not None and all(
+                        result.applied.evidence.get(name) in {"confirmed", "unknown"}
+                        for name in ("endpoint_map", "tcp_map", "udp_map")
+                    ):
+                        read_back = True
+                        last_verification_t = last_reconcile_t
+                    if result.dry_run:
+                        apply_failures = 0
+                else:
+                    apply_failures = getattr(backend, "last_apply_failures", 0)
+                if apply_failures and not dry_run:
+                    if not read_back:
+                        _verify()
+                    delay = _retry(retried)
+                    log.warning("Reconcile had %d failed or unconfirmed operation(s), retrying in %.1fs.",
+                                apply_failures, delay)
                 else:
                     apply_retry_delay = None
+
+            if initial:
+                continue  # Process notifications received during startup before maintenance.
 
             if (backend is not None and not dry_run
                     and hasattr(backend, "ensure_conntrack_activation")
@@ -391,13 +431,10 @@ def watch(
                     )
                     backend.close()
                     backend = None
-                elif backend is not None and hasattr(backend, "verify_kernel_state"):
-                    if backend.verify_kernel_state():
-                        # Drift found: arm debounce to schedule a corrective sync.
-                        _now = monotonic()
-                        if first_event_t is None:
-                            first_event_t = _now
-                        last_event_t = _now
+                    immediate = True
+                elif last_verification_t is None or monotonic() - last_verification_t >= 30.0:
+                    if _verify() and not dry_run and apply_retry_at is None:
+                        _retry(False)
 
     except KeyboardInterrupt:
         log.info("Shutting down.")

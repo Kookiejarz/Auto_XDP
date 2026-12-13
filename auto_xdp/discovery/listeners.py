@@ -86,8 +86,11 @@ class ContainerIdentity:
         return f"{self.runtime}:{self.container_id[:12] or self.name}"
 
 
+_CONTAINER_RUNTIMES = ("docker", "podman")
 _CONTAINER_METADATA_TTL = 5.0
 _CONTAINER_METADATA_UNTIL = 0.0
+# Whether the latest discovery reused a listing instead of taking its own.
+_CONTAINER_LISTING_REUSED = False
 _CONTAINER_PORTS: dict[tuple[str, int], list[ContainerIdentity]] = {}
 _CONTAINER_BY_ID: dict[str, ContainerIdentity] = {}
 _CONTAINER_CGROUP_RE = re.compile(
@@ -296,13 +299,14 @@ def _container_port_bindings(record: dict) -> list[tuple[str, int, str]]:
 
 
 def _container_metadata() -> tuple[dict[tuple[str, int], list[ContainerIdentity]], dict[str, ContainerIdentity]]:
-    global _CONTAINER_METADATA_UNTIL, _CONTAINER_PORTS, _CONTAINER_BY_ID
+    global _CONTAINER_METADATA_UNTIL, _CONTAINER_PORTS, _CONTAINER_BY_ID, _CONTAINER_LISTING_REUSED
     now = time.monotonic()
-    if now < _CONTAINER_METADATA_UNTIL:
+    _CONTAINER_LISTING_REUSED = now < _CONTAINER_METADATA_UNTIL
+    if _CONTAINER_LISTING_REUSED:
         return _CONTAINER_PORTS, _CONTAINER_BY_ID
     by_port: dict[tuple[str, int], list[ContainerIdentity]] = {}
     by_id: dict[str, ContainerIdentity] = {}
-    for runtime in ("docker", "podman"):
+    for runtime in _CONTAINER_RUNTIMES:
         for record in _container_inspect(runtime):
             container_id = str(record.get("Id", "")).lower()
             if not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
@@ -327,6 +331,22 @@ def _container_metadata() -> tuple[dict[tuple[str, int], list[ContainerIdentity]
     _CONTAINER_BY_ID = by_id
     _CONTAINER_METADATA_UNTIL = now + _CONTAINER_METADATA_TTL
     return by_port, by_id
+
+
+def container_listing_refresh_in() -> float | None:
+    """Seconds until a discovery lists the containers again, if the latest one did not.
+
+    The runtimes are asked at most once per _CONTAINER_METADATA_TTL. A
+    discovery inside that time reuses the listing it finds, so it cannot see
+    a container started since, nor the ports published for one where they
+    are NAT rules and no socket. No later event reports them either: the
+    caller has to discover once more when the listing has aged out. None
+    when the latest discovery took its own listing, or when no runtime is
+    installed and there is nothing to list.
+    """
+    if not _CONTAINER_LISTING_REUSED or not any(shutil.which(runtime) for runtime in _CONTAINER_RUNTIMES):
+        return None
+    return max(0.0, _CONTAINER_METADATA_UNTIL - time.monotonic())
 
 
 def _container_from_pid(pid: int) -> ContainerIdentity | None:

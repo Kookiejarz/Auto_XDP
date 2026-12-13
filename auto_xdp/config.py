@@ -155,6 +155,19 @@ SIT4_ENDPOINTS: list[str] = []
 
 ABUSEIPDB_ENABLED = False
 ABUSEIPDB_BASE_URL = "https://raw.githubusercontent.com/borestad/blocklist-abuseipdb/refs/heads/main"
+# Every [abuseipdb] source and the file it names under the base URL: the
+# lists of confidence score 100, by reporting window. Immutable, because a
+# reload rewrites this module's mutable settings in place.
+ABUSEIPDB_SOURCE_FILES = (
+    ("s1001d", "abuseipdb-s100-1d.ipv4"),
+    ("s1003d", "abuseipdb-s100-3d.ipv4"),
+    ("s1007d", "abuseipdb-s100-7d.ipv4"),
+    ("s10014d", "abuseipdb-s100-14d.ipv4"),
+    ("s10030d", "abuseipdb-s100-30d.ipv4"),
+    ("s10060d", "abuseipdb-s100-60d.ipv4"),
+    ("s10090d", "abuseipdb-s100-90d.ipv4"),
+    ("s100120d", "abuseipdb-s100-120d.ipv4"),
+)
 ABUSEIPDB_SOURCES: list[str] = ["s1003d"]
 ABUSEIPDB_REFRESH_SECONDS = 3600.0
 ABUSEIPDB_RISK_MAP_PATH4 = ""
@@ -440,6 +453,24 @@ def _coerce_prefix_len(value: object, path: str, default: int, maximum: int) -> 
         log.warning("Invalid %s %r; using %s", path, value, default)
         return default
     return parsed
+
+
+def _abuseipdb_sources(value: object, enabled: bool) -> list[str]:
+    # A source that names no list can never be loaded. Refused here, the
+    # mistake is reported once, where it was made; accepted, it would leave
+    # the blocklist short or empty for as long as the daemon runs.
+    known = [key for key, _filename in ABUSEIPDB_SOURCE_FILES]
+    if not isinstance(value, list):
+        raise ValueError(f"abuseipdb.sources must be a list of sources ({', '.join(known)})")
+    unknown = [item for item in value if item not in known]
+    if unknown:
+        raise ValueError(
+            f"abuseipdb.sources names unknown source {', '.join(map(repr, unknown))}; "
+            f"use one of {', '.join(known)}"
+        )
+    if enabled and not value:
+        raise ValueError("abuseipdb.enabled requires at least one source in abuseipdb.sources")
+    return list(value)
 
 
 def module_configs(cfg: dict) -> dict[str, Any]:
@@ -858,8 +889,8 @@ def _normalize_config(cfg: dict) -> dict[str, Any]:
         "base_url",
         "https://raw.githubusercontent.com/borestad/blocklist-abuseipdb/refs/heads/main",
     ))
-    _raw_sources = _ab.get("sources", ["s1003d"])
-    settings["ABUSEIPDB_SOURCES"] = [str(s) for s in _raw_sources] if isinstance(_raw_sources, list) else ["s1003d"]
+    settings["ABUSEIPDB_SOURCES"] = _abuseipdb_sources(
+        _ab.get("sources", ["s1003d"]), settings["ABUSEIPDB_ENABLED"])
     settings["ABUSEIPDB_REFRESH_SECONDS"] = _coerce_positive_float(
         _ab.get("refresh_seconds", 3600.0),
         "abuseipdb.refresh_seconds",
