@@ -208,6 +208,51 @@ def test_empty_subject_does_not_shadow_active_subject_with_same_resolver() -> No
     assert desired.exposure_decisions[0].subject == "website"
 
 
+@pytest.mark.parametrize("first", ["unit", "process", "service", "container"])
+def test_index_preserves_order_across_overlapping_resolvers(first):
+    candidates = {
+        "unit": {"systemd_unit": "service.service"},
+        "process": {"process_name": "service"},
+        "service": {},
+        "container": {"container_id": "abc", "container_label": {"role": "web"}},
+    }
+    cfg.SUBJECTS = {
+        name: {"resolve": candidates[name], "exposure": {"public": {"tcp": {"ports": [443]}}}}
+        for name in [first, *[name for name in candidates if name != first]]
+    }
+    endpoint = RuntimeEndpoint("tcp", "0.0.0.0", 443, "wildcard", "public", "service", "exact",
+                               container_runtime="docker", container_id="abcdef", container_labels={"role": "web"})
+    observed = ObservedState(endpoints=[endpoint])
+    decision, = policy.resolve_exposure_decisions(observed)
+    assert decision.subject == first and decision.action == "allow"
+    endpoint.container_labels.clear()
+    decision, = policy.resolve_exposure_decisions(observed)
+    assert decision.subject == ("unit" if first == "container" else first)
+    endpoint.attribution_state = "ambiguous"
+    decision, = policy.resolve_exposure_decisions(observed)
+    assert decision.action == "drop" and not decision.subject
+
+
+def test_compiled_port_sets_are_local_to_a_snapshot_zone_and_protocol():
+    cfg.ZONES = {"public": {"interfaces": []}, "lab": {"interfaces": ["wg0"]}}
+    cfg.SUBJECTS = {"web": {"exposure": {
+        "public": {"tcp": {"ports": [80]}, "udp": {"ports": [81]}},
+        "lab": {"tcp": {"ports": [81]}, "udp": {"ports": [80]}},
+    }}}
+    endpoints = [RuntimeEndpoint(proto, "0.0.0.0", port, "wildcard", "public", "web", "exact")
+                 for port in (80, 81) for proto in ("tcp", "udp")]
+    observed = ObservedState(endpoints=endpoints)
+    original = cfg.snapshot_config()
+    def grants(snapshot):
+        return {(d.endpoint.host_port, d.endpoint.protocol, d.endpoint.ingress_zone)
+                for d in policy.resolve_exposure_decisions(observed, config=snapshot) if d.action == "allow"}
+    expected = {(80, "tcp", "public"), (81, "udp", "public"), (81, "tcp", "lab"), (80, "udp", "lab")}
+    assert grants(original) == expected
+    cfg.SUBJECTS["web"]["exposure"]["public"]["tcp"]["ports"] = []
+    assert grants(cfg.snapshot_config()) == expected - {(80, "tcp", "public")}
+    assert grants(original) == expected
+
+
 def test_minecraft_profile_changes_desired_tcp_protection() -> None:
     cfg.ZONES = {"public": {"interfaces": []}}
     cfg.SUBJECTS = {

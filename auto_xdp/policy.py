@@ -248,31 +248,52 @@ def _has_exposure_policy(subject: Mapping[str, Any]) -> bool:
     return False
 
 
-def _subject_for_endpoint(endpoint: RuntimeEndpoint, *, config: cfg.ConfigSnapshot | None = None) -> tuple[str, Mapping[str, Any]] | None:
-    """Resolve runtime evidence to an explicitly configured policy subject."""
-    config = cfg.snapshot_config() if config is None else config
-    if endpoint.attribution_state in {"unknown", "ambiguous"} or not endpoint.subject:
-        return None
-    for name, spec in config.SUBJECTS.items():
-        if not isinstance(spec, Mapping) or not _has_exposure_policy(spec):
-            continue
-        resolve = spec.get("resolve", {})
-        if not isinstance(resolve, Mapping):
-            continue
-        if _container_resolver_matches(endpoint, resolve):
-            return name, spec
-        unit = resolve.get("systemd_unit")
-        process = resolve.get("process_name")
-        if unit and _unit_name(unit) == _unit_name(endpoint.subject):
-            return name, spec
-        if process and str(process) == endpoint.subject:
-            return name, spec
-        if not unit and not process and str(name) == endpoint.subject:
-            return name, spec
-    return None
+class _SubjectIndex:
+    """Resolve once per observed listener, in original subject declaration order."""
+
+    def __init__(self, config: cfg.ConfigSnapshot) -> None:
+        self._subjects: list[tuple[str, Mapping[str, Any]]] = []
+        self._units: dict[str, int] = {}
+        self._names: dict[str, int] = {}
+        self._containers: list[tuple[int, Mapping[str, Any]]] = []
+        for name, spec in config.SUBJECTS.items():
+            if not isinstance(spec, Mapping) or not _has_exposure_policy(spec):
+                continue
+            resolve = spec.get("resolve", {})
+            if not isinstance(resolve, Mapping):
+                continue
+            position = len(self._subjects)
+            self._subjects.append((name, spec))
+            unit = resolve.get("systemd_unit")
+            process = resolve.get("process_name")
+            if unit:
+                self._units.setdefault(_unit_name(unit), position)
+            if process or not unit:
+                self._names.setdefault(str(process or name), position)
+            if any(key in resolve for key in ("container_id", "container_name", "container_label")):
+                self._containers.append((position, resolve))
+
+    def resolve(self, endpoint: RuntimeEndpoint) -> tuple[str, Mapping[str, Any]] | None:
+        if endpoint.attribution_state in {"unknown", "ambiguous"} or not endpoint.subject:
+            return None
+        end = len(self._subjects)
+        match = min(self._units.get(_unit_name(endpoint.subject), end),
+                    self._names.get(endpoint.subject, end))
+        # Container ID prefixes and label predicates can overlap. Only an
+        # earlier matching rule can supersede the first exact candidate.
+        if endpoint.container_runtime and endpoint.attribution_state == "exact":
+            for position, resolve in self._containers:
+                if position >= match:
+                    break
+                if _container_resolver_matches(endpoint, resolve):
+                    return self._subjects[position]
+        return self._subjects[match] if match < end else None
 
 
-def _grant_for(endpoint: RuntimeEndpoint, subject: Mapping[str, Any]) -> tuple[bool, str, str]:
+def _grant_for(
+    endpoint: RuntimeEndpoint, name: str, subject: Mapping[str, Any],
+    port_sets: dict[tuple[str, str, str], frozenset[int]],
+) -> tuple[bool, str, str]:
     exposure = subject.get("exposure", {})
     zone = exposure.get(endpoint.ingress_zone, {}) if isinstance(exposure, Mapping) else {}
     if not isinstance(zone, Mapping):
@@ -282,8 +303,10 @@ def _grant_for(endpoint: RuntimeEndpoint, subject: Mapping[str, Any]) -> tuple[b
     protocol = zone.get(endpoint.protocol, {})
     if not isinstance(protocol, Mapping):
         return False, "no exposure grant for protocol", ""
-    ports = protocol.get("ports", [])
-    if endpoint.host_port not in {int(port) for port in ports}:
+    key = (name, endpoint.ingress_zone, endpoint.protocol)
+    if key not in port_sets:
+        port_sets[key] = frozenset(int(port) for port in protocol.get("ports", ()))
+    if endpoint.host_port not in port_sets[key]:
         return False, "port is not listed in the exposure grant", ""
     protection = subject.get("protection", {})
     profile = str(protection.get("profile", "")).strip().lower() if isinstance(protection, Mapping) else ""
@@ -296,7 +319,12 @@ def resolve_exposure_decisions(observed: ObservedState, *, config: cfg.ConfigSna
     """Compile runtime endpoints against explicit workload exposure grants."""
     config = cfg.snapshot_config() if config is None else config
     decisions: list[ExposureDecision] = []
+    if not observed.endpoints:
+        return decisions
+    subjects = _SubjectIndex(config)
+    port_sets: dict[tuple[str, str, str], frozenset[int]] = {}
     for observed_endpoint in observed.endpoints:
+        resolved = subjects.resolve(observed_endpoint)
         endpoints = (
             tuple(
                 replace(observed_endpoint, ingress_zone=zone)
@@ -306,7 +334,6 @@ def resolve_exposure_decisions(observed: ObservedState, *, config: cfg.ConfigSna
             else (observed_endpoint,)
         )
         for endpoint in endpoints:
-            resolved = _subject_for_endpoint(endpoint, config=config)
             if resolved is None:
                 decisions.append(
                     ExposureDecision(
@@ -315,7 +342,7 @@ def resolve_exposure_decisions(observed: ObservedState, *, config: cfg.ConfigSna
                 )
                 continue
             subject_name, subject = resolved
-            allowed, reason, profile = _grant_for(endpoint, subject)
+            allowed, reason, profile = _grant_for(endpoint, subject_name, subject, port_sets)
             decisions.append(
                 ExposureDecision(
                     endpoint,
