@@ -1,3 +1,5 @@
+INSTALL_TOOL_COMMANDS=(clang bpftool pahole llvm-objcopy python3 curl tar find ip nft)
+
 pkg_update() {
     case "$PKG_MANAGER" in
         apt-get)
@@ -239,6 +241,207 @@ ensure_curses() {
         && python3 -c "import curses" 2>/dev/null
 }
 
+# The dashboard's optional country and ASN columns read local MaxMind
+# databases through the maxminddb package. One exact release is installed: its
+# source archive is downloaded from PyPI, checked against the digest below,
+# and the pure-Python package inside is copied into the release. Nothing is
+# resolved or built, so the one archive serves every architecture, C library
+# and Python version, and no installer program is fetched to run it.
+GEOIP_READER_VERSION="3.3.0"
+GEOIP_READER_URL="https://files.pythonhosted.org/packages/9d/95/a9c0db6ee1622f438f4b7d4a27ef755a70fd50b85c0bb102cbc53c52c61f/maxminddb-3.3.0.tar.gz"
+GEOIP_READER_SHA256="bf0d031ae8536c3f255db2677712f32802a3075e19c5638fb39868e439fd8dfd"
+# What that archive unpacks to (GEOIP_READER_FILES_PY, "digest"). An upgrade
+# carries the reader over from the release it replaces instead of downloading
+# it again, and only a copy with exactly these files is the pinned reader:
+# the check does not rest on anything the old release says about itself.
+GEOIP_READER_FILES_SHA256="3be338deaae901287a32fac68f2b73343ef72e329ef5228cad89787857e37c1c"
+
+# The reader's files as _unpack_geoip_reader writes them, read from the
+# directory $3: "digest" prints one SHA-256 over their names and contents,
+# "copy" also writes them below $4 and prints the digest of what it wrote.
+# Bytecode that an import left next to them, and anything else found there, is
+# neither counted nor carried along.
+GEOIP_READER_FILES_PY='
+import hashlib, sys
+from pathlib import Path
+
+mode, version, source = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+info = f"maxminddb-{version}.dist-info"
+try:
+    names = sorted(f"maxminddb/{entry.name}" for entry in (source / "maxminddb").iterdir() if entry.name.endswith(".py"))
+except OSError:
+    raise SystemExit(1)
+names += [f"{info}/INSTALLER", f"{info}/METADATA", f"{info}/licenses/LICENSE"]
+digest = hashlib.sha256()
+for name in names:
+    path = source / name
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(1)
+    data = path.read_bytes()
+    digest.update(f"{name}\0{len(data)}\0".encode())
+    digest.update(data)
+    if mode == "copy":
+        target = Path(sys.argv[4]) / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+print(digest.hexdigest())
+'
+
+# 0 when the Python that runs the dashboard can import a usable reader from
+# its shared packages or from DIR ($1, a release's python directory). The
+# dashboard may run under another account, so neither the installing user's
+# own site packages nor the working directory count.
+_geoip_reader_available() {
+    # sudo creates the release under the invoking user's umask; a strict one
+    # leaves it readable by root only.
+    local -a reader=()
+    [[ -z "${1:-}" || ( -r "$1" && -x "$1" ) ]] || reader=(as_root)
+    # -B: a probe must not leave bytecode behind in a release.
+    ${reader[@]+"${reader[@]}"} "${PYTHON3_BIN:-python3}" -I -B - "${1:-}" <<'PY'
+import sys
+from importlib.metadata import version
+
+if sys.argv[1]:
+    sys.path.insert(0, sys.argv[1])
+from maxminddb import open_database
+
+major, minor, *_ = version("maxminddb").split(".")
+raise SystemExit((int(major), int(minor)) < (2, 7))
+PY
+}
+
+# 0 when the release in service holds exactly the pinned reader. A release
+# that only root can look into is asked as root, but never before the
+# operator approved the use of privileges: until then the answer is no.
+_geoip_reader_reusable() {
+    local source="${CURRENT_LINK}/python" digest
+    local -a reader=()
+    if [[ ! ( -r "$source" && -x "$source" ) ]]; then
+        [[ "$PRIV_MODE" == root || ${PRIV_PRIMED:-0} -eq 1 ]] || return 1
+        reader=(as_root)
+    fi
+    digest=$(${reader[@]+"${reader[@]}"} "${PYTHON3_BIN:-python3}" -I -B -c "$GEOIP_READER_FILES_PY" \
+        digest "$GEOIP_READER_VERSION" "$source" 2>/dev/null) || return 1
+    [[ "$digest" == "$GEOIP_READER_FILES_SHA256" ]]
+}
+
+# How this install provides the reader: "none" when GeoIP is off or the
+# dashboard's Python already has one, "reuse" when the release in service
+# holds the pinned one, otherwise "download".
+_geoip_reader_plan() {
+    if [[ ${CONFIG_GEOIP_ENABLED:-0} -ne 1 ]] || _geoip_reader_available 2>/dev/null; then
+        printf 'none\n'
+    elif _geoip_reader_reusable; then
+        printf 'reuse\n'
+    else
+        printf 'download\n'
+    fi
+}
+
+# The plan line for "reuse" or "download"; nothing for "none".
+_geoip_reader_summary() {
+    case "$1" in
+        reuse)
+            printf 'Carry maxminddb %s over from the active release (files verified against the pinned ones; no download)\n' \
+                "$GEOIP_READER_VERSION"
+            ;;
+        download)
+            printf 'Download maxminddb %s from PyPI (source archive, SHA-256 pinned) for the dashboard\n' \
+                "$GEOIP_READER_VERSION"
+            ;;
+    esac
+}
+
+_fetch_geoip_reader_archive() {
+    curl --proto '=https' --tlsv1.2 -fsS --connect-timeout 15 --max-time 120 \
+        -o "$1" "$GEOIP_READER_URL"
+}
+
+# Copy the pure-Python package and its metadata from ARCHIVE into DEST. The
+# package reads its own version from that metadata when it is imported.
+_unpack_geoip_reader() {
+    "${PYTHON3_BIN:-python3}" -I - "$1" "$2" "$GEOIP_READER_VERSION" <<'PY'
+import sys
+import tarfile
+from pathlib import Path, PurePosixPath
+
+archive, dest, version = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+root = PurePosixPath(f"maxminddb-{version}")
+metadata = dest / f"maxminddb-{version}.dist-info"
+targets = {
+    root / "PKG-INFO": metadata / "METADATA",
+    root / "LICENSE": metadata / "licenses" / "LICENSE",
+}
+with tarfile.open(archive, "r:gz") as source:
+    for member in source:
+        path = PurePosixPath(member.name)
+        target = targets.get(path)
+        if target is None and path.parent == root / "maxminddb" and path.suffix == ".py":
+            target = dest / "maxminddb" / path.name
+        if target is None or not member.isfile():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.extractfile(member).read())
+(metadata / "INSTALLER").write_text("auto-xdp-setup\n")
+PY
+}
+
+# Copy the reader's files from the directory $1 into the release being staged.
+# Succeeds only when what was written is the pinned reader and imports there;
+# otherwise the release is left without one.
+_install_geoip_reader_from() {
+    local digest
+    if digest=$(as_root "${PYTHON3_BIN:-python3}" -I -B -c "$GEOIP_READER_FILES_PY" \
+                copy "$GEOIP_READER_VERSION" "$1" "$PYTHON_LIB_DIR" 2>/dev/null) \
+            && [[ "$digest" == "$GEOIP_READER_FILES_SHA256" ]] \
+            && _geoip_reader_available "$PYTHON_LIB_DIR"; then
+        return 0
+    fi
+    # A copy that is not the pinned one, or does not import, must not be
+    # found there later, nor shadow a later system package.
+    as_root rm -rf "${PYTHON_LIB_DIR}/maxminddb" \
+        "${PYTHON_LIB_DIR}/maxminddb-${GEOIP_READER_VERSION}.dist-info"
+    return 1
+}
+
+# Put the reader into the release being staged and say in GEOIP_READER_STATUS
+# what happened. Failing costs the dashboard two columns and nothing else, so
+# the caller warns and carries on.
+install_tui_geoip_reader() {
+    if _geoip_reader_available "$PYTHON_LIB_DIR" 2>/dev/null; then
+        GEOIP_READER_STATUS="already available to ${PYTHON3_BIN:-python3}"
+        return 0
+    fi
+    # The release in service holds the pinned reader: nothing is downloaded,
+    # and an upgrade without a route to PyPI keeps the dashboard's columns.
+    if _geoip_reader_reusable && _install_geoip_reader_from "${CURRENT_LINK}/python" 2>/dev/null; then
+        GEOIP_READER_STATUS="maxminddb ${GEOIP_READER_VERSION} (carried over from the previous release, files verified)"
+        return 0
+    fi
+    GEOIP_READER_STATUS="not installed (see the warning above)"
+
+    ensure_build_staging_dir || return 1
+    local scratch="${BUILD_STAGING_DIR}/geoip-reader"
+    local archive="${scratch}/maxminddb.tar.gz"
+    rm -rf "$scratch"
+    mkdir -p "$scratch/reader" || return 1
+    if ! _fetch_geoip_reader_archive "$archive"; then
+        warn "Could not download ${GEOIP_READER_URL}"
+        return 1
+    fi
+    if [[ "$(sha256_of_file "$archive")" != "$GEOIP_READER_SHA256" ]]; then
+        warn "The downloaded maxminddb archive does not match its pinned SHA-256 and was not used."
+        return 1
+    fi
+    if ! { _unpack_geoip_reader "$archive" "$scratch/reader" \
+            && _geoip_reader_available "$scratch/reader" \
+            && _install_geoip_reader_from "$scratch/reader"; }; then
+        warn "maxminddb ${GEOIP_READER_VERSION} could not be installed into the release."
+        return 1
+    fi
+    GEOIP_READER_STATUS="maxminddb ${GEOIP_READER_VERSION} (installed with this release)"
+}
+
 ensure_python_runtime() {
     python3 - <<'PY' || die "Auto XDP requires Python 3.10 or newer."
 import sys
@@ -302,20 +505,20 @@ check_required_tools_step() {
     local cmd
 
     step_begin "Checking required tools"
-    for cmd in clang bpftool pahole llvm-objcopy python3 curl tar find ip nft; do
-        substep_run "$cmd" _tool_present "$cmd" || missing+=("$cmd")
+    for cmd in "${INSTALL_TOOL_COMMANDS[@]}"; do
+        substep_try "$cmd" _tool_present "$cmd" || missing+=("$cmd")
     done
 
     local missing_bpf_headers=0
-    if ! substep_run "BPF development headers" _bpf_headers_present; then
+    if ! substep_try "BPF development headers" _bpf_headers_present; then
         missing_bpf_headers=1
     fi
 
     if [[ ${#missing[@]} -gt 0 || $missing_bpf_headers -eq 1 ]]; then
         substep_run "Installing via $PKG_MANAGER: ${missing[*]}" install_packages \
-            || die_with_next "Package installation failed." "install the missing packages manually, then rerun: bash setup_xdp.sh --force ${IFACES[*]}"
+            || die_with_next "Package installation failed." "install the missing packages manually, then rerun: bash setup_xdp.sh ${IFACES[*]}"
         for cmd in "${missing[@]}"; do
-            if ! substep_run "$cmd (after install)" _tool_present "$cmd"; then
+            if ! substep_try "$cmd (after install)" _tool_present "$cmd"; then
                 case "$cmd" in
                     clang)
                         warn "$cmd still missing — XDP backend may be unavailable"
@@ -337,24 +540,24 @@ check_required_tools_step() {
             fi
         done
         if [[ $missing_bpf_headers -eq 1 ]] \
-                && ! substep_run "BPF development headers (after install)" _bpf_headers_present; then
+                && ! substep_try "BPF development headers (after install)" _bpf_headers_present; then
             warn "BPF development headers still missing — XDP backend may be unavailable"
         fi
     fi
 
-    _tool_present python3 || die_with_next "python3 not found after installation." "install Python 3.10 or newer, then rerun: bash setup_xdp.sh --force ${IFACES[*]}"
-    _tool_present curl || die_with_next "curl not found after installation." "install curl, then rerun: bash setup_xdp.sh --force ${IFACES[*]}"
+    _tool_present python3 || die_with_next "python3 not found after installation." "install Python 3.10 or newer, then rerun: bash setup_xdp.sh ${IFACES[*]}"
+    _tool_present curl || die_with_next "curl not found after installation." "install curl, then rerun: bash setup_xdp.sh ${IFACES[*]}"
     if [[ $PREFER_REMOTE_SOURCES -eq 1 ]] && ! _tool_present tar; then
-        die_with_next "tar not found after installation." "install tar, then rerun: bash setup_xdp.sh --force ${IFACES[*]}"
+        die_with_next "tar not found after installation." "install tar, then rerun: bash setup_xdp.sh ${IFACES[*]}"
     fi
-    _tool_present ip || die_with_next "ip command not found after installation." "install iproute2/iproute, then rerun: bash setup_xdp.sh --force ${IFACES[*]}"
+    _tool_present ip || die_with_next "ip command not found after installation." "install iproute2/iproute, then rerun: bash setup_xdp.sh ${IFACES[*]}"
     substep_run "python3 >= 3.10" ensure_python_runtime
     substep_run "python3 psutil module" ensure_psutil \
-        || die_with_next "Failed to install the psutil Python module." "install python3-psutil (or pip install psutil), then rerun: bash setup_xdp.sh --force ${IFACES[*]}"
+        || die_with_next "Failed to install the psutil Python module." "install python3-psutil (or pip install psutil), then rerun: bash setup_xdp.sh ${IFACES[*]}"
     substep_run "python3 curses module" ensure_curses \
-        || die_with_next "Failed to load the curses Python module." "install the matching Python curses package (for example python313-curses), then rerun: bash setup_xdp.sh --force ${IFACES[*]}"
+        || die_with_next "Failed to load the curses Python module." "install the matching Python curses package (for example python313-curses), then rerun: bash setup_xdp.sh ${IFACES[*]}"
     substep_run "python3 TOML support" ensure_tomli_for_python310 \
-        || die_with_next "Failed to install the tomli Python module." "install python3-tomli (or pip install tomli), then rerun: bash setup_xdp.sh --force ${IFACES[*]}"
+        || die_with_next "Failed to install the tomli Python module." "install python3-tomli (or pip install tomli), then rerun: bash setup_xdp.sh ${IFACES[*]}"
     PYTHON3_BIN=$(command -v python3)
-    IN_STEP=0; _STEP_NEWLINED=0; _PENDING_NL=0
+    step_ok "dependency checks finished"
 }

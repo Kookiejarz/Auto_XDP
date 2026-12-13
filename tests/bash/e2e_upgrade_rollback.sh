@@ -150,18 +150,22 @@ baseline_env_hash=$(sha256sum "$ENV_FILE" | awk '{print $1}')
 
 printf '[INFO] in-place upgrade active at %s; injecting one failing service restart\n' "$new_target"
 # Fail one candidate-only service operation through a temporary PATH wrapper.
-# The first relay restart fails after current is switched; subsequent calls
-# (including rollback's restart of the old services) pass to real systemctl.
+# The first start or restart of the relay fails after current is switched;
+# subsequent calls (including rollback's start of the old services) pass to
+# real systemctl.
 systemctl_real=$(command -v systemctl)
 systemctl_wrapper_dir="$TMP_ROOT/systemctl-bin"
 systemctl_failure_state="$TMP_ROOT/systemctl-relay-failed"
 mkdir -p "$systemctl_wrapper_dir"
 cat >"$systemctl_wrapper_dir/systemctl" <<EOF_SYSTEMCTL
 #!/bin/sh
-if [ "\${1:-}" = restart ] && [ "\${2:-}" = auto-xdp-relay ] && [ ! -e "$systemctl_failure_state" ]; then
-    : > "$systemctl_failure_state"
-    echo '[e2e] injected one-shot auto-xdp-relay restart failure' >&2
-    exit 97
+if { [ "\${1:-}" = start ] || [ "\${1:-}" = restart ]; } && [ ! -e "$systemctl_failure_state" ]; then
+    case " \$* " in
+        *" auto-xdp-relay "*)
+            : > "$systemctl_failure_state"
+            echo '[e2e] injected one-shot auto-xdp-relay start failure' >&2
+            exit 97 ;;
+    esac
 fi
 exec "$systemctl_real" "\$@"
 EOF_SYSTEMCTL

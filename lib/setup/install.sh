@@ -38,6 +38,7 @@ stop_existing_service() {
 }
 
 existing_install_detected() {
+    local path_test="${1:-priv_test}"
     local runtime_paths=(
         "$CONFIG_FILE"
         "$AXDP_CMD"
@@ -47,7 +48,7 @@ existing_install_detected() {
     local path=""
 
     for path in "${runtime_paths[@]}"; do
-        [[ -e "$path" ]] && return 0
+        "$path_test" -e "$path" && return 0
     done
 
     case "$INIT_SYSTEM" in
@@ -66,14 +67,15 @@ existing_install_detected() {
 
 prepare_candidate_config() {
     local source_config="${CONFIG_DIR}/config.toml"
-    if [[ ! -f "$source_config" ]]; then
+    if ! priv_test -f "$source_config"; then
         source_config="${SOURCE_ROOT}/config.toml"
+        [[ -f "$source_config" ]] || return 1
     fi
-    [[ -f "$source_config" ]] || return 1
-    local candidate
-    candidate=$(mktemp)
-    _SETUP_TMPFILES+=("$candidate")
-    cp "$source_config" "$candidate" || return 1
+    CANDIDATE_CONFIG_SOURCE="$source_config"
+    # The installed config is 0600 root:root; validation stays unprivileged on
+    # a private copy.
+    local candidate=""
+    priv_private_copy "$source_config" candidate || return 1
     PYTHONPATH="${SOURCE_ROOT:-.}${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON3_BIN:-python3}" - \
         "$candidate" <<'PY' || return 1
 import sys
@@ -81,22 +83,36 @@ try:
     import tomllib
 except ImportError:
     import tomli as tomllib
-with open(sys.argv[1], "rb") as handle:
-    value = tomllib.load(handle)
 from auto_xdp.config import parse_toml_config
-parse_toml_config(value)
-backend = str(value.get("daemon", {}).get("preferred_backend", "auto")).lower()
-if backend not in {"auto", "xdp", "nftables"}:
-    raise SystemExit(f"invalid daemon.preferred_backend: {backend}")
-interfaces = value.get("interfaces", {})
-mode = str(interfaces.get("mode", "auto"))
-if mode not in {"auto", "explicit"}:
-    raise SystemExit(f"invalid interfaces.mode: {mode}")
-if mode == "explicit" and not interfaces.get("include", []):
-    raise SystemExit("interfaces.mode=explicit requires a non-empty interfaces.include")
-xdp_mode = str(interfaces.get("xdp_mode", "auto"))
-if xdp_mode not in {"auto", "native", "generic"}:
-    raise SystemExit(f"invalid interfaces.xdp_mode: {xdp_mode}")
+
+
+def validate(value):
+    parse_toml_config(value)
+    backend = str(value.get("daemon", {}).get("preferred_backend", "auto")).lower()
+    if backend not in {"auto", "xdp", "nftables"}:
+        raise ValueError(f"invalid daemon.preferred_backend: {backend}")
+    interfaces = value.get("interfaces", {})
+    mode = str(interfaces.get("mode", "auto"))
+    if mode not in {"auto", "explicit"}:
+        raise ValueError(f"invalid interfaces.mode: {mode}")
+    if mode == "explicit" and not interfaces.get("include", []):
+        raise ValueError("interfaces.mode=explicit requires a non-empty interfaces.include")
+    xdp_mode = str(interfaces.get("xdp_mode", "auto"))
+    if xdp_mode not in {"auto", "native", "generic"}:
+        raise ValueError(f"invalid interfaces.xdp_mode: {xdp_mode}")
+
+
+try:
+    with open(sys.argv[1], "rb") as handle:
+        validate(tomllib.load(handle))
+except (OSError, ValueError) as exc:
+    # The operator's file is at fault: say what is wrong with it instead of
+    # where in this program it was noticed.
+    raise SystemExit(" ".join(str(exc).split()))
+except (AttributeError, KeyError, TypeError) as exc:
+    # A value of the wrong shape (daemon = 3, an ACL rule without a cidr)
+    # surfaces as a failed lookup.
+    raise SystemExit(f"unexpected structure ({type(exc).__name__}: {' '.join(str(exc).split())})")
 PY
     CANDIDATE_TOML_CONFIG="$candidate"
 }
@@ -104,9 +120,9 @@ PY
 prepare_candidate_config_step() {
     step_begin "Validating candidate configuration"
     if prepare_candidate_config; then
-        step_ok "local config preserved"
+        step_ok "configuration validated"
     else
-        die "Candidate config validation failed. Current installation was not changed."
+        die "Candidate config validation failed${CANDIDATE_CONFIG_SOURCE:+ for ${CANDIDATE_CONFIG_SOURCE}}. Current installation was not changed."
     fi
 }
 
@@ -115,8 +131,14 @@ prepare_candidate_config_step() {
 replace_existing_install_step() {
     if existing_install_detected; then
         step_begin "Replacing existing installation"
+        # Reject a conflict before a stop would require restarting the old
+        # launcher. The privileged backend checks again just before cutover.
+        if ! _verify_upgrade_xdp_targets; then
+            step_fail "target XDP ownership could not be verified"
+            return 1
+        fi
         stop_existing_service
-        step_ok "services stopped; candidate release is ready"
+        step_ok "candidate release is ready"
     else
         step_begin "Checking existing installation"
         stop_existing_service
@@ -125,7 +147,19 @@ replace_existing_install_step() {
 }
 
 write_config() {
-    REQUESTED_BACKEND=$(_auto_xdp_resolve_preferred_backend "$TOML_CONFIG" "auto")
+    # Unreadable is not absent: resolving the root-only config as the invoking
+    # user would silently record the default backend. So would an installed
+    # Python package that a strict umask left to root; the staged source it
+    # was copied from reads the config the same way.
+    local backend_config="$TOML_CONFIG" python_root="${PYTHON_LIB_DIR:-}"
+    if priv_test -f "$TOML_CONFIG"; then
+        priv_readable_path "$TOML_CONFIG" backend_config || return 1
+    fi
+    if [[ -n "${SOURCE_ROOT:-}" && ! -r "${python_root}/auto_xdp/config.py" ]]; then
+        python_root="$SOURCE_ROOT"
+    fi
+    REQUESTED_BACKEND=$(PYTHON_LIB_DIR="$python_root" \
+        _auto_xdp_resolve_preferred_backend "$backend_config" "auto")
     priv_mkdir "$CONFIG_DIR"
     write_file "$CONFIG_FILE" <<EOF_CFG
 IFACES="${IFACES[*]}"
@@ -290,7 +324,12 @@ install_axdp_command() {
 }
 
 validate_installed_python_support_package() {
-    PYTHONPATH="${PYTHON_LIB_DIR}" "${PYTHON3_BIN:-python3}" - "${PYTHON_LIB_DIR}" <<'PY'
+    # sudo creates the payload under the invoking user's umask; a strict one
+    # leaves it readable by root only, and the import check has to follow.
+    local -a reader=()
+    [[ -r "$PYTHON_LIB_DIR" && -x "$PYTHON_LIB_DIR" ]] || reader=(as_root)
+    ${reader[@]+"${reader[@]}"} env "PYTHONPATH=${PYTHON_LIB_DIR}" \
+        "${PYTHON3_BIN:-python3}" - "${PYTHON_LIB_DIR}" <<'PY'
 import sys
 from importlib import import_module, resources
 from pathlib import Path
@@ -408,7 +447,7 @@ install_toml_config() {
     priv_mkdir "${CONFIG_DIR}/handlers"
     as_root chmod 0755 "${CONFIG_DIR}/handlers"
 
-    if [[ -f "$toml_target" ]]; then
+    if priv_test -f "$toml_target"; then
         local backup_dir="${CONFIG_DIR}/backups"
         local stamp
         stamp=$(date -u +%Y%m%d-%H%M%S)
@@ -463,6 +502,10 @@ build_release_payload() {
     substep_run "Installing XDP map ABI manifest" install_xdp_map_abi || rc=1
     substep_run "Installing sync daemon" install_sync_script || rc=1
     substep_run "Installing Python support package" install_python_support_package || rc=1
+    if [[ ${CONFIG_GEOIP_ENABLED:-0} -eq 1 ]]; then
+        substep_try "Installing dashboard GeoIP reader" install_tui_geoip_reader \
+            || warn "GeoIP reader unavailable: the dashboard runs without country and ASN columns. Install maxminddb 2.7 or newer for ${PYTHON3_BIN:-python3} (for example the distribution's python3-maxminddb package), or run the installer again with access to files.pythonhosted.org."
+    fi
     substep_run "Installing relay helper" install_relay_script || rc=1
     substep_run "Installing BPF helper script" install_bpf_helper || rc=1
     substep_run "Installing axdp command" install_axdp_command || rc=1
@@ -510,7 +553,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${CURRENT_LINK}/auto_xdp_start.sh
+# Started through env, neither directly nor through the shell. Under SELinux
+# only an ordinary binary is an entry point to the service domain: a script
+# below /usr/local/lib leaves the launcher's shell in systemd's own domain,
+# and a shell started by systemd lands in the init-script domain. In both, ip
+# and tc switch to a domain that may not use BPF programs the service loaded,
+# so XDP never attaches. The identifier keeps the journal tag the launcher's
+# own name instead of "env".
+ExecStart=/usr/bin/env /bin/bash ${CURRENT_LINK}/auto_xdp_start.sh
+SyslogIdentifier=auto_xdp_start.sh
 Restart=on-failure
 RestartSec=5
 User=root
@@ -533,7 +584,11 @@ PartOf=${SERVICE_NAME}.service
 [Service]
 Type=simple
 Environment=PYTHONPATH=${CURRENT_LINK}/python
-ExecStart=${CURRENT_LINK}/pkt_relay.py --config ${TOML_CONFIG} --pin-path ${BPF_PIN_DIR}/pkt_ringbuf --wait-for-ringbuf
+# Through env for the same SELinux reason as the loader: the relay must not
+# depend on its own "#!/usr/bin/env" line to leave systemd's domain, where it
+# could not open the pinned ring buffer.
+ExecStart=/usr/bin/env python3 ${CURRENT_LINK}/pkt_relay.py --config ${TOML_CONFIG} --pin-path ${BPF_PIN_DIR}/pkt_ringbuf --wait-for-ringbuf
+SyslogIdentifier=pkt_relay.py
 Restart=on-failure
 RestartSec=2
 User=root
@@ -547,8 +602,11 @@ EOF_RELAY_UNIT
     as_root systemctl daemon-reload
     as_root systemctl enable "$SERVICE_NAME"
     as_root systemctl enable "$RELAY_SERVICE_NAME"
+    # The relay is PartOf the sync service, so restarting that one restarts a
+    # running relay too. `start` then starts a relay that was not running and
+    # adds nothing to one that is being restarted: one start either way.
     as_root systemctl restart "$SERVICE_NAME"
-    as_root systemctl restart "$RELAY_SERVICE_NAME"
+    as_root systemctl start "$RELAY_SERVICE_NAME"
 }
 
 install_openrc_service() {

@@ -135,7 +135,7 @@ jobs:
             fi
           done
           cd /tmp
-          bash "$GITHUB_WORKSPACE/setup_xdp.sh" --allow-container-interfaces "$AXDP_CI_INTERFACE" \
+          bash "$GITHUB_WORKSPACE/setup_xdp.sh" --yes --allow-container-interfaces "$AXDP_CI_INTERFACE" \
             2>&1 | tee "$GITHUB_WORKSPACE/install.log"
 
       - name: Verify installed artifacts and compiled objects
@@ -146,13 +146,43 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          # Stand-ins for the releases of earlier upgrades: this run keeps the
+          # newest of them next to its own release and the one it replaces.
+          for day in 01 02 03; do
+            mkdir "/usr/local/lib/auto_xdp/releases/ci-old-202001${day}-000000-1"
+          done
+          # The dashboard's GeoIP reader is provided only when GeoIP is on:
+          # every distribution goes through that step here.
+          sed -i '/^\[geoip\]$/,/^\[/ s/^enabled = false$/enabled = true/' /etc/auto_xdp/config.toml
+          grep -qx 'enabled = true' <(sed -n '/^\[geoip\]$/,/^\[/p' /etc/auto_xdp/config.toml)
           cd /tmp
-          bash "$GITHUB_WORKSPACE/setup_xdp.sh" --allow-container-interfaces "$AXDP_CI_INTERFACE" \
+          bash "$GITHUB_WORKSPACE/setup_xdp.sh" --yes --allow-container-interfaces "$AXDP_CI_INTERFACE" \
             2>&1 | tee "$GITHUB_WORKSPACE/reinstall.log"
 
       - name: Verify overwrite reinstall
         shell: bash
-        run: bash tests/bash/assert_install_artifacts.sh install.log reinstall.log
+        run: |
+          set -Eeuo pipefail
+          bash tests/bash/assert_install_artifacts.sh install.log reinstall.log
+          test -d /usr/local/lib/auto_xdp/releases/ci-old-20200103-000000-1
+          test ! -e /usr/local/lib/auto_xdp/releases/ci-old-20200102-000000-1
+          test ! -e /usr/local/lib/auto_xdp/releases/ci-old-20200101-000000-1
+          # The reader comes from the distribution's Python or, pinned and
+          # checksum-verified, from PyPI into the release. A reader that could
+          # not be fetched is a warning of the installer and the install is
+          # complete (asserted above), so PyPI being out of reach is a notice
+          # on this row and not its failure; the geoip-reader-download job is
+          # where the download itself is required to work. Only the download:
+          # an archive that arrived and could not be unpacked, verified or
+          # imported on this distribution fails the row like any other defect.
+          if grep -q 'Could not download https://files.pythonhosted.org/' reinstall.log; then
+            grep -q 'GeoIP reader unavailable' reinstall.log
+            grep -q 'GeoIP reader   : not installed' reinstall.log
+            echo "::warning title=GeoIP reader (${{ matrix.name }})::The installer could not reach PyPI for maxminddb and went on without it; see reinstall.log."
+          else
+            grep -Eq 'GeoIP reader   : (already available|maxminddb [0-9.]+ \((installed with this release|carried over from the previous release, files verified)\))' reinstall.log
+            python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/auto_xdp/current/python"); import maxminddb; print("maxminddb", maxminddb.__version__)'
+          fi
 
       - name: Upload installer diagnostics
         if: failure()
@@ -164,6 +194,31 @@ jobs:
             reinstall.log
           if-no-files-found: warn
           retention-days: 7
+
+  geoip-reader-download:
+    name: Pinned GeoIP reader download (PyPI)
+    needs: quality
+    # The one place that depends on files.pythonhosted.org: the installer's
+    # pinned archive is fetched for real, checked against both of its pins,
+    # imported, and carried over into a second release. The distro rows only
+    # report a reader they could not fetch.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Download, verify and import the pinned reader
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          AXDP_TEST_PYPI_DOWNLOAD=1 bash tests/bash/test_setup_xdp.sh \
+            test_pinned_geoip_reader_downloads_from_pypi_and_imports 2>&1 | tee geoip-reader-download.log
+          # Passed because it ran, not because it was skipped.
+          if grep -q 'SKIP: the real download' geoip-reader-download.log; then
+            echo "::error::the reader download test was skipped"
+            exit 1
+          fi
 
   ubuntu-xdp-e2e:
     name: Full XDP E2E + Kernel (Ubuntu own kernel)
@@ -211,7 +266,7 @@ jobs:
       - name: Install without teardown
         run: |
           cd /tmp
-          sudo bash "$GITHUB_WORKSPACE/setup_xdp.sh" \
+          sudo bash "$GITHUB_WORKSPACE/setup_xdp.sh" --yes \
             --allow-container-interfaces axdpci0 \
             2>&1 | tee "$GITHUB_WORKSPACE/install.log"
 
@@ -272,7 +327,7 @@ jobs:
       - name: Reinstall from a clean host
         run: |
           cd /tmp
-          sudo bash "$GITHUB_WORKSPACE/setup_xdp.sh" \
+          sudo bash "$GITHUB_WORKSPACE/setup_xdp.sh" --yes \
             --allow-container-interfaces axdpci0 \
             2>&1 | tee "$GITHUB_WORKSPACE/reinstall.log"
 

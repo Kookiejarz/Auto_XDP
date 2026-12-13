@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # setup_xdp.sh — Auto XDP installer / loader / fallback bootstrap
-# Usage: bash setup_xdp.sh [--check-update] [--force] [--check-env] [--dry-run] [interface]
+# Usage: bash setup_xdp.sh [--yes] [--check-update] [--force] [--check-env] [--dry-run] [interface]
 # Runs as an ordinary user and escalates with sudo only for the steps that need
 # it; running the whole script with sudo still works.
 # Supports Debian/Ubuntu, Fedora/RHEL, openSUSE, Arch, and Alpine.
@@ -14,10 +14,6 @@ C_GREEN=''; C_RED=''; C_YELLOW=''; C_BLUE=''; C_CYAN=''; C_BOLD=''; C_RESET=''
 GREEN=''; RED=''; YELLOW=''; CYAN=''; BOLD=''; NC=''
 
 IN_STEP=0
-_STEP_NEWLINED=0
-_PENDING_NL=0
-# Prefix used to indent sub-lines inside a step (aligns with label text).
-_STEP_INDENT="             "
 OK_MARK='✓'
 WARN_MARK='!'
 FAIL_MARK='✗'
@@ -48,37 +44,17 @@ if declare -F log_init_colors >/dev/null 2>&1; then
 fi
 
 info()  {
-    if [[ $IN_STEP -eq 1 ]]; then
-        if [[ $_STEP_NEWLINED -eq 0 ]]; then printf "\n"; _STEP_NEWLINED=1; fi
-        if [[ $_PENDING_NL -eq 1 ]]; then printf "\n"; fi
-        printf "${_STEP_INDENT}${CYAN}[INFO]${NC}  %s" "$*"
-        _PENDING_NL=1
-    else
-        if [[ $_PENDING_NL -eq 1 ]]; then printf "\n"; _PENDING_NL=0; fi
-        log_printf '%b\n' "${CYAN}[INFO]${NC}  $*"
-    fi
+    local indent=""
+    [[ $IN_STEP -eq 0 ]] || indent="    "
+    printf '%s%s[INFO]%s  %s\n' "$indent" "$CYAN" "$NC" "$*"
 }
 warn()  {
-    if [[ $IN_STEP -eq 1 ]]; then
-        if [[ $_STEP_NEWLINED -eq 0 ]]; then printf "\n"; _STEP_NEWLINED=1; fi
-        if [[ $_PENDING_NL -eq 1 ]]; then printf "\n"; _PENDING_NL=0; fi
-        printf "${_STEP_INDENT}${YELLOW}[WARN]${NC}  %s\n" "$*"
-    else
-        if [[ $_PENDING_NL -eq 1 ]]; then printf "\n"; _PENDING_NL=0; fi
-        log_printf '%b\n' "${YELLOW}[WARN]${NC}  $*"
-    fi
+    local indent=""
+    [[ $IN_STEP -eq 0 ]] || indent="    "
+    printf '%s%s[WARN]%s  %s\n' "$indent" "$YELLOW" "$NC" "$*"
 }
 die()   {
-    if [[ $IN_STEP -eq 1 ]]; then
-        if [[ $_STEP_NEWLINED -eq 0 ]]; then
-            printf " ${FAIL_MARK}\n"
-        else
-            if [[ $_PENDING_NL -eq 1 ]]; then printf "\n"; fi
-            printf "${_STEP_INDENT}${FAIL_MARK}\n"
-        fi
-        IN_STEP=0; _STEP_NEWLINED=0; _PENDING_NL=0
-    fi
-    log_eprintf '%b\n' "${RED}[ERR ]${NC}  $*"
+    printf '%s[ERR ]%s  %s\n' "$RED" "$NC" "$*" >&2
     exit 1
 }
 
@@ -86,16 +62,7 @@ die_with_next() {
     local message="$1"
     local next_step="$2"
 
-    if [[ $IN_STEP -eq 1 ]]; then
-        if [[ $_STEP_NEWLINED -eq 0 ]]; then
-            printf " ${FAIL_MARK}\n"
-        else
-            if [[ $_PENDING_NL -eq 1 ]]; then printf "\n"; fi
-            printf "${_STEP_INDENT}${FAIL_MARK}\n"
-        fi
-        IN_STEP=0; _STEP_NEWLINED=0; _PENDING_NL=0
-    fi
-    log_eprintf '%b\n' "${RED}[ERR ]${NC}  $message"
+    printf '%s[ERR ]%s  %s\n' "$RED" "$NC" "$message" >&2
     echo "       Next: $next_step" >&2
     exit 1
 }
@@ -121,6 +88,9 @@ RELEASE_NAME="${AUTO_XDP_RELEASE_NAME:-}"
 RELEASE_CANDIDATE_DIR=""
 PREVIOUS_RELEASE=""
 PREVIOUS_ENV_CONFIG=""
+RELEASES_KEPT=()
+RELEASES_REMOVED=()
+RELEASES_NOT_REMOVED=()
 INSTALL_TRANSACTION_ID=""
 INSTALL_TRANSACTION_ACTIVE=0
 INSTALL_TRANSACTION_COMMITTED=0
@@ -149,15 +119,25 @@ BPF_HELPER_SRC="auto_xdp_bpf_helpers.py"
 BPF_HELPER_INSTALLED="${INSTALL_DIR}/auto_xdp_bpf_helpers.py"
 BPF_HELPER_BOOTSTRAP=""
 BUILD_STAGING_DIR=""
+# Holds copies of root-only files (priv_private_file); removed on exit. Reset
+# here, before the exit handler exists, so that a value inherited from the
+# environment is never removed.
+SETUP_PRIVATE_DIR=""
 SOURCE_ROOT="${AUTO_XDP_PRESTAGED_SOURCE_ROOT:-}"
 BOOTSTRAP_LOCAL_ROOT=""
 SOURCE_REVISION=""
 SOURCE_VERSION=""
+SOURCE_CHECKOUT_NOTE=""
 MACHINE_STATE="${CONFIG_DIR}/machine-state.json"
 RUNTIME_STATE="${CONFIG_DIR}/runtime-state.json"
 APPROVAL_STORE="${CONFIG_DIR}/approval_requests.json"
 MACHINE_STATE_CANDIDATE=""
 CANDIDATE_TOML_CONFIG=""
+CANDIDATE_CONFIG_SOURCE=""
+CONFIG_POLICY_MODE="audit"
+CONFIG_GEOIP_ENABLED=0
+CONFIG_ERROR=""
+GEOIP_READER_STATUS=""
 INTERFACE_CONFIG_MODE="auto"
 INTERFACE_CONFIG_INCLUDE=()
 INTERFACE_CONFIG_EXCLUDE=()
@@ -236,12 +216,25 @@ PENDING_NFT_CUTOVER=0
 POLICY_DEFERRED=0
 PYTHON3_BIN=""
 CHECK_UPDATES=0
+ASSUME_YES=0
 FORCE=0
+# The exit status of a run that needed an answer and had nobody to ask. A
+# caller (axdp check-update) takes it as "the installation was not changed,
+# use --yes", so the run ends with it only when NOBODY_TO_ASK says that is
+# what happened: under set -e any command could fail with the same number.
+EXIT_NOBODY_TO_ASK=66
+NOBODY_TO_ASK=0
 EXISTING_INSTALL=0
+# The interfaces whose XDP program, attached by something else, the operator
+# agreed to have unloaded (confirm_resolved_settings).
+XDP_UNLOAD_APPROVED=""
 CHECK_ENV=0
 DRY_RUN=0
 INTERNAL_PHASE2=0
 RESULT_FILE=""
+# What the privileged backend phase is told about the run that started it.
+PHASE2_EXISTING_INSTALL=0
+PHASE2_XDP_UNLOAD_APPROVED=""
 DISTRO_ID="unknown"
 DISTRO_NAME="unknown"
 DISTRO_LIKE=""
@@ -262,13 +255,17 @@ _cleanup_on_exit() {
             && declare -F rollback_install_transaction >/dev/null 2>&1; then
         rollback_install_transaction || true
     fi
+    if [[ $exit_status -ne 0 ]] && declare -F discard_uncommitted_release >/dev/null 2>&1; then
+        discard_uncommitted_release || true
+    fi
     if [[ ${INSTALL_LOCK_HELD:-0} -eq 1 ]] \
             && declare -F release_install_lock >/dev/null 2>&1; then
         release_install_lock || true
     fi
+    # No existence test: under a strict umask the staging directory sits in a
+    # tree only root can look into, and rm -rf accepts a missing path.
     if [[ -n "${RELEASE_CANDIDATE_DIR:-}" \
-            && "$(basename "$RELEASE_CANDIDATE_DIR")" == .staging-* \
-            && -d "$RELEASE_CANDIDATE_DIR" ]]; then
+            && "$(basename "$RELEASE_CANDIDATE_DIR")" == .staging-* ]]; then
         if declare -F as_root >/dev/null 2>&1 && [[ -n "${PRIV_MODE:-}" ]]; then
             as_root rm -rf "$RELEASE_CANDIDATE_DIR" 2>/dev/null || true
         else
@@ -276,11 +273,21 @@ _cleanup_on_exit() {
         fi
     fi
     _cleanup_setup_tmpfiles
+    # Private copies of root-only files (priv_private_file).
+    if [[ -n "${SETUP_PRIVATE_DIR:-}" && -d "$SETUP_PRIVATE_DIR" ]]; then
+        rm -rf "$SETUP_PRIVATE_DIR"
+    fi
     if [[ -n "${BUILD_STAGING_DIR:-}" && -d "$BUILD_STAGING_DIR" ]]; then
         rm -rf "$BUILD_STAGING_DIR"
     fi
     if declare -F _stop_priv_keepalive >/dev/null 2>&1; then
         _stop_priv_keepalive
+    fi
+    if [[ $exit_status -ne 0 ]] && declare -F print_install_failure_summary >/dev/null; then
+        print_install_failure_summary "$exit_status"
+    fi
+    if [[ $exit_status -eq ${EXIT_NOBODY_TO_ASK:-66} && ${NOBODY_TO_ASK:-0} -eq 0 ]]; then
+        exit 1
     fi
     return "$exit_status"
 }
@@ -420,8 +427,8 @@ run_backend_phase() {
         ACTIVE_BACKEND=$(_auto_xdp_resolve_preferred_backend "$TOML_CONFIG" "auto")
         ACTIVE_XDP_MODE="none"
         step_begin "Deferring firewall activation until axdp enable"
-        step_ok "audit-only"
         deactivate_installed_runtime
+        step_ok "audit-only"
         run_initial_sync_step
         install_runtime_service_step
         return
@@ -483,11 +490,30 @@ run_backend_phase_dispatch() {
 
     local self rf
     self=$(_resolve_self_path) || die "Could not locate the installer to escalate the backend phase."
-    rf=$(mktemp)
-    _SETUP_TMPFILES+=("$rf")
+    # Root writes this file. In a shared sticky directory such as /tmp the
+    # kernel (fs.protected_regular) refuses root an O_CREAT open of another
+    # user's file, and only newer bash releases retry the redirection without
+    # O_CREAT.
+    priv_private_file rf \
+        || die "Could not create a private result file for the backend phase."
 
-    local -a force_arg=()
-    [[ $FORCE -eq 1 ]] && force_arg=(--force)
+    # The privileged phase asks its own questions (the runtime library's among
+    # them); what this run was told about asking holds there as well, and so
+    # does what it found out and was told about replacing an XDP program.
+    local -a approval_args=()
+    [[ ${ASSUME_YES:-0} -eq 0 ]] || approval_args+=(--yes)
+    [[ $FORCE -eq 0 ]] || approval_args+=(--force)
+    [[ ${EXISTING_INSTALL:-0} -eq 0 ]] || approval_args+=(--internal-existing-install)
+    [[ -z "${XDP_UNLOAD_APPROVED:-}" ]] \
+        || approval_args+=(--internal-xdp-unload-approved "$XDP_UNLOAD_APPROVED")
+
+    # sudo resets the environment; the XDP load diagnostics the operator asked
+    # for are read by the privileged phase.
+    local name
+    local -a diagnostic_env=()
+    for name in AUTO_XDP_VERIFIER_SUMMARY AUTO_XDP_VERIFIER_LOG_LINES; do
+        [[ -z "${!name:-}" ]] || diagnostic_env+=("${name}=${!name}")
+    done
 
     if [[ $PREFER_REMOTE_SOURCES -eq 1 ]]; then
         as_root env \
@@ -495,13 +521,15 @@ run_backend_phase_dispatch() {
             "AUTO_XDP_FORCE_REMOTE=1" \
             "AUTO_XDP_PRESTAGED_SOURCE_ROOT=${SOURCE_ROOT}" \
             "AUTO_XDP_RELEASE_NAME=${RELEASE_NAME}" \
+            ${diagnostic_env[@]+"${diagnostic_env[@]}"} \
             bash "$self" --internal-phase2 --result-file "$rf" \
-            "${force_arg[@]}" "${IFACES[@]}" \
+            ${approval_args[@]+"${approval_args[@]}"} "${IFACES[@]}" \
             || die "Backend bring-up failed under sudo."
     else
         as_root env "AUTO_XDP_RELEASE_NAME=${RELEASE_NAME}" \
+            ${diagnostic_env[@]+"${diagnostic_env[@]}"} \
             bash "$self" --internal-phase2 --result-file "$rf" \
-            "${force_arg[@]}" "${IFACES[@]}" \
+            ${approval_args[@]+"${approval_args[@]}"} "${IFACES[@]}" \
             || die "Backend bring-up failed under sudo."
     fi
 
@@ -516,6 +544,10 @@ run_internal_phase2() {
     PRIV_MODE="root"
     [[ ${#IFACES[@]} -gt 0 ]] || die "Internal backend phase requires target interfaces."
     IFACE="${IFACES[0]}"
+    # By now the new release is active: whether one was there before, and what
+    # the operator approved, only the run that started this phase knows.
+    EXISTING_INSTALL=$PHASE2_EXISTING_INSTALL
+    XDP_UNLOAD_APPROVED=$PHASE2_XDP_UNLOAD_APPROVED
     detect_os_release
     detect_pkg_manager || true
     detect_init_system
@@ -550,36 +582,49 @@ main() {
         exit 0
     fi
 
-    # Detection runs silently first so the basic-info block opens the output;
-    # per-item checks and install steps follow; the LOGO + deployment details
-    # come last.
+    print_installer_logo
     detect_privilege_mode
     detect_environment
+    resolve_install_plan
+    print_install_plan
+    # Declining ends the run like a failed command, so that a caller chaining
+    # "setup_xdp.sh && ..." stops too.
+    confirm_install_plan || return $?
+
     # Interface discovery itself depends on iproute2. Minimal hosts therefore
     # bootstrap runtime tools under the install lock before resolving NICs.
+    print_transaction_phase 1 'Checking prerequisites'
     priv_init
     acquire_install_lock_step
     recover_interrupted_install_step
     check_required_tools_step
-    load_interface_policy
+    load_effective_config
     resolve_target_interfaces
     if existing_install_detected; then
         EXISTING_INSTALL=1
     fi
+    resolve_foreign_xdp
+    resolve_release_retention
     print_basic_info
+    confirm_resolved_settings || return $?
+    print_transaction_phase 2 'Preparing runtime files'
     check_github_updates_once
     prepare_source_tree_step
     bootstrap_bpf_helper_step
     prepare_candidate_config_step
     compile_bpf_objects_step
     stage_runtime_release_step
+    print_transaction_phase 3 'Switching runtime releases'
     replace_existing_install_step
     begin_install_transaction_step
     activate_candidate_release_step
     # Backend bring-up runs as a single privileged unit (root in-process, or one
     # sudo re-exec when started as a normal user).
+    print_transaction_phase 4 'Applying policy and installing services'
     run_backend_phase_dispatch
+    print_transaction_phase 5 'Finalizing transaction'
     commit_install_transaction_step
+    prune_old_releases_step
     cleanup_build_artifacts_step
     print_deployment_summary
 }

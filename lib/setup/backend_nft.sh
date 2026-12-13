@@ -103,8 +103,12 @@ finalize_nftables_cutover() {
     local python_root="${PYTHON_LIB_DIR:-${SOURCE_ROOT:-.}}"
     local generation
     generation=$(_auto_xdp_runtime_generation)
-    local -a reason_args=()
-    [[ -n "${XDP_FALLBACK_REASON:-}" ]] && reason_args=(--fallback-reason "$XDP_FALLBACK_REASON")
+    # Recorded as the installer's choice: under preferred_backend = "auto" the
+    # runtime launcher keeps it until the installer runs again, where its own
+    # automatic fallback is attempted again after a boot or `axdp restart`.
+    local -a reason_args=(
+        --fallback-reason "${XDP_FALLBACK_REASON:-XDP unavailable}" --fallback-origin installer
+    )
     PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" \
         "${PYTHON3_BIN:-python3}" -m auto_xdp.install_state record \
         --machine-state "$MACHINE_STATE" \

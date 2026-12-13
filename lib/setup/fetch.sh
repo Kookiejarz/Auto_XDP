@@ -1,5 +1,25 @@
 sha256_of_file() {
-    python3 -c "import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())" "$1"
+    python3 -I -c "import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())" "$1"
+}
+
+# What an installation takes from a local checkout.
+LOCAL_SOURCE_PATHS=(
+    setup_xdp.sh axdp config.toml xdp_port_sync.py pkt_relay.py
+    auto_xdp_bpf_helpers.py auto_xdp bpf handlers
+    lib runtime
+)
+
+# Empty when those paths are as HEAD has them, otherwise why HEAD alone does
+# not describe the files that are installed.
+_local_checkout_note() {
+    local changes
+    # The plan asks this before anything is approved, possibly as root in
+    # somebody's checkout: status must not rewrite the index while it looks.
+    changes=$(git -C "$1" --no-optional-locks status --porcelain -- "${LOCAL_SOURCE_PATHS[@]}" 2>/dev/null) || {
+        printf 'uncommitted changes not checked\n'
+        return 0
+    }
+    [[ -z "$changes" ]] || printf 'with uncommitted changes\n'
 }
 
 prepare_source_tree() {
@@ -51,14 +71,14 @@ print(value.lower())
         local repo_root
         repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
         SOURCE_REVISION=$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)
-        [[ "$SOURCE_REVISION" =~ ^[0-9a-fA-F]{40}$ ]] || SOURCE_REVISION="local"
+        if [[ "$SOURCE_REVISION" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            # The files copied below are the checkout's, whatever HEAD names.
+            SOURCE_CHECKOUT_NOTE=$(_local_checkout_note "$repo_root")
+        else
+            SOURCE_REVISION="local"
+        fi
         local path
-        local required=(
-            setup_xdp.sh axdp config.toml xdp_port_sync.py pkt_relay.py
-            auto_xdp_bpf_helpers.py auto_xdp bpf handlers
-            lib runtime
-        )
-        for path in "${required[@]}"; do
+        for path in "${LOCAL_SOURCE_PATHS[@]}"; do
             [[ -e "${repo_root}/${path}" ]] || {
                 warn "Source snapshot is missing required path: $path"
                 return 1
@@ -80,7 +100,7 @@ print(value.lower())
 prepare_source_tree_step() {
     step_begin "Staging one complete source tree"
     if prepare_source_tree; then
-        step_ok "${AUTO_XDP_SOURCE_REF}"
+        step_ok "${SOURCE_REVISION:-local source tree}${SOURCE_CHECKOUT_NOTE:+ (${SOURCE_CHECKOUT_NOTE})}"
     else
         die "Could not stage a complete source tree. Current installation was not changed."
     fi
@@ -111,12 +131,12 @@ confirm_yes_no() {
         return 0
     fi
 
-    if [[ -r /dev/tty ]] && exec 3<>/dev/tty 2>/dev/null; then
+    if [[ -r /dev/tty ]] && { exec 3<>/dev/tty; } 2>/dev/null; then
         printf "%s" "$prompt" >&3
-        read -r reply <&3
+        read -r reply <&3 || reply=""
         exec 3>&-
     elif [[ -t 0 ]]; then
-        read -r -p "$prompt" reply
+        read -r -p "$prompt" reply || reply=""
     else
         case "$no_tty_mode" in
             abort)
@@ -138,6 +158,28 @@ confirm_yes_no() {
     esac
 }
 
+# What --check-update does with local files that differ from GitHub, in the
+# words of the plan. The plan is what --yes approves, and it names this
+# checkout as the source: which files GitHub would put in its place is only
+# known after they were downloaded, so that takes an answer or --force.
+_source_update_plan() {
+    if [[ $FORCE -eq 1 ]]; then
+        printf 'Replace local files that differ from GitHub with the GitHub versions\n'
+    elif [[ ${ASSUME_YES:-0} -eq 1 ]]; then
+        printf 'Report local files that differ from GitHub and keep them (--force replaces them)\n'
+    else
+        printf 'Compare local files with GitHub and ask before replacing any\n'
+    fi
+}
+
+_confirm_github_pull() {
+    if [[ ${ASSUME_YES:-0} -eq 1 && $FORCE -eq 0 ]]; then
+        info "Not asked: --yes approves the plan, which keeps local files. --force replaces them."
+        return 1
+    fi
+    confirm_yes_no "$1"
+}
+
 prompt_pull_github() {
     local remote_name="$1"
     local local_hash="$2"
@@ -147,7 +189,7 @@ prompt_pull_github() {
     warn "  local : ${local_hash}"
     warn "  github: ${remote_hash}"
 
-    if confirm_yes_no "Pull GitHub version for ${remote_name}? [y/N] "; then
+    if _confirm_github_pull "Pull GitHub version for ${remote_name}? [y/N] "; then
         return 0
     fi
 
@@ -222,7 +264,7 @@ check_github_updates_once() {
         warn "  ${rel}"
     done
 
-    if confirm_yes_no "Pull GitHub versions for all listed files? [y/N] "; then
+    if _confirm_github_pull "Pull GitHub versions for all listed files? [y/N] "; then
         local i
         for i in "${!changed_files[@]}"; do
             cp "${changed_tmp_files[$i]}" "${changed_files[$i]}"
@@ -246,9 +288,8 @@ fetch_local_or_remote() {
 
     if [[ -n "${SOURCE_ROOT:-}" && -f "${SOURCE_ROOT}/${local_path}" ]]; then
         if [[ "${SOURCE_ROOT}/${local_path}" != "$target_path" ]]; then
-            place_file "${SOURCE_ROOT}/${local_path}" "$target_path"
+            place_file "${SOURCE_ROOT}/${local_path}" "$target_path" || return 1
         fi
-        info "Using staged ${remote_name}"
         return 0
     fi
 
@@ -294,9 +335,8 @@ fetch_local_or_remote() {
         fi
 
         if [[ "$local_path" != "$target_path" ]]; then
-            place_file "$local_path" "$target_path"
+            place_file "$local_path" "$target_path" || return 1
         fi
-        info "Using local ${remote_name}"
         return 0
     fi
 
