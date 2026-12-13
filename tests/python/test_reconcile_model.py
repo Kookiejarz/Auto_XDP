@@ -1,24 +1,29 @@
 """Shared contracts across discovery, policy, and backend application."""
+import collections
 from dataclasses import replace
 import errno
 import socket
 import struct
 import subprocess
+import threading
 from unittest import mock
 
 import pytest
 
 from auto_xdp import config as cfg, policy, syncer
+from auto_xdp.backends import xdp as xdp_module
 from auto_xdp.backends.nftables import NftablesBackend
 from auto_xdp.backends.xdp import XdpBackend
 from auto_xdp.admin import module_runtime
+from auto_xdp.bpf import maps as bpf_maps
 from auto_xdp.bpf.maps import BpfEndpointScopeMap, CacheVerifyMixin, XDP_CFG_FLAG_ICMP_REPLY
 from auto_xdp.state import (
     AppliedState, BackendProjection, DesiredState, EndpointPolicy, ObservedState, RuntimeEndpoint, ReconcileStep,
     compute_reconcile_plan, project_endpoint_policies,
 )
+from test_bpf_port_policy_map import FakeKernelHashMap
 from test_xdp_port_sync import (
-    FakePortMap, FakeTrustedMap, FakeRuntimeConfigMap, _make_failing_backend,
+    FakePortMap, FakeTrustedMap, FakeRuntimeConfigMap, FakeRateOuterMap, _make_failing_backend,
 )
 
 
@@ -27,8 +32,10 @@ KEY = ("tcp", "198.51.100.10", 8080, "public")
 
 @pytest.fixture(autouse=True)
 def isolated_bpf_pins(tmp_path, monkeypatch):
-    # Fake maps must not inspect the host's root-only BPF filesystem.
+    # Fake maps must not inspect the host's root-only BPF filesystem, and the
+    # backend must not read the running service's state under /run/auto_xdp.
     monkeypatch.setattr(cfg, "BPF_PIN_DIR", str(tmp_path / "bpf"))
+    monkeypatch.setenv("RUN_STATE_DIR", str(tmp_path / "run"))
 
 
 def target(policies=None, **settings):
@@ -695,6 +702,261 @@ def test_deferred_grant_is_not_confirmed_if_interface_appears_during_readback(mo
     assert result.applied.endpoint_admission[private] == "unknown"
 
 
+class Interfaces:
+    """The kernel's interface table, counting how often the backend consults it."""
+
+    def __init__(self, monkeypatch, **present):
+        self.present = dict(present)    # primary name -> index
+        self.altnames = {}              # resolvable like a name, but never listed
+        self.unreadable = set()         # present, yet the lookup itself fails
+        self.listing_error = None
+        self.lookups = collections.Counter()
+        self.listings = 0
+        monkeypatch.setattr(socket, "if_nametoindex", self.index)
+        monkeypatch.setattr(socket, "if_nameindex", self.listing)
+
+    def index(self, name):
+        self.lookups[name] += 1
+        if name in self.unreadable:
+            raise OSError(errno.EMFILE, "lookup failed")
+        index = self.present.get(name, self.altnames.get(name))
+        if index is None:
+            raise OSError("no interface with this name")
+        return index
+
+    def listing(self):
+        self.listings += 1
+        if self.listing_error is not None:
+            raise self.listing_error
+        return [(1, "lo"), *((index, name) for name, index in self.present.items())]
+
+
+VPN = ("tcp", "0.0.0.0", 443, "trusted")
+VPN_ZONES = {"public": {"interfaces": []}, "trusted": {"interfaces": ["tailscale0", "wg0"]}}
+
+
+def zoned_backend():
+    backend = xdp_backend()
+    backend.tcp_zone_map, backend.udp_zone_map = ZoneMap(), ZoneMap()
+    return backend
+
+
+@pytest.mark.parametrize("proto", ["tcp", "udp"])
+@pytest.mark.parametrize("address", ["0.0.0.0", "::"])
+@pytest.mark.parametrize("public_allowed, private_allowed", [
+    (True, True), (True, False), (False, True), (False, False),
+])
+def test_zone_confirmation_uses_final_shared_scope_keys(
+        monkeypatch, proto, address, public_allowed, private_allowed):
+    Interfaces(monkeypatch, wg0=7)
+    backend = zoned_backend()
+    public = (proto, address, 8080, "public")
+    private = (proto, address, 8080, "trusted")
+    policies = {public: replace(GRANT, allow=public_allowed), private: replace(GRANT, allow=private_allowed)}
+    desired = target(policies, ZONES={"public": {"interfaces": []}, "trusted": {"interfaces": ["wg0"]}})
+    for _ in range(2):
+        result = backend.reconcile(desired, False)
+        assert result.successful, result.unconfirmed
+        assert result.applied.endpoint_admission == {
+            key: "admitted" if policy.allow else "closed" for key, policy in policies.items()}
+        assert {struct.unpack_from("=I", raw)[0]: value for raw, value in backend.endpoint_map.active().items()} == {
+            0: int(public_allowed), 7: int(private_allowed)}
+    assert all(op.resource != backend.endpoint_map.path for op in result.succeeded)
+
+
+def test_confirmation_still_checks_private_shadow_and_requires_explicit_allow(monkeypatch):
+    Interfaces(monkeypatch, wg0=7)
+    backend = zoned_backend()
+    public = ("tcp", "0.0.0.0", 8080, "public")
+    private = ("tcp", "0.0.0.0", 8080, "trusted")
+    desired = target({public: GRANT, private: GRANT},
+                     ZONES={"public": {"interfaces": []}, "trusted": {"interfaces": ["wg0"]}})
+    assert backend.reconcile(desired, False).successful
+    shadow = struct.pack("=IHBB16s", 7, 8080, 6, 2, bytes(16))
+    reads = 0
+
+    def drift_on_confirmation():
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return 0  # The revoke stage reads before admission.
+        backend.endpoint_map.cache[shadow] = 0
+        return 1
+
+    with mock.patch.object(backend.endpoint_map, "verify", side_effect=drift_on_confirmation):
+        result = backend.reconcile(desired, False)
+    assert not result.successful
+    assert result.applied.endpoint_admission == {public: "unknown", private: "unknown"}
+    assert backend.reconcile(desired, False).successful
+
+
+def test_direct_deny_on_same_physical_key_cannot_confirm_a_grant():
+    backend = xdp_backend()
+    wildcard = ("tcp", "*", 8080, "public")
+    v4 = ("tcp", "0.0.0.0", 8080, "public")
+    result = backend.reconcile(target({wildcard: GRANT, v4: replace(GRANT, allow=False)}), False)
+    assert not result.successful
+    assert result.applied.endpoint_admission == {wildcard: "unknown", v4: "closed"}
+
+
+def test_a_round_resolves_each_zone_interface_once_to_apply_and_once_to_confirm(monkeypatch, caplog):
+    kernel = Interfaces(monkeypatch)
+    desired = target({(protocol, address, base + offset, zone): GRANT
+                      for protocol in ("tcp", "udp") for address in ("0.0.0.0", "::")
+                      for zone, base in (("public", 20000), ("trusted", 21000)) for offset in range(40)},
+                     ICMP_REPLY_ENABLED=False, ZONES=VPN_ZONES)
+    backend = zoned_backend()
+    # The last round repeats the one before it: the warning is per round.
+    for present in ({}, {"wg0": 7}, {"wg0": 7}):
+        kernel.present = dict(present)
+        kernel.lookups.clear()
+        kernel.listings = 0
+        caplog.clear()
+        result = backend.reconcile(desired, False)
+        assert result.successful, (result.blocked_endpoints, result.unconfirmed)
+        assert bool(result.deferred_endpoints) is not bool(present)
+        # Not once per port or endpoint: the apply shares one view, and the
+        # confirmation after the kernel readback takes exactly one fresh one.
+        assert kernel.lookups == {"tailscale0": 2, "wg0": 2}
+        assert kernel.listings == 2
+        missing = [record.getMessage() for record in caplog.records
+                   if "zone interface does not exist" in record.getMessage()]
+        assert missing == (["Configured zone interface does not exist: tailscale0"] if present else [])
+        kernel.lookups.clear()
+        backend.get_applied_state()
+        assert kernel.lookups == {"tailscale0": 1, "wg0": 1}
+    kernel.lookups.clear()
+    kernel.listings = 0
+    assert backend.reconcile(desired, True).dry_run
+    assert kernel.lookups == {"tailscale0": 2, "wg0": 2} and kernel.listings == 2
+
+
+def test_interface_lookups_never_outlive_the_call_that_made_them(monkeypatch):
+    kernel = Interfaces(monkeypatch)
+    desired = target({SSH: GRANT, VPN: GRANT}, ICMP_REPLY_ENABLED=False, ZONES=VPN_ZONES)
+    backend = zoned_backend()
+    assert set(backend.reconcile(desired, False).deferred_endpoints) == {VPN}
+    # A round that dies after its first lookups must not leave them behind.
+    with mock.patch.object(backend, "build_reconcile_plan", side_effect=ValueError("interrupted")), \
+         pytest.raises(ValueError):
+        backend.reconcile(desired, False)
+    assert kernel.lookups["wg0"] == 3
+    kernel.present["wg0"] = 7
+    result = backend.reconcile(desired, False)
+    assert result.successful and result.applied.endpoint_admission[VPN] == "admitted"
+    assert backend.get_applied_state().zone_tcp_ports == {"trusted": {443}}
+    kernel.present["wg0"] = 9  # Recreated: index 7 no longer names a zone interface.
+    assert backend.get_applied_state().zone_tcp_ports == {}
+    del kernel.present["wg0"]
+    result = backend.reconcile(desired, False)
+    assert set(result.deferred_endpoints) == {VPN} and VPN in result.closed_endpoints
+    assert not any(allow and struct.unpack("=IHBB16s", raw)[1] == 443
+                   for raw, allow in backend.endpoint_map.active().items())
+
+
+def test_an_interface_that_comes_up_after_its_lookup_failed_is_deferred_not_blocked(monkeypatch):
+    kernel = Interfaces(monkeypatch)
+    desired = target({SSH: GRANT, VPN: GRANT}, ICMP_REPLY_ENABLED=False, ZONES=VPN_ZONES)
+    backend = zoned_backend()
+    plan = backend.build_reconcile_plan
+
+    def planned(*args, **kwargs):
+        # The round has already asked for its zone interfaces; nothing is scoped yet.
+        kernel.present.setdefault("wg0", 7)
+        return plan(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "build_reconcile_plan", planned)
+    result = backend.reconcile(desired, False)
+    # Absent when the lookup failed: listed only afterwards, wg0 would pass
+    # for a present interface whose lookup fails, which blocks the grant.
+    assert not result.blocked_endpoints and set(result.deferred_endpoints) == {VPN}
+    assert result.unconfirmed and VPN not in result.closed_endpoints
+    assert not any(allow and struct.unpack("=IHBB16s", raw)[1] == 443
+                   for raw, allow in backend.endpoint_map.active().items())
+    result = backend.reconcile(desired, False)
+    assert result.successful and result.applied.endpoint_admission[VPN] == "admitted"
+
+
+@pytest.mark.parametrize("failure", ["lookup", "listing"])
+def test_a_failed_interface_lookup_is_never_remembered_as_absence(monkeypatch, failure):
+    kernel = Interfaces(monkeypatch, wg0=7)
+    if failure == "lookup":
+        kernel.unreadable.add("wg0")
+        reason = "lookup failed"
+    else:
+        del kernel.present["wg0"]
+        kernel.listing_error = OSError(errno.EPERM, "enumeration denied")
+        reason = "enumeration denied"
+    with xdp_module._interface_round():
+        for _ in range(3):
+            with pytest.raises(OSError, match=reason):
+                XdpBackend._scope_indexes(("tailscale0", "wg0"))
+        assert max(kernel.lookups.values()) == 1 and kernel.listings == 1
+    desired = target({SSH: GRANT, VPN: GRANT}, ICMP_REPLY_ENABLED=False, ZONES=VPN_ZONES)
+    backend = zoned_backend()
+    result = backend.reconcile(desired, False)
+    assert not result.successful and not result.deferred_endpoints
+    assert reason in result.blocked_endpoints[VPN]
+    assert not any(allow and struct.unpack("=IHBB16s", raw)[1] == 443
+                   for raw, allow in backend.endpoint_map.active().items())
+
+
+def test_a_zone_interface_given_by_an_alternative_name_is_admitted(monkeypatch):
+    # The kernel resolves alternative names; its interface listing omits them.
+    kernel = Interfaces(monkeypatch, wg0=7)
+    kernel.altnames["vpn-uplink"] = 7
+    zones = {"public": {"interfaces": []}, "trusted": {"interfaces": ["vpn-uplink"]}}
+    desired = target({SSH: GRANT, VPN: GRANT}, ICMP_REPLY_ENABLED=False, ZONES=zones)
+    backend = zoned_backend()
+    result = backend.reconcile(desired, False)
+    assert result.successful and not result.deferred_endpoints
+    assert result.applied.endpoint_admission[VPN] == "admitted"
+    assert backend.tcp_zone_map.value(7, 443)[0]
+    assert {struct.unpack("=IHBB16s", raw)[0] for raw, allow in backend.endpoint_map.active().items()
+            if allow and struct.unpack("=IHBB16s", raw)[1] == 443} == {7}
+    kernel.altnames.clear()
+    result = backend.reconcile(desired, False)
+    assert set(result.deferred_endpoints) == {VPN} and VPN in result.closed_endpoints
+
+
+def test_interface_lookups_are_not_shared_between_threads(monkeypatch):
+    kernel = Interfaces(monkeypatch, wg0=7)
+    elsewhere = []
+    with xdp_module._interface_round():
+        assert XdpBackend._scope_indexes(("wg0",)) == [7]
+        del kernel.present["wg0"]
+        worker = threading.Thread(target=lambda: elsewhere.append(XdpBackend._scope_indexes(("wg0",))))
+        worker.start()
+        worker.join()
+        assert XdpBackend._scope_indexes(("wg0",)) == [7]  # This round keeps its own view.
+        with xdp_module._interface_round(fresh=True):
+            assert XdpBackend._scope_indexes(("wg0",)) == []
+        assert XdpBackend._scope_indexes(("wg0",)) == [7]
+    assert elsewhere == [[]]
+    assert XdpBackend._scope_indexes(("wg0",)) == []
+
+
+def test_apply_failure_does_not_retain_a_zone_port_once_another_zone_interface_appeared(monkeypatch):
+    kernel = Interfaces(monkeypatch, wg0=7)
+    backend = zoned_backend()
+    policies = {SSH: GRANT, VPN: GRANT}
+    result = backend.reconcile(target(policies, ICMP_REPLY_ENABLED=False, ZONES=VPN_ZONES), False)
+    assert result.successful and result.applied.endpoint_admission[VPN] == "admitted"
+
+    def busy(*args, **kwargs):
+        kernel.present["tailscale0"] = 9  # No zone entry admits the port there yet.
+        raise RuntimeError("busy")
+
+    monkeypatch.setattr(backend, "_ensure_profile_handlers", busy)
+    kernel.lookups.clear()
+    result = backend.reconcile(target({**policies, WEB: GRANT}, ICMP_REPLY_ENABLED=False, ZONES=VPN_ZONES), False)
+    assert result.failures and VPN in result.blocked_endpoints
+    # One view to apply, a fresh one to decide what is kept, a fresh one to confirm.
+    assert kernel.lookups == {"tailscale0": 3, "wg0": 3}
+    assert not any(allow and struct.unpack("=IHBB16s", raw)[1] == 443
+                   for raw, allow in backend.endpoint_map.active().items())
+
+
 class CookieMap:
     path = "syncookie"
 
@@ -853,6 +1115,98 @@ def test_profile_cleanup_failure_keeps_its_reason_in_the_same_failure_journal():
     assert backend.last_apply_failures == len(result.failures) == 1
     assert result.failures[0].operation.stage == "cleanup"
     assert "inconsistent pinned profile handler" in result.failures[0].reason
+
+
+def rate_backend(monkeypatch, proto):
+    backend = xdp_backend()
+    cls = bpf_maps.BpfPortPolicyMap if proto == "tcp" else bpf_maps.BpfUdpPortPolicyMap
+    kernel = FakeKernelHashMap(cls._STRUCT_SIZE)
+    monkeypatch.setattr(bpf_maps, "obj_get", lambda path: -1)
+    monkeypatch.setattr(bpf_maps, "map_max_entries", lambda fd: kernel.max_entries)
+    monkeypatch.setattr(bpf_maps, "map_value_size", lambda fd: kernel.value_size)
+    monkeypatch.setattr(bpf_maps, "bpf", kernel.bpf)
+    table = cls(f"{proto}_port_policies")
+    setattr(backend, f"_{proto}_policy_map", table)
+    rate, outer = ("syn", "syn") if proto == "tcp" else ("udp", "udprt")
+    for field, suffix in enumerate(("_rate_map", "_agg_rate_map")):
+        setattr(backend, rate + suffix, bpf_maps.BpfPortPolicyViewMap(table, field, table.path))
+    for family in (4, 6):
+        setattr(backend, f"{outer}{family}_outer", FakeRateOuterMap())
+    return backend, table
+
+
+@pytest.mark.parametrize("proto", ["tcp", "udp"])
+def test_prefix_only_write_failure_closes_affected_port_and_retries(monkeypatch, proto):
+    backend, table = rate_backend(monkeypatch, proto)
+    key = (proto, "0.0.0.0", 9000, "public")
+    limits = {"syn_rate": 100, "syn_aggregate_rate": 1000} if proto == "tcp" else {
+        "udp_rate": 100, "udp_byte_rate": 1000}
+    desired = target({key: replace(GRANT, rate_map_entries=16384, **limits), KEY: GRANT})
+    assert backend.reconcile(desired, False).successful
+    changed = replace(desired, rate_limit_source_prefix_v4=24, rate_limit_source_prefix_v6=64)
+    with mock.patch.object(table, "set_fields", return_value=False) as write:
+        failed = backend.reconcile(changed, False)
+        assert write.call_count == 1
+    assert not failed.successful and len(failed.failures) == 1
+    assert failed.failures[0].operation.resource == table.path
+    assert failed.applied.endpoint_admission == {key: "closed", KEY: "admitted"}
+    assert table._read_kernel()[9000] == (100, 1000, *table.DEFAULT_FIELDS[2:])
+    assert backend.reconcile(changed, False).successful
+    assert table._read_kernel()[9000] == ((100, 1000, 0, 24, 64, 0, 0, 0) if proto == "tcp"
+                                         else (100, 1000, 24, 64, 0, 0))
+
+
+@pytest.mark.parametrize("proto", ["tcp", "udp"])
+def test_rates_and_prefixes_use_one_write_then_no_zero_rate_operations(monkeypatch, proto):
+    backend, table = rate_backend(monkeypatch, proto)
+    key = (proto, "::", 8081, "public")
+    limits = {"syn_rate": 10, "syn_aggregate_rate": 20} if proto == "tcp" else {
+        "udp_rate": 10, "udp_byte_rate": 20}
+    desired = replace(target({key: replace(GRANT, rate_map_entries=16384, **limits)}),
+                      rate_limit_source_prefix_v4=24, rate_limit_source_prefix_v6=56)
+    with mock.patch.object(table, "set_fields", wraps=table.set_fields) as write:
+        result = backend.reconcile(desired, False)
+        assert result.successful and write.call_count == 1
+        assert len([op for op in result.succeeded if op.resource == table.path]) == 1
+    with mock.patch.object(table, "delete", wraps=table.delete) as delete:
+        for _ in range(2):
+            assert backend.reconcile(target({key: GRANT}), False).successful
+        assert delete.call_count == 1
+
+
+def test_confirm_compares_actual_prefix_to_target_even_if_cache_matches_kernel(monkeypatch):
+    backend, table = rate_backend(monkeypatch, "tcp")
+    desired = target({KEY: replace(GRANT, syn_aggregate_rate=100)})
+    assert backend.reconcile(desired, False).successful
+    with mock.patch.object(table, "set_fields", return_value=True):
+        result = backend.reconcile(replace(desired, rate_limit_source_prefix_v4=24), False)
+    assert not result.successful and "_tcp_policy_map" in result.unconfirmed
+    assert result.applied.endpoint_admission[KEY] != "admitted"
+
+
+def test_policy_read_error_keeps_previous_confirmed_targets_and_recovers(monkeypatch):
+    backend, table = rate_backend(monkeypatch, "udp")
+    key = ("udp", "0.0.0.0", 5353, "public")
+    first = target({key: replace(GRANT, udp_byte_rate=100)})
+    second = target({key: replace(GRANT, udp_byte_rate=200)})
+    assert backend.reconcile(first, False).successful
+    with mock.patch.object(table, "_read_kernel", side_effect=OSError("policy read failed")):
+        result = backend.reconcile(second, False)
+    assert not result.successful and "_udp_policy_map" in result.unconfirmed
+    assert result.applied.endpoint_admission[key] == "unknown"
+    assert backend.get_applied_state().endpoint_policies == first.endpoint_policies
+    assert backend.reconcile(second, False).successful
+    assert backend.get_applied_state().endpoint_policies == second.endpoint_policies
+
+
+def test_only_publish_endpoint_cache_after_readback():
+    backend = xdp_backend()
+    with mock.patch.object(backend.tcp_map, "verify", side_effect=OSError("read failed")):
+        result = backend.reconcile(target(), False)
+    assert not result.successful and "tcp_map" in result.unconfirmed
+    assert not backend.get_applied_state().endpoint_policies
+    assert backend.reconcile(target(), False).successful
+    assert backend.get_applied_state().endpoint_policies == target().endpoint_policies
 
 
 def test_readback_failure_and_dry_run_never_claim_confirmation():

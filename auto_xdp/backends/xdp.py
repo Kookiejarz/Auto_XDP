@@ -1,6 +1,7 @@
 """XDP/BPF backend — syncs port whitelist and rate-limit maps directly."""
 from __future__ import annotations
 
+from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import errno
@@ -56,7 +57,7 @@ from auto_xdp.discovery import links
 from auto_xdp.discovery.services import service_name
 from auto_xdp.state import (AppliedState, BackendProjection, DesiredState, ObservedState, ReconcilePlan,
                             ApplyResult, ApplyFailure, ApplyOperation, EndpointKey,
-                            project_endpoint_policies, endpoint_scope, EndpointPolicy)
+                            project_endpoint_policies, endpoint_scope, EndpointPolicy, ExposureDecision)
 
 log = logging.getLogger(__name__)
 
@@ -119,6 +120,31 @@ def _legacy_syncookie_policy(policy: EndpointPolicy) -> EndpointPolicy:
     if policy.syncookie_rate == derived_syncookie_port_rate(policy.syn_rate):
         return replace(policy, syncookie_rate=policy.syn_rate)
     return policy
+
+
+class _FingerprintIndex:
+    """Inputs for protected TCP endpoints in one projection, never shared across rounds."""
+
+    def __init__(self, desired: BackendProjection, endpoints: set[tuple[str, int]]) -> None:
+        self.decisions: dict[tuple[str, int], list[ExposureDecision]] = defaultdict(list)
+        self.policies: dict[tuple[str, int], dict[EndpointKey, EndpointPolicy]] = defaultdict(dict)
+        self.acls: dict[int, list[tuple[str, str, tuple[int, ...]]]] = defaultdict(list)
+        for item in desired.exposure_decisions:
+            ep = item.endpoint
+            endpoint = ep.ingress_zone, ep.host_port
+            if endpoint in endpoints:
+                self.decisions[endpoint].append(item)
+        for key, policy in desired.endpoint_policies.items():
+            endpoint = key[3], key[2]
+            if endpoint in endpoints:
+                self.policies[endpoint][key] = policy
+        protected_ports = {port for _, port in endpoints}
+        for (protocol, cidr), ports in desired.acl_rules.items():
+            if protocol == "tcp" and (matching := ports & protected_ports):
+                # The persisted fingerprint includes the rule's entire port set.
+                rule = protocol, cidr, tuple(sorted(ports))
+                for port in matching:
+                    self.acls[port].append(rule)
 
 
 class _InterfaceLookups:
@@ -454,9 +480,22 @@ class XdpBackend(PortBackend):
 
     def _policy_fingerprint(
         self, desired: BackendProjection, endpoint: tuple[str, int], profile: str,
-        *, legacy_syncookie_base: bool = False,
+        *, legacy_syncookie_base: bool = False, index: _FingerprintIndex | None = None,
     ) -> str:
         zone, port = endpoint
+        # Keep the single protected endpoint case on the direct scan.
+        if index is None:
+            decisions = desired.exposure_decisions
+            endpoint_policies = desired.endpoint_policies
+            endpoint_acl = [
+                (protocol, cidr, tuple(sorted(ports)))
+                for (protocol, cidr), ports in desired.acl_rules.items()
+                if protocol == "tcp" and port in ports
+            ]
+        else:
+            decisions = index.decisions[endpoint]
+            endpoint_policies = index.policies[endpoint]
+            endpoint_acl = index.acls[port]
         material = [
             (
                 item.endpoint.host_address,
@@ -469,18 +508,13 @@ class XdpBackend(PortBackend):
                 item.subject,
                 item.protection_profile,
             )
-            for item in desired.exposure_decisions
+            for item in decisions
             if item.action == "allow"
             and item.endpoint.protocol == "tcp"
             and item.endpoint.ingress_zone == zone
             and item.endpoint.host_port == port
         ]
-        endpoint_acl = sorted(
-            (protocol, cidr, tuple(sorted(ports)))
-            for (protocol, cidr), ports in desired.acl_rules.items()
-            if protocol == "tcp" and port in ports
-        )
-        policies = [(key, value) for key, value in desired.endpoint_policies.items()
+        policies = [(key, value) for key, value in endpoint_policies.items()
                     if key[0] == "tcp" and key[2] == port and key[3] == zone]
         cookie_rate = desired.tcp_syncookie_rate_limits.get(port)
         if legacy_syncookie_base and not desired.config.SYNCOOKIE_PORT_RATE_DEFAULT:
@@ -501,7 +535,7 @@ class XdpBackend(PortBackend):
             desired.tcp_syn_agg_rate_limits.get(port),
             desired.tcp_syncookie_modes.get(port),
             cookie_rate,
-            endpoint_acl,
+            sorted(endpoint_acl),
             desired.bogon_filter_enabled,
             sorted(material),
             tuple(sorted(policies)),
@@ -509,14 +543,15 @@ class XdpBackend(PortBackend):
         return hashlib.sha256(repr(payload).encode()).hexdigest()
 
     def _endpoint_generation(
-        self, desired: BackendProjection, endpoint: tuple[str, int], profile: str
+        self, desired: BackendProjection, endpoint: tuple[str, int], profile: str,
+        *, index: _FingerprintIndex | None = None,
     ) -> int:
-        fingerprint = self._policy_fingerprint(desired, endpoint, profile)
+        fingerprint = self._policy_fingerprint(desired, endpoint, profile, index=index)
         current = self._policy_generations.get(endpoint)
         if current is not None and current[0] == fingerprint:
             return current[1]
         if current is not None and current[0] == self._policy_fingerprint(
-                desired, endpoint, profile, legacy_syncookie_base=True):
+                desired, endpoint, profile, legacy_syncookie_base=True, index=index):
             # Only the derivation of the default cookie base changed; the
             # authorization is identical, so verified sessions stay valid.
             self._policy_generations[endpoint] = (fingerprint, current[1])
@@ -529,22 +564,6 @@ class XdpBackend(PortBackend):
     def _profile_generation(object_path: Path) -> int:
         return handler_admin.profile_state_generation(object_path)
 
-    def _tcp_endpoint_value(
-        self,
-        desired: BackendProjection,
-        endpoint: tuple[str, int],
-        profile_generation: int,
-    ) -> tuple[int, int, int, int]:
-        profile = desired.tcp_protection_profiles.get(endpoint, "")
-        if not profile:
-            return (_TCP_ALLOW, 0, 0, 0)
-        return (
-            _TCP_ALLOW,
-            _PROFILE_IDS[profile],
-            self._endpoint_generation(desired, endpoint, profile),
-            profile_generation,
-        )
-
     def _desired_tcp_values(
         self, desired: BackendProjection, profile_generation: int
     ) -> tuple[dict[int, tuple[int, int, int, int]], dict[tuple[int, int], tuple[int, int, int, int]]]:
@@ -552,12 +571,31 @@ class XdpBackend(PortBackend):
         for endpoint in set(self._policy_generations) - active_endpoints:
             self._policy_generations.pop(endpoint, None)
 
-        global_values = {
-            port: self._tcp_endpoint_value(
-                desired, ("public", port), profile_generation
-            )
-            for port in desired.tcp_ports
-        }
+        # Only allocate generations for reachable endpoints. Multiple interfaces
+        # of a zone share a single policy and profile generation in this call.
+        index: _FingerprintIndex | None = None
+        protected: dict[tuple[str, int], tuple[int, int, int, int]] = {}
+
+        def endpoint_value(zone: str, port: int) -> tuple[int, int, int, int]:
+            nonlocal index
+            if not active_endpoints:
+                return (_TCP_ALLOW, 0, 0, 0)
+            endpoint = zone, port
+            profile = desired.tcp_protection_profiles.get(endpoint)
+            if not profile:
+                return (_TCP_ALLOW, 0, 0, 0)
+            if endpoint not in protected:
+                if index is None and len(active_endpoints) > 1:
+                    index = _FingerprintIndex(desired, active_endpoints)
+                protected[endpoint] = (
+                    _TCP_ALLOW,
+                    _PROFILE_IDS[profile],
+                    self._endpoint_generation(desired, endpoint, profile, index=index),
+                    profile_generation,
+                )
+            return protected[endpoint]
+
+        global_values = {port: endpoint_value("public", port) for port in desired.tcp_ports}
         zone_values: dict[tuple[int, int], tuple[int, int, int, int]] = {}
         ifaces = _interfaces()
         for zone, ports in desired.zone_tcp_ports.items():
@@ -569,9 +607,7 @@ class XdpBackend(PortBackend):
                     ifaces.warn_missing(interface)
                     continue
                 for port in ports:
-                    zone_values[(ifindex, port)] = self._tcp_endpoint_value(
-                        desired, (zone, port), profile_generation
-                    )
+                    zone_values[(ifindex, port)] = endpoint_value(zone, port)
         for zone, spec in desired.config.ZONES.items():
             for interface in spec.get("interfaces", []):
                 if interface == "*":
@@ -1102,6 +1138,23 @@ class XdpBackend(PortBackend):
                 config.SYNCOOKIE_INVALID_ACK_RATE_PPS,
                 int(config.SYNCOOKIE_CHALLENGE_COOLDOWN_SECONDS * 1_000_000_000))
 
+    def _port_policy_targets(self, desired: BackendProjection) -> Iterator[
+        tuple[int, BpfPortPolicyMap, dict[int, tuple[int, ...]]]
+    ]:
+        """The two rate views share one native record, including the source prefixes."""
+        for proto, table, rates, aggregates in (
+            (6, self._tcp_policy_map, desired.tcp_syn_rate_limits, desired.tcp_syn_agg_rate_limits),
+            (17, self._udp_policy_map, desired.udp_rate_limits, desired.udp_agg_rate_limits),
+        ):
+            if table is not None:
+                yield proto, table, {
+                    port: table.policy_fields(rates.get(port, 0), aggregates.get(port, 0),
+                                              desired.rate_limit_source_prefix_v4,
+                                              desired.rate_limit_source_prefix_v6)
+                    for port in rates.keys() | aggregates.keys()
+                    if rates.get(port) or aggregates.get(port)
+                }
+
     def _rate_outer_targets(self, desired: BackendProjection):
         """(protocol, outer map, wanted capacities) for each per-source rate table."""
         for proto, entries, v4, v6 in (
@@ -1213,13 +1266,17 @@ class XdpBackend(PortBackend):
                 raise ifaces.error(name)
         return indexes
 
-    def _scope_values(self, desired: DesiredState) -> tuple[
+    def _scope_values(
+        self, desired: DesiredState, *,
+        dependencies: dict[EndpointKey, dict[bytes, int]] | None = None,
+    ) -> tuple[
         dict[bytes, int], dict[EndpointKey, str], dict[EndpointKey, str],
     ]:
         values: dict[bytes, int] = {}
         blocked: dict[EndpointKey, str] = {}
         deferred: dict[EndpointKey, str] = {}
         ifaces = _interfaces()
+        public: dict[bytes, list[EndpointKey]] = {}
         for key, policy in desired.endpoint_policies.items():
             try:
                 interfaces, families, address = endpoint_scope(key, desired.config)
@@ -1237,11 +1294,14 @@ class XdpBackend(PortBackend):
                                           2 if family == 4 else 10, packed)
                     # A deny on the same native key always wins.
                     values[raw] = min(values.get(raw, 1), int(policy.allow))
+                    if dependencies is not None:
+                        # A conflicting deny must not confirm the losing grant.
+                        dependencies.setdefault(key, {})[raw] = int(policy.allow)
+                    if index == 0:
+                        public.setdefault(raw, []).append(key)
         # Public fallback must never grant admission on a named private NIC.
-        for raw in list(values):
-            index, port, proto, family, address = struct.unpack("=IHBB16s", raw)
-            if index != 0:
-                continue
+        for raw, owners in public.items():
+            _, port, proto, family, _ = _SCOPE_KEY.unpack(raw)
             for zone, spec in desired.config.ZONES.items():
                 if zone == "public":
                     continue
@@ -1251,8 +1311,12 @@ class XdpBackend(PortBackend):
                     ifindex = ifaces.index(interface)
                     if ifindex is None:
                         continue
-                    deny = struct.pack("=IHBB16s", ifindex, port, proto, family, bytes(16))
-                    values.setdefault(deny, 0)
+                    shadow = _SCOPE_KEY.pack(ifindex, port, proto, family, bytes(16))
+                    # An explicit zone entry takes precedence over this default.
+                    expected = values.setdefault(shadow, 0)
+                    if dependencies is not None:
+                        for owner in owners:
+                            dependencies[owner][shadow] = expected
         return values, blocked, deferred
 
     @staticmethod
@@ -1484,7 +1548,24 @@ class XdpBackend(PortBackend):
         if not changed:
             log.debug("Whitelist up-to-date.")
 
-        if self.syn_rate_map is not None:
+        # Delete obsolete entries before inserts so a full hash can turn over.
+        # A single journalled update changes rates and prefixes together.
+        for proto, table, wanted in self._port_policy_targets(desired_state):
+            protocol = "tcp" if proto == 6 else "udp"
+            current_records = table.active_structs()
+            for port in sorted(current_records.keys() - wanted.keys()):
+                if self._map_operation(table, "delete", port, dry_run):
+                    log.info("%s port %d rate policy removed", protocol, port)
+            for port, fields in sorted(wanted.items()):
+                if current_records.get(port) == fields:
+                    continue
+                if self._map_operation(table, "set_fields", port, fields, dry_run):
+                    log.info("%s port %d rate=%d aggregate=%d source prefixes=/%d,/%d",
+                             protocol, port, fields[0], fields[1], desired_state.rate_limit_source_prefix_v4,
+                             desired_state.rate_limit_source_prefix_v6)
+
+        # Legacy adapters can supply independent rate maps without a backing struct.
+        if self._tcp_policy_map is None and self.syn_rate_map is not None:
             self._apply_rate_map_delta(
                 self.syn_rate_map,
                 plan.tcp_syn_rate_limits_to_upsert,
@@ -1494,7 +1575,7 @@ class XdpBackend(PortBackend):
                 {} if observed_state is None else observed_state.tcp_processes,
             )
 
-        if self.syn_agg_rate_map is not None:
+        if self._tcp_policy_map is None and self.syn_agg_rate_map is not None:
             self._apply_rate_map_delta(
                 self.syn_agg_rate_map,
                 plan.tcp_syn_agg_rate_limits_to_upsert,
@@ -1525,7 +1606,7 @@ class XdpBackend(PortBackend):
             self._map_operation(cookie_runtime_map, 'set',
                                 *self._syncookie_runtime_target(desired_state.config), dry_run)
 
-        if self.udp_rate_map is not None:
+        if self._udp_policy_map is None and self.udp_rate_map is not None:
             self._apply_rate_map_delta(
                 self.udp_rate_map,
                 plan.udp_rate_limits_to_upsert,
@@ -1535,7 +1616,7 @@ class XdpBackend(PortBackend):
                 {} if observed_state is None else observed_state.udp_processes,
             )
 
-        if self.udp_agg_rate_map is not None:
+        if self._udp_policy_map is None and self.udp_agg_rate_map is not None:
             self._apply_rate_map_delta(
                 self.udp_agg_rate_map,
                 plan.udp_agg_rate_limits_to_upsert,
@@ -1546,27 +1627,6 @@ class XdpBackend(PortBackend):
 
         for _, outer, wanted in self._rate_outer_targets(desired_state):
             self._apply_rate_outer_delta(outer, wanted, dry_run)
-
-        if self._tcp_policy_map is not None:
-            tcp_policy_ports = (
-                set(desired_state.tcp_syn_rate_limits)
-                | set(desired_state.tcp_syn_agg_rate_limits)
-            )
-            self._tcp_policy_map.ensure_prefixes(
-                tcp_policy_ports,
-                desired_state.rate_limit_source_prefix_v4,
-                desired_state.rate_limit_source_prefix_v6,
-                dry_run,
-            )
-
-        if self._udp_policy_map is not None:
-            udp_policy_ports = set(desired_state.udp_rate_limits) | set(desired_state.udp_agg_rate_limits)
-            self._udp_policy_map.ensure_prefixes(
-                udp_policy_ports,
-                desired_state.rate_limit_source_prefix_v4,
-                desired_state.rate_limit_source_prefix_v6,
-                dry_run,
-            )
 
         if self.acl_maps is not None:
             self._apply_acl_delta(plan, dry_run)
@@ -1723,13 +1783,21 @@ class XdpBackend(PortBackend):
                         (_SCOPE_PROTOCOLS[key[0]], key[2])
                         for key in confirmed.keys() | projection.endpoint_policies.keys()
                         if confirmed.get(key) != projection.endpoint_policies.get(key))
+                    # Prefix changes live on the projection, not EndpointPolicy.
+                    # Close these groups before replacing their protection and
+                    # never retain a stale prefix on a failed prepare.
+                    for proto, table, wanted in self._port_policy_targets(projection):
+                        current_records = table.active_structs()
+                        changed_groups.update((proto, port) for port in current_records.keys() | wanted.keys()
+                                              if current_records.get(port) != wanted.get(port))
                     for raw, value in scope_map.active().items():
                         group = self._scope_group(raw)
                         if value and (group is None or group in changed_groups
                                       or scope_values.get(raw) != value):
                             self._map_operation(scope_map, "set", raw, 0, dry_run)
+                    after_revoke = scope_map.active()
                     for raw, value in scope_values.items():
-                        if not value and scope_map.active().get(raw) != 0:
+                        if not value and after_revoke.get(raw) != 0:
                             self._map_operation(scope_map, "set", raw, 0, dry_run)
 
             install_dir = self._profile_install_dir()
@@ -1831,8 +1899,9 @@ class XdpBackend(PortBackend):
                 )
                 self._apply_global_admission(admission_plan, dry_run)
             if projection.endpoint_policy_enabled and scope_map is not None and not self.last_apply_failures:
+                before_admit = scope_map.active()
                 for raw, value in scope_values.items():
-                    if value and scope_map.active().get(raw) != value:
+                    if value and before_admit.get(raw) != value:
                         self._map_operation(scope_map, "set", raw, value, dry_run)
 
         def cleanup() -> None:
@@ -1888,11 +1957,6 @@ class XdpBackend(PortBackend):
                 if policy.allow and (_SCOPE_PROTOCOLS[key[0]], key[2]) not in retained:
                     result.blocked_endpoints.setdefault(key, "target admission blocked after apply failure; existing state requires confirmation")
             result.unconfirmed["maps"] = "one or more backend operations failed; retained admissions require readback"
-        if not dry_run and not self.last_apply_failures and not result.unconfirmed:
-            self._endpoint_cache = {
-                key: replace(policy, allow=False, reason=result.blocked_endpoints[key]) if key in result.blocked_endpoints else policy
-                for key, policy in desired_state.endpoint_policies.items()
-            }
         result.applied = self.get_applied_state()
         if dry_run:
             result.unconfirmed["maps"] = "dry run did not write or confirm kernel state"
@@ -1923,6 +1987,9 @@ class XdpBackend(PortBackend):
         # the next round.
         with _interface_round(fresh=True):
             self._confirm_applied(desired_state, result, dry_run, scope_map)
+        if not dry_run and not result.failures and not result.unconfirmed:
+            self._endpoint_cache = dict(desired_state.endpoint_policies)
+            result.applied.endpoint_policies = dict(self._endpoint_cache)
         if result.failures and not dry_run:
             log.warning("%d XDP operation(s) failed this reconcile; kernel state may lag desired state.",
                         len(result.failures))
@@ -1954,25 +2021,46 @@ class XdpBackend(PortBackend):
             else:
                 result.applied.evidence["udp_global_rate"] = "unknown"
                 result.unconfirmed["udp_global_rate"] = "global UDP rate could not be confirmed"
-        if not dry_run and scope_map is not None and result.applied.evidence.get("endpoint_map") == "confirmed" and result.applied.evidence.get("runtime_config") == "confirmed":
-            checked_policies = {**result.applied.endpoint_policies, **desired_state.endpoint_policies}
-            open_groups = {self._scope_group(raw) for raw, value in scope_map.active().items() if value}
+        unverified_rates: set[tuple[int, int]] = set()
+        if not dry_run:
+            for protocol, table, wanted in self._port_policy_targets(desired_state):
+                name = "_tcp_policy_map" if protocol == 6 else "_udp_policy_map"
+                if result.applied.evidence.get(name) != "confirmed":
+                    unverified_rates.update((protocol, port) for port in wanted)
+                    continue
+                actual = table.active_structs()
+                if actual != wanted:
+                    result.unconfirmed.setdefault(name, "kernel port policy differs from target")
+                    unverified_rates.update((protocol, port) for port in actual.keys() | wanted.keys()
+                                            if actual.get(port) != wanted.get(port))
+        if (not dry_run and scope_map is not None
+                and result.applied.evidence.get("endpoint_map") == "confirmed"
+                and result.applied.evidence.get("runtime_config") == "confirmed"):
+            checked_policies = {
+                key: replace(policy, allow=False) if key in result.blocked_endpoints else policy
+                for key, policy in desired_state.endpoint_policies.items()
+            }
+            # Recompile the full target once against fresh interface indexes.
+            # Public shadows depend on the other zones' explicit entries.
+            dependencies: dict[EndpointKey, dict[bytes, int]] = {}
+            _, errors, _ = self._scope_values(replace(desired_state, endpoint_policies=checked_policies),
+                                              dependencies=dependencies)
+            active = scope_map.active()
+            open_groups = {self._scope_group(raw) for raw, value in active.items() if value}
             for key, policy in checked_policies.items():
                 blocked = key in result.blocked_endpoints
-                if blocked:
-                    policy = replace(policy, allow=False)
-                values, errors, _ = self._scope_values(replace(desired_state, endpoint_policies={key: policy}))
+                values = dependencies.get(key, {})
                 # A key that was never written is closed when nothing broader can
                 # admit it. For an endpoint this round blocked, that is any open
                 # key of its own port (the only keys the lookup falls back to);
                 # other ports may keep serving. Otherwise no key may be open.
-                known = bool(values) and key not in errors and all(scope_map.active().get(raw) == value or
-                    (not value and raw not in scope_map.active()
+                known = bool(values) and key not in errors and all(active.get(raw) == value or
+                    (not value and raw not in active
                      and (self._scope_group(raw) not in open_groups if blocked else not open_groups))
                     for raw, value in values.items())
                 if not values and not policy.allow and desired_state.endpoint_policy_enabled:
-                    known = self._unresolved_scope_closed(key, desired_state.config, scope_map.active())
-                admitted = known and policy.allow
+                    known = self._unresolved_scope_closed(key, desired_state.config, active)
+                admitted = known and policy.allow and (_SCOPE_PROTOCOLS[key[0]], key[2]) not in unverified_rates
                 if admitted:
                     proto, _, port, zone = key
                     map_name = {"tcp": "tcp_map", "udp": "udp_map", "sctp": "sctp_map"}[proto]
