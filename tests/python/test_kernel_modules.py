@@ -782,6 +782,8 @@ def test_status_reports_a_degraded_icmp_module_without_failing_health(tmp_path, 
     monkeypatch.setattr(admin_runtime, "detect_backend", lambda ctx, interfaces: "xdp")
     monkeypatch.setattr(admin_runtime, "_iface_xdp_state", lambda name: "native")
     monkeypatch.setattr(admin_runtime, "_iface_xdp_program_id", lambda name: 10)
+    # The machine's own interfaces must not decide the report.
+    monkeypatch.setattr(admin_runtime, "read_system_links", lambda: [])
     report = admin_runtime.collect_backend_report(context)
     assert report.healthy and report.degraded == {}
     assert "Degraded" not in admin_runtime.render_backend_text(report)
@@ -818,6 +820,8 @@ def test_status_reads_degraded_state_from_the_live_generation(tmp_path, monkeypa
     monkeypatch.setattr(admin_runtime, "detect_backend", lambda ctx, interfaces: "xdp")
     monkeypatch.setattr(admin_runtime, "_iface_xdp_state", lambda name: "native")
     monkeypatch.setattr(admin_runtime, "_iface_xdp_program_id", lambda name: 10)
+    # The machine's own interfaces must not decide the report.
+    monkeypatch.setattr(admin_runtime, "read_system_links", lambda: [])
     live = {"icmp": "dropped", "cookie_verified": False, "cookie_dispatched": False}
     monkeypatch.setattr(module_runtime, "icmp_live_degraded", lambda root: live["icmp"])
     def verify(root, interfaces):
@@ -919,13 +923,22 @@ def test_status_uses_the_runtime_default_configuration(tmp_path, monkeypatch):
     from auto_xdp.admin import runtime as admin_runtime
     env, run = tmp_path / "env", tmp_path / "run"
     run.mkdir()
-    env.write_text('IFACES="eth0"\n')  # legacy env file without TOML_CONFIG
+    # A legacy env file without TOML_CONFIG; the state files are the test's own.
+    env.write_text('IFACES="eth0"\n'
+                   f'RUNTIME_STATE="{tmp_path / "runtime.json"}"\nMACHINE_STATE="{tmp_path / "machine.json"}"\n'
+                   f'INSTALL_DIR="{tmp_path / "install"}"\n'
+                   f'INSTALL_TRANSACTION_FILE="{tmp_path / "install-transaction.json"}"\n')
     seen = []
     monkeypatch.setattr(module_runtime, "degraded_modules",
                         lambda root, run_dir, config, interfaces: seen.append(config) or {})
+    # The default configuration is named, never read from this machine.
     monkeypatch.setattr(admin_runtime, "_policy_mode", lambda env: "enforce")
+    monkeypatch.setattr(admin_runtime, "_preferred_backend", lambda env: "auto")
+    monkeypatch.setattr(admin_runtime, "_interface_exclusions", lambda env, saved: [])
     monkeypatch.setattr(admin_runtime, "detect_backend", lambda ctx, interfaces: "xdp")
     monkeypatch.setattr(admin_runtime, "_iface_xdp_state", lambda name: "native")
+    # The machine's own interfaces must not decide the report.
+    monkeypatch.setattr(admin_runtime, "read_system_links", lambda: [])
     admin_runtime.collect_backend_report(admin_runtime.RuntimeContext(env, tmp_path / "bpf", run, "inet", "auto_xdp"))
     assert seen == [Path("/etc/auto_xdp/config.toml")]
 

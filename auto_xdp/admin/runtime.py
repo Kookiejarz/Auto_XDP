@@ -10,7 +10,13 @@ from pathlib import Path
 
 from auto_xdp.admin.detect import detect_backend as _detect_backend_impl
 from auto_xdp.admin.detect import iface_xdp_state as _iface_xdp_state
-from auto_xdp.install_state import interface_details, read_system_links, select_interfaces
+from auto_xdp.install_state import (
+    XDP_ATTEMPT_UNFINISHED,
+    fallback_origin as _fallback_origin,
+    interface_details,
+    read_system_links,
+    select_interfaces,
+)
 
 
 @dataclass
@@ -41,6 +47,7 @@ class BackendReport:
     interface_details: dict[str, dict[str, object]] = field(default_factory=dict)
     unprotected_interfaces: list[str] = field(default_factory=list)
     interface_discovery_error: str | None = None
+    fallback_origin: str | None = None
 
 
 def _load_env_file(path: Path) -> dict[str, str]:
@@ -107,49 +114,60 @@ def _ip_default_iface() -> str:
     return ""
 
 
+class _AmbiguousXdp(RuntimeError):
+    def __init__(self, iface: str, field: str, ids: set[int]):
+        self.ids = ids
+        super().__init__(f"Cannot identify a single XDP {field} on {iface}")
+
+
 def _iface_xdp_program_id(iface: str) -> int | None:
+    """Return None for an absent attachment, never for an ambiguous active one."""
     result = _run_text(["ip", "-j", "-d", "link", "show", "dev", iface])
     if result.returncode != 0:
-        return None
+        if any(text in result.stderr.lower() for text in ("does not exist", "no such device", "cannot find device")):
+            return None
+        raise RuntimeError(f"Cannot inspect XDP on {iface}: {result.stderr.strip()}")
     try:
         value = json.loads(result.stdout)
-    except json.JSONDecodeError:
+        if isinstance(value, list):
+            if not value:
+                return None
+            value, = value
+        if not isinstance(value, dict):
+            raise ValueError
+    except ValueError as exc:
+        raise RuntimeError(f"Cannot decode XDP state on {iface}") from exc
+    if "xdp" not in value:
         return None
 
-    def program_id(node: object) -> int | None:
-        if isinstance(node, dict):
-            for key, child in node.items():
-                if (key == "id" or key.endswith("prog_id")) and isinstance(child, int):
-                    return child
-                found = program_id(child)
-                if found is not None:
-                    return found
-        elif isinstance(node, list):
-            for child in node:
-                found = program_id(child)
-                if found is not None:
-                    return found
-        return None
+    # Older iproute2 output can omit the mode. If present, it must describe
+    # a single attachment and agree across the repeated prog/attached rows.
+    ids: set[int] = set()
+    modes: set[int] = set()
 
-    def find_xdp(node: object) -> int | None:
+    def collect_ids(node: object) -> None:
         if isinstance(node, dict):
             for key, child in node.items():
-                if key == "xdp":
-                    found = program_id(child)
-                    if found is not None:
-                        return found
+                if key == "mode":
+                    if type(child) is not int:
+                        raise RuntimeError(f"Cannot decode XDP mode on {iface}")
+                    modes.add(child)
+                elif (key == "id" or key.endswith("prog_id")) and type(child) is int:
+                    ids.add(child)
                 else:
-                    found = find_xdp(child)
-                    if found is not None:
-                        return found
+                    collect_ids(child)
         elif isinstance(node, list):
             for child in node:
-                found = find_xdp(child)
-                if found is not None:
-                    return found
-        return None
+                collect_ids(child)
 
-    return find_xdp(value)
+    collect_ids(value["xdp"])
+    if modes == {0} and not ids:
+        return None
+    if len(modes) > 1 or not modes.issubset({1, 2, 3}):
+        raise _AmbiguousXdp(iface, "mode", ids)
+    if len(ids) != 1 or min(ids) <= 0:
+        raise _AmbiguousXdp(iface, "program", ids)
+    return ids.pop()
 
 
 def _pinned_xdp_program_id(path: Path) -> int | None:
@@ -161,11 +179,11 @@ def _pinned_xdp_program_id(path: Path) -> int | None:
     try:
         value = json.loads(result.stdout)
         if isinstance(value, list):
-            value = value[0]
+            value, = value
         program_id = value.get("id") if isinstance(value, dict) else None
-    except (IndexError, json.JSONDecodeError):
+    except ValueError:
         return None
-    return program_id if isinstance(program_id, int) else None
+    return program_id if type(program_id) is int and program_id > 0 else None
 
 
 def _all_interface_names() -> list[str]:
@@ -202,15 +220,19 @@ def _detach_handler_egress(pin_root: Path, interfaces: list[str]) -> list[str]:
             filters = json.loads(result.stdout)
             if not isinstance(filters, list):
                 raise ValueError("filter inventory is not an array")
-            owned = any(
-                row.get("kind") == "bpf"
-                and row.get("options", {}).get("id", row.get("options", {}).get("prog", {}).get("id")) in program_ids
-                and int(str(row.get("options", {}).get("handle", "0")), 0) == 2
-                for row in filters
-            )
+            # The delete command addresses chain 0 and protocol all. The
+            # same handle on a different chain does not authorize deletion.
+            matches = []
+            for row in filters:
+                if (row.get("kind") != "bpf" or row.get("protocol", "all") != "all"
+                        or row.get("pref", 49153) != 49153 or row.get("chain", 0) != 0):
+                    continue
+                options = row.get("options", {})
+                if int(str(options.get("handle", "0")), 0) == 2:
+                    matches.append(options.get("id", options.get("prog", {}).get("id")))
         except (TypeError, ValueError, AttributeError) as exc:
             raise RuntimeError(f"Cannot decode handler egress filters on {iface}") from exc
-        if not owned:
+        if len(matches) != 1 or type(matches[0]) is not int or matches[0] not in program_ids:
             continue
         result = _run_text(["tc", "filter", "del", "dev", iface, "egress", "protocol", "all",
                             "pref", "49153", "handle", "2", "bpf"])
@@ -250,7 +272,17 @@ def deactivate_runtime(ctx: RuntimeContext) -> list[str]:
         raise RuntimeError(f"non-Auto-XDP programs are attached ({detail}); refusing to detach them")
     if expected_id is not None and not ctx.interface:
         for iface in _all_interface_names():
-            if iface not in attached and _iface_xdp_program_id(iface) == expected_id:
+            if iface in attached:
+                continue
+            try:
+                actual_id = _iface_xdp_program_id(iface)
+            except _AmbiguousXdp as exc:
+                # A different tool can have several programs on an unrelated
+                # interface. Only rule it out if none uses the pin we remove.
+                if not exc.ids or expected_id in exc.ids:
+                    raise
+                continue
+            if actual_id == expected_id:
                 attached[iface] = expected_id
 
     for iface, program_id in attached.items():
@@ -261,6 +293,8 @@ def deactivate_runtime(ctx: RuntimeContext) -> list[str]:
             raise RuntimeError(
                 f"cannot determine a single XDP attachment mode on {iface} ({mode}); refusing to detach it"
             )
+        if _iface_xdp_program_id(iface) != program_id:
+            raise RuntimeError(f"XDP attachment changed on {iface}; refusing to detach it")
         keyword = "xdpgeneric" if mode == "generic" else "xdpoffload" if mode == "offload" else "xdp"
         result = _run_text(["ip", "link", "set", "dev", iface, keyword, "off"])
         if result.returncode != 0 or _iface_xdp_program_id(iface) is not None:
@@ -294,14 +328,17 @@ def deactivate_runtime(ctx: RuntimeContext) -> list[str]:
         except OSError as exc:
             raise RuntimeError(f"failed to remove BPF pins {pin_root}: {exc}") from exc
         messages.append(f"removed BPF pins {pin_root}")
-    for suffix in ("_next", "_rollback"):
+    # _verifier holds the throw-away pins of the runtime's failed-load diagnostic.
+    for suffix in ("_next", "_rollback", "_verifier"):
         candidate = Path(f"{pin_root}{suffix}")
         if candidate.exists():
             try:
                 shutil.rmtree(candidate)
             except OSError as exc:
                 raise RuntimeError(f"failed to remove staged BPF pins {candidate}: {exc}") from exc
-    for marker in (backend_marker, ctx.run_state_dir / "xdp_mode"):
+    # Without xdp_fallback the next enforced start attempts XDP again instead
+    # of keeping an automatic nftables fallback.
+    for marker in (backend_marker, ctx.run_state_dir / "xdp_mode", ctx.run_state_dir / "xdp_fallback"):
         marker.unlink(missing_ok=True)
     return messages
 
@@ -452,7 +489,11 @@ def collect_backend_report(ctx: RuntimeContext) -> BackendReport:
             for name in interfaces:
                 saved = saved_interfaces.get(name, {})
                 expected = saved.get("program_id") if isinstance(saved, dict) else None
-                if not isinstance(expected, int) or _iface_xdp_program_id(name) != expected:
+                try:
+                    actual = _iface_xdp_program_id(name)
+                except RuntimeError:
+                    actual = None
+                if type(expected) is not int or actual != expected:
                     ids_ok = False
                     break
         policy = "BPF maps pinned"
@@ -499,7 +540,29 @@ def collect_backend_report(ctx: RuntimeContext) -> BackendReport:
         interface_details=details,
         unprotected_interfaces=unprotected,
         interface_discovery_error=discovery_error,
+        # A choice recorded for another preferred_backend no longer binds the launcher.
+        fallback_origin=(
+            _fallback_origin(persistent)
+            if persistent.get("fallback_reason") and persistent.get("requested_backend") == preferred_backend
+            else None
+        ),
     )
+
+
+# How an operator gets XDP attempted again, by who selected nftables.
+_FALLBACK_RETRY = {
+    "runtime": (
+        "automatic fallback; 'axdp restart' or a reboot tries XDP again"
+        ' (daemon.preferred_backend = "nftables" stops the attempts)'
+    ),
+    "installer": "selected by the installer; run the installer again after fixing the cause",
+}
+# Shown while nftables covers an attempt. A restart suggested here would kill
+# the attempt it is waiting for.
+_FALLBACK_RETRY_UNFINISHED = (
+    "a start is attempting XDP now, or was interrupted while doing so;"
+    " if no start is running, 'axdp restart' or a reboot tries XDP again"
+)
 
 
 def render_backend_text(report: BackendReport) -> str:
@@ -520,6 +583,11 @@ def render_backend_text(report: BackendReport) -> str:
         lines.append(f"Degraded  : {name} ({reason})")
     if report.fallback_reason:
         lines.append(f"Fallback  : {report.fallback_reason}")
+        retry = _FALLBACK_RETRY.get(report.fallback_origin or "")
+        if retry and report.fallback_reason == XDP_ATTEMPT_UNFINISHED:
+            retry = _FALLBACK_RETRY_UNFINISHED
+        if retry and report.backend == "nftables" and report.preferred_backend == "auto":
+            lines.append(f"Retry XDP : {retry}")
     if report.install_transition:
         lines.append(f"Install   : transaction/{report.install_transition}")
     if report.interface_details:
@@ -551,6 +619,7 @@ def render_backend_json(report: BackendReport) -> str:
             "generation": report.generation,
             "healthy": report.healthy,
             "fallback_reason": report.fallback_reason,
+            "fallback_origin": report.fallback_origin,
             "degraded": report.degraded,
             "excluded_interfaces": report.excluded_interfaces,
             "policy": report.policy,
