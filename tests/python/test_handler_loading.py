@@ -35,7 +35,7 @@ def port_handler(tmp_path: Path):
 
 
 @pytest.mark.parametrize("shared", [(), ("slot_ctx_map",), ("hblk4",),
-                                    ("pkt_counters", "pkt_ringbuf", "xdp_runtime_cfg")])
+                                    ("pkt_counters", "pkt_ringbuf", "evt_budget", "xdp_runtime_cfg")])
 def test_port_load_reuses_only_declared_public_maps(port_handler, shared):
     pins, _, obj, config, args = port_handler
     for name in shared:

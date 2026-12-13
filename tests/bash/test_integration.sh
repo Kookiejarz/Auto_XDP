@@ -86,6 +86,7 @@ source "$REPO_ROOT/lib/setup/build.sh"
 resolve_bpf_target_arch
 _arch_args=("-D__TARGET_ARCH_${TARGET_ARCH}")
 [[ -z "$HOST_ARCH_FLAG" ]] || _arch_args+=("$HOST_ARCH_FLAG")
+[[ "${AUTO_XDP_MMAP_ARRAYS:-0}" != 1 ]] || _arch_args+=(-DAUTO_XDP_MMAP_ARRAYS=1)
 _src="$REPO_ROOT/bpf/xdp_firewall.c"
 [[ -f "$_src" ]] || _kernel_unavailable "$_src not found"
 _asm_inc=$(clang -print-file-name=include 2>/dev/null) || {
@@ -191,7 +192,7 @@ _load_xdp_program() {
 
 _setup() {
     rm -rf "$_PIN_DIR" "${_PIN_DIR}_next" "${_PIN_DIR}_rollback" \
-        "$_DEBUG_PIN_DIR" "$_RUN_DIR"
+        "${_PIN_DIR}_verifier" "$_DEBUG_PIN_DIR" "$_RUN_DIR"
     mkdir -p "$_PIN_DIR" "$_RUN_DIR"
 
     ip netns del "$_NS" 2>/dev/null || true
@@ -220,7 +221,7 @@ _teardown() {
     ip netns del "$_NS" 2>/dev/null || true
     ip link del "$_VETH" 2>/dev/null || true
     rm -rf "$_PIN_DIR" "${_PIN_DIR}_next" "${_PIN_DIR}_rollback" \
-        "$_DEBUG_PIN_DIR" "$_RUN_DIR"
+        "${_PIN_DIR}_verifier" "$_DEBUG_PIN_DIR" "$_RUN_DIR"
 }
 trap '_teardown' EXIT
 
@@ -634,6 +635,18 @@ _header_define() {
 }
 
 test_loaded_map_abi() {
+    PYTHONPATH="$REPO_ROOT" python3 - "$_PIN_DIR" "${AUTO_XDP_MMAP_ARRAYS:-0}" <<'PY' || return 1
+import os
+import sys
+from auto_xdp.bpf.syscall import map_is_mmapable_array, obj_get
+
+for name in ("tcp_whitelist", "udp_whitelist", "sctp_whitelist", "tcp_synck_policy", "sync_port_limit"):
+    fd = obj_get(os.path.join(sys.argv[1], name))
+    try:
+        assert map_is_mmapable_array(fd) == (sys.argv[2] == "1"), name
+    finally:
+        os.close(fd)
+PY
     local rate4 rate6
     rate4=$(_header_define "$REPO_ROOT/bpf/include/map_sizes.h" RATE_MAP_MAX_ENTRIES_V4)
     rate6=$(_header_define "$REPO_ROOT/bpf/include/map_sizes.h" RATE_MAP_MAX_ENTRIES_V6)
@@ -652,6 +665,12 @@ test_loaded_map_abi() {
     _assert_map_abi udp_global_rl array 4 40 1 || return 1
     _assert_map_abi udp_percpu_acc percpu_array 4 16 1 || return 1
     _assert_map_abi byte_counters percpu_array 4 32 1 || return 1
+    _assert_map_abi evt_budget percpu_array 4 24 1 || return 1
+    _assert_map_abi icmp_tb array 4 24 1 || return 1
+    _assert_map_abi icmp_deny percpu_array 4 16 1 || return 1
+    # Sized for the largest AbuseIPDB list twice over; the launcher reloads a
+    # generation whose blocklist map has another size (xdp_map_abi.txt).
+    _assert_map_abi abuseipdb_v4 lpm_trie 8 4 1048576 || return 1
 }
 
 test_packet_event_v2_kernel() {
@@ -660,6 +679,20 @@ test_packet_event_v2_kernel() {
     ip link set dev "$_VETH" xdpgeneric off || return 1
     PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_packet_telemetry.py" \
         events "$_PIN_DIR" "$_VETH"
+}
+
+# The event budget and the ICMP shortcut keep per-CPU state. Detach the veth so
+# only the controlled test-run packets reach it; the script pins its own CPU.
+test_packet_event_budget() {
+    ip link set dev "$_VETH" xdpgeneric off || return 1
+    PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_flood_paths.py" \
+        events "$_PIN_DIR" "$_VETH"
+}
+
+test_icmp_rate_limit_contract() {
+    ip link set dev "$_VETH" xdpgeneric off || return 1
+    PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_flood_paths.py" \
+        icmp "$_PIN_DIR" "$_VETH"
 }
 
 test_ip_packet_lengths() {
@@ -701,6 +734,225 @@ test_interrupted_candidate_restore() {
         return 1
     }
 }
+
+# The runtime's reload with the real bpftool on bpffs. A candidate that cannot
+# be loaded is diagnosed by a second `bpftool -d` load into its own pin
+# directory; neither a rejected object nor a diagnostic that loads and pins a
+# whole generation may change what is attached or leave anything pinned.
+test_transactional_reload_failed_candidate() (
+    local reject_obj="/tmp/axdp_integ_reject.o"
+    local stable_id output status case_name leftover
+    local -a IFACES=("$_VETH")
+    local XDP_OBJ_PATH
+    unset AUTO_XDP_VERIFIER_SUMMARY AUTO_XDP_VERIFIER_LOG_LINES
+    # Conntrack activation is not under test and would outlive this fixture.
+    ensure_linux_conntrack() { return 0; }
+
+    # Reads past the end of struct xdp_md: rejected within a few instructions.
+    clang -O2 -target bpf -mcpu=v3 -x c -c - -o "$reject_obj" <<'SRC' || return 1
+__attribute__((section("xdp"), used))
+int reject_me(void *ctx)
+{
+    return *(volatile int *)((char *)ctx + 4096);
+}
+char _license[] __attribute__((section("license"), used)) = "GPL";
+SRC
+    stable_id=$(_pinned_prog_id "$_PIN_DIR/prog") || return 1
+
+    for case_name in rejected transient; do
+        if [[ $case_name == rejected ]]; then
+            XDP_OBJ_PATH="$reject_obj"
+        else
+            # The plain load fails for a reason the verifier has no part in.
+            XDP_OBJ_PATH="$_XDP_OBJ"
+            bpftool() {
+                if [[ "$1" != "-d" && " $* " == *" prog load "* ]]; then
+                    printf 'Error: simulated transient failure\n' >&2
+                    return 255
+                fi
+                command bpftool "$@"
+            }
+        fi
+        output=$(transactional_reload_xdp 2>&1)
+        status=$?
+        assert_eq "$status" "1" "$case_name: $output" || return 1
+        if [[ $case_name == rejected ]]; then
+            assert_contains "$output" "BPF verifier rejected candidate program" || return 1
+            assert_contains "$output" "bpftool -d diagnostic load exited" || return 1
+            assert_contains "$output" "invalid bpf_context access" || return 1
+            # The level-2 verifier log only the -d load produces.
+            assert_contains "$output" "verifier summary: static_insns=" || return 1
+            [[ "$output" != *"processed_insns=- "* ]] || {
+                echo "verifier summary lacks the processed instruction count: $output"
+                return 1
+            }
+        else
+            assert_contains "$output" "Error: simulated transient failure" || return 1
+            assert_contains "$output" "diagnostic load with bpftool -d succeeded" || return 1
+            [[ "$output" != *"BPF verifier rejected candidate program"* ]] || {
+                echo "an object the verifier accepts was reported as rejected"
+                return 1
+            }
+        fi
+        for leftover in "${_PIN_DIR}_next" "${_PIN_DIR}_rollback" "${_PIN_DIR}_verifier"; do
+            [[ ! -e "$leftover" ]] || {
+                echo "$case_name: left behind $leftover"
+                return 1
+            }
+        done
+        assert_eq "$(_pinned_prog_id "$_PIN_DIR/prog")" "$stable_id" \
+            "$case_name: committed program" || return 1
+        assert_eq "$(_auto_xdp_iface_prog_id "$_VETH")" "$stable_id" \
+            "$case_name: attached program" || return 1
+    done
+    rm -f "$reject_obj"
+)
+
+# The launcher's own backend selection on a real kernel. Stubs cannot show
+# that a generation detached by the fallback is replaced, not attached again,
+# or that one backend is filtering at every step.
+test_launcher_revises_automatic_fallback() (
+    local work=/tmp/axdp_integ_fallback egress_obj=/tmp/axdp_integ_tc_egress_dispatch.o
+    local stale_id fresh_id table_handle asm_inc multiarch_inc port=7790
+    trap 'rm -rf "$work"' EXIT
+    rm -rf "$work"
+    mkdir -p "$work"
+    asm_inc=$(clang -print-file-name=include) || return 1
+    multiarch_inc="/usr/include/$(uname -m)-linux-gnu"
+    local -a include_args=(
+        "${_arch_args[@]}" -I "$REPO_ROOT/handlers" -I "$REPO_ROOT/bpf/include"
+        -I /usr/include -I /usr/include/bpf -I "$asm_inc" -I "$REPO_ROOT"
+    )
+    [[ ! -d "$multiarch_inc" ]] || include_args+=(-I "$multiarch_inc")
+    clang -O3 -g -target bpf -mcpu=v3 -fno-stack-protector "${include_args[@]}" \
+        -c "$REPO_ROOT/bpf/tc_egress_dispatch.c" -o "$egress_obj" || return 1
+
+    # shellcheck source=runtime/auto_xdp_start.sh
+    source "$REPO_ROOT/runtime/auto_xdp_start.sh"
+    set +e
+    local -a _IFACES=("$_VETH")
+    local RUNTIME_STATE="$work/runtime-state.json" MACHINE_STATE="$work/machine-state.json"
+    local TOML_CONFIG="$work/config.toml" SYNC_SCRIPT="$REPO_ROOT/xdp_port_sync.py"
+    local PYTHON3_BIN=python3 NFT_FAMILY=inet NFT_TABLE=axdp_integ
+    local XDP_OBJ_PATH="$work/missing.o" TC_EGRESS_OBJ_PATH="$egress_obj"
+    # Nothing here may read an installed release or tune the host.
+    local INSTALL_DIR="$work" CURRENT_LINK="$work" AUTO_TUNE_QUEUES=0
+    # Python helpers default to the installed locations; keep them in the fixture.
+    export RUN_STATE_DIR="$_RUN_DIR" PYTHON_LIB_DIR="$REPO_ROOT"
+    export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+    {
+        printf '[firewall]\nbogon_filter = false\n'
+        printf '[policy]\nmode = "enforce"\n'
+        printf '[daemon]\npreferred_backend = "auto"\n'
+        printf '[xdp]\nbpf_pin_dir = "%s"\n' "$_PIN_DIR"
+        printf '[nftables]\nfamily = "inet"\ntable = "axdp_integ"\n'
+    } >"$TOML_CONFIG"
+    # Conntrack activation is not under test and would outlive this fixture.
+    ensure_linux_conntrack() { return 0; }
+    _state() {
+        python3 -c 'import json, sys
+print(json.load(open(sys.argv[1])).get(sys.argv[2]))' "$RUNTIME_STATE" "$1"
+    }
+    _filtered() {
+        _tcp_probe "$port" && { echo "$1: a SYN to closed port $port was not dropped"; return 1; }
+        return 0
+    }
+
+    stale_id=$(_pinned_prog_id "$_PIN_DIR/prog") || return 1
+    _filtered "fixture XDP" || return 1
+
+    # XDP cannot be activated (no object): cut over to nftables and say why.
+    select_backend >"$work/log" 2>&1 || { cat "$work/log"; return 1; }
+    assert_eq "$(cat "$_RUN_DIR/backend")" nftables || return 1
+    assert_eq "$(_auto_xdp_iface_xdp_mode "$_VETH")" none || return 1
+    nft list table inet axdp_integ >/dev/null || { echo "nftables table missing after fallback"; return 1; }
+    assert_eq "$(_state active_backend)/$(_state fallback_origin)" nftables/runtime || return 1
+    assert_eq "$(_state fallback_reason)" \
+        "XDP activation failed: compiled XDP object not found at $work/missing.o" || return 1
+    assert_eq "$(cat "$_RUN_DIR/xdp_fallback")" "$(_state fallback_reason)" || return 1
+    _filtered "nftables fallback" || return 1
+
+    # XDP would work now, but a restart by the service manager keeps nftables.
+    XDP_OBJ_PATH="$_XDP_OBJ"
+    select_backend >"$work/log" 2>&1 || { cat "$work/log"; return 1; }
+    assert_eq "$(cat "$_RUN_DIR/backend")" nftables || return 1
+    assert_eq "$(_auto_xdp_iface_xdp_mode "$_VETH")" none || return 1
+    assert_eq "$(_pinned_prog_id "$_PIN_DIR/prog")" "$stale_id" || return 1
+
+    # Released, but XDP still fails: the loaded table is kept as it is and
+    # the next automatic restart does not try again.
+    table_handle=$(nft -a list table inet axdp_integ | head -n 1)
+    XDP_OBJ_PATH="$work/missing.o"
+    rm -f "$_RUN_DIR/xdp_fallback"
+    select_backend >"$work/log" 2>&1 || { cat "$work/log"; return 1; }
+    assert_eq "$(cat "$_RUN_DIR/backend")" nftables || return 1
+    assert_eq "$(nft -a list table inet axdp_integ | head -n 1)" "$table_handle" \
+        "nftables table replaced by a failed XDP attempt" || return 1
+    assert_file_contains "$_RUN_DIR/xdp_fallback" "compiled XDP object not found" || return 1
+    _filtered "failed XDP re-attempt" || return 1
+    XDP_OBJ_PATH="$_XDP_OBJ"
+
+    # Released, XDP loads, and the program is gone again before the launcher
+    # deletes the table (another writer on the interface): the table stays.
+    rm -f "$_RUN_DIR/xdp_fallback"
+    eval "real_$(declare -f auto_tune_interface_parallelism)"
+    auto_tune_interface_parallelism() {
+        ip link set dev "$_VETH" xdpgeneric off 2>/dev/null
+        ip link set dev "$_VETH" xdp off 2>/dev/null
+    }
+    select_backend >"$work/log" 2>&1 || { cat "$work/log"; return 1; }
+    eval "$(declare -f real_auto_tune_interface_parallelism | sed '1s/^real_//')"
+    assert_eq "$(cat "$_RUN_DIR/backend")" nftables "$(cat "$work/log")" || return 1
+    assert_eq "$(nft -a list table inet axdp_integ | head -n 1)" "$table_handle" \
+        "nftables table replaced or deleted after XDP was detached" || return 1
+    assert_eq "$(_state fallback_reason)" \
+        "XDP activation failed: XDP was detached from an interface while it was being activated" || return 1
+    _filtered "XDP detached during the re-attempt" || return 1
+    # That attempt pinned a generation of its own, detached like the first.
+    stale_id=$(_pinned_prog_id "$_PIN_DIR/prog") || return 1
+
+    # Released with nothing loaded, as after a boot or `axdp disable`:
+    # nftables is loaded before XDP, a new generation replaces the detached
+    # one, and the table goes only after XDP is attached.
+    nft delete table inet axdp_integ || return 1
+    rm -f "$_RUN_DIR/xdp_fallback" "$_RUN_DIR/backend"
+    eval "real_$(declare -f transactional_reload_xdp)"
+    transactional_reload_xdp() {
+        ! nft list table inet axdp_integ >/dev/null 2>&1 || touch "$work/table-under-reload"
+        real_transactional_reload_xdp "$@"
+    }
+    # `axdp sync` arrives when XDP is attached and nftables is still the
+    # recorded backend. Completing "the fallback" would detach the program
+    # this launcher relies on when it deletes the table.
+    eval "real_$(declare -f _auto_xdp_record_xdp_state)"
+    _auto_xdp_record_xdp_state() {
+        [[ -e "$work/sync.log" ]] \
+            || ( select_backend --keep-fallback >"$work/sync.log" 2>&1 ) || touch "$work/sync-failed"
+        real__auto_xdp_record_xdp_state "$@"
+    }
+    select_backend >"$work/log" 2>&1 || { cat "$work/log"; return 1; }
+    [[ ! -e "$work/sync-failed" ]] || { echo "one-shot sync failed"; cat "$work/sync.log"; return 1; }
+    assert_file_contains "$work/sync.log" "a one-shot sync leaves both to the service" || return 1
+    assert_eq "$(cat "$_RUN_DIR/backend")" xdp "$(cat "$work/log")" || return 1
+    fresh_id=$(_pinned_prog_id "$_PIN_DIR/prog") || return 1
+    [[ "$fresh_id" != "$stale_id" ]] || { echo "the detached generation was attached again"; return 1; }
+    [[ -e "$work/table-under-reload" ]] || { echo "XDP was loaded with no nftables table in place"; return 1; }
+    assert_eq "$(_auto_xdp_iface_prog_id "$_VETH")" "$fresh_id" || return 1
+    if nft list table inet axdp_integ >/dev/null 2>&1; then
+        echo "nftables table left behind after XDP took over"
+        return 1
+    fi
+    assert_eq "$(_state active_backend)/$(_state fallback_origin)/$(_state fallback_reason)" \
+        xdp/None/None || return 1
+    [[ ! -e "$_RUN_DIR/xdp_fallback" && ! -e "${_PIN_DIR}_next" && ! -e "${_PIN_DIR}_rollback" ]] || return 1
+    _filtered "revised XDP" || return 1
+
+    # The probe does tell a filter from none.
+    cleanup_tc_egress_dispatch
+    ip link set dev "$_VETH" xdpgeneric off 2>/dev/null
+    ip link set dev "$_VETH" xdp off 2>/dev/null
+    _tcp_probe "$port" || { echo "probe still dropped with no backend attached"; return 1; }
+)
 
 test_handler_catalog() {
     PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_handler_catalog.py" \
@@ -836,7 +1088,7 @@ test_minecraft_profile_dataplane() {
         >/dev/null || return 1
     local name
     local -a dispatcher_load=(bpftool prog load "$egress_obj" "$_PIN_DIR/tc_egress_dispatch_test" type classifier)
-    for name in slot_ctx_map profile_ctx_map xdp_runtime_cfg pkt_counters byte_counters pkt_ringbuf \
+    for name in slot_ctx_map profile_ctx_map xdp_runtime_cfg pkt_counters byte_counters pkt_ringbuf evt_budget \
                 endpoint_scopes tcp_whitelist udp_whitelist tcp_zone_whitelist udp_zone_whitelist \
                 tc_handler_ctx handler_egress handler_flows tc_profile_handlers tc_tcp_handlers \
                 tc_udp_handlers tc_proto_handlers handler_eg_stats; do

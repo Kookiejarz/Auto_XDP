@@ -15,6 +15,13 @@
 #include "counters.h"
 #include "flow_keys.h"
 
+/* One build setting for every object sharing a userspace-owned port array. */
+#if AUTO_XDP_MMAP_ARRAYS
+#define AXDP_PORT_ARRAY_FLAGS __uint(map_flags, BPF_F_MMAPABLE);
+#else
+#define AXDP_PORT_ARRAY_FLAGS
+#endif
+
 #ifndef bool
 typedef _Bool bool;
 #define true  1

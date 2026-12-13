@@ -1,6 +1,13 @@
 #!/bin/bash
 
 AUTO_XDP_RUNTIME_COMMON_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Python puts the working directory ahead of PYTHONPATH for -m, -c and scripts
+# read from standard input. This code runs wherever the operator happens to be:
+# the installer from its checkout, `axdp sync` from any directory. An auto_xdp/
+# directory found there must never stand in for the installed package, so
+# modules are started through this and every inline script drops that entry.
+AUTO_XDP_PY_MODULE='import sys, runpy; sys.path[:] = [p for p in sys.path if p]; runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)'
+
 AUTO_XDP_SYS_CLASS_NET_DIR="${AUTO_XDP_SYS_CLASS_NET_DIR:-/sys/class/net}"
 AUTO_XDP_PROC_IRQ_DIR="${AUTO_XDP_PROC_IRQ_DIR:-/proc/irq}"
 AUTO_XDP_PROC_INTERRUPTS="${AUTO_XDP_PROC_INTERRUPTS:-/proc/interrupts}"
@@ -103,11 +110,17 @@ _auto_xdp_resolve_bpftool() {
     return 1
 }
 
+# Prints the one-line verifier summary of the bpftool load log(s) given. With
+# several logs a later one overrides the figures of an earlier one.
 _auto_xdp_print_verifier_summary() {
-    local verifier_log="$1" summary
+    local summary
 
     summary=$(awk '
         /found program .*code size [0-9]+ insns/ {
+            if (static_log != FILENAME) {
+                static_log = FILENAME
+                static_insns = 0
+            }
             for (i = 1; i <= NF; i++)
                 if ($i == "size") static_insns += $(i + 1)
         }
@@ -134,8 +147,74 @@ _auto_xdp_print_verifier_summary() {
                    verification_time_usec ? verification_time_usec : "-",
                    stack_depth ? stack_depth : "-"
         }
-    ' "$verifier_log" 2>/dev/null || true)
+    ' "$@" 2>/dev/null || true)
     printf '[auto_xdp] verifier summary: %s\n' "${summary:-unavailable}" >&2
+}
+
+# How many trailing lines of a bpftool load log are kept. A failed load is
+# explained by the end of its log; AUTO_XDP_VERIFIER_LOG_LINES keeps more.
+_auto_xdp_verifier_log_lines() {
+    local lines="${AUTO_XDP_VERIFIER_LOG_LINES:-}"
+    [[ "$lines" =~ ^[1-9][0-9]{0,4}$ ]] || lines=200
+    printf '%s' "$lines"
+}
+
+# Reduces a bpftool load log on stdin to the lines the verifier summary is
+# computed from, followed by its last lines. A complete `bpftool -d` log of
+# the main program is several hundred thousand lines (about 93 MB), and a
+# rejected program makes libbpf fetch a verifier log of similar size even
+# without -d; neither the journal nor a temporary file should receive that.
+# A summary line inside the tail is not repeated, so the result can be
+# summarised without counting anything twice. Lines are cut at 4096 bytes to
+# keep the output bounded.
+_auto_xdp_condense_verifier_log() {
+    # The C locale makes awk count bytes and skip multibyte decoding of a log
+    # that is plain ASCII apart from whatever the object's BTF names contain.
+    LC_ALL=C awk -v keep="$(_auto_xdp_verifier_log_lines)" '
+        /found program .*code size [0-9]+ insns/ ||
+        /^verification time [0-9]+ usec$/ ||
+        /^stack depth [0-9]/ ||
+        /^processed [0-9]+ insns / {
+            summary_at[++summaries] = NR
+            summary[summaries] = $0
+        }
+        {
+            ring[NR % keep] = (length($0) > 4096) ? substr($0, 1, 4096) "..." : $0
+        }
+        END {
+            first = NR > keep ? NR - keep + 1 : 1
+            for (i = 1; i <= summaries; i++) {
+                if (summary_at[i] < first) {
+                    print summary[i]
+                    shown++
+                }
+            }
+            if (first > 1)
+                printf "[... %d earlier lines omitted (AUTO_XDP_VERIFIER_LOG_LINES=%d) ...]\n",
+                       first - 1 - shown, keep
+            for (n = first; n <= NR; n++)
+                print ring[n % keep]
+        }
+    '
+}
+
+# Loads the XDP object $2 into the pin directory $3 and stores bpftool's
+# condensed output in $1. Further arguments are bpftool flags: -d makes libbpf
+# log at debug level and the kernel write a level-2 verifier log. Returns
+# bpftool's status, whatever the filter did.
+_auto_xdp_bpftool_load_xdp() {
+    local log_path="$1" obj_path="$2" pin_dir="$3" status=0
+    shift 3
+
+    # The pipeline's own status depends on the caller's pipefail setting, so
+    # bpftool's is read in whichever branch runs.
+    if bpftool "$@" prog load "$obj_path" "$pin_dir/prog" type xdp \
+            pinmaps "$pin_dir" 2>&1 | _auto_xdp_condense_verifier_log >"$log_path"; then
+        status=${PIPESTATUS[0]}
+    else
+        status=${PIPESTATUS[0]}
+    fi
+    return "$status"
 }
 
 _auto_xdp_truthy() {
@@ -157,6 +236,7 @@ _auto_xdp_resolve_preferred_backend() {
     }
     local python_root="${PYTHON_LIB_DIR:-${AUTO_XDP_RUNTIME_COMMON_DIR}/..}"
     PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON3_BIN:-python3}" - "$config_path" "$default" <<'PY'
+import sys; sys.path[:] = [p for p in sys.path if p]
 import sys
 try:
     import tomllib
@@ -251,18 +331,22 @@ _auto_xdp_tune_combined_channels() {
 }
 
 _auto_xdp_iface_irqs() {
-    local iface="$1" irq irq_path
+    local iface="$1" irq_path
     local msi_dir="${AUTO_XDP_SYS_CLASS_NET_DIR}/${iface}/device/msi_irqs"
+    local -a msi_irqs=()
 
     if [[ -d "$msi_dir" ]]; then
         for irq_path in "$msi_dir"/*; do
             [[ -e "$irq_path" ]] || continue
-            irq=${irq_path##*/}
-            awk -v irq="$irq" -v iface="$iface" '
-                $1 == irq ":" && index($0, iface) { print irq; found=1; exit }
-                END { exit(found ? 0 : 1) }
-            ' "$AUTO_XDP_PROC_INTERRUPTS" 2>/dev/null || continue
-        done | sort -n -u
+            msi_irqs+=("${irq_path##*/}")
+        done
+        [[ ${#msi_irqs[@]} -gt 0 ]] || return 0
+        # One pass over the table for all of them: a NIC has an interrupt per
+        # queue, and a process per interrupt adds up on a many-core host.
+        awk -v wanted="${msi_irqs[*]}" -v iface="$iface" '
+            BEGIN { count = split(wanted, irqs, " "); for (i = 1; i <= count; i++) device[irqs[i] ":"] = irqs[i] }
+            ($1 in device) && index($0, iface) { print device[$1] }
+        ' "$AUTO_XDP_PROC_INTERRUPTS" 2>/dev/null | sort -n -u
         return 0
     fi
 
@@ -295,35 +379,59 @@ _auto_xdp_iface_numa_cpus() {
 }
 
 _auto_xdp_check_irqbalance() {
-    local running=0
-    if systemctl is-active --quiet irqbalance 2>/dev/null; then
-        running=1
-    elif pgrep -x irqbalance >/dev/null 2>&1; then
-        running=1
+    # How to keep it off for good depends on what runs it.
+    local now="'systemctl disable --now irqbalance'" later="'systemctl disable irqbalance'"
+    local alone="'systemctl stop' alone"
+    if ! systemctl is-active --quiet irqbalance 2>/dev/null; then
+        pgrep -x irqbalance >/dev/null 2>&1 || return 0
+        alone="a stop alone"
+        if command -v rc-update >/dev/null 2>&1; then
+            now="'rc-service irqbalance stop' and 'rc-update del irqbalance'"
+            later="'rc-update del irqbalance'"
+        else
+            now="stopping irqbalance and keeping it from starting at boot"
+            later="removing it from the boot sequence"
+        fi
     fi
-    (( running )) || return 0
 
-    _auto_xdp_warn "irqbalance is running and will override IRQ affinity settings."
+    # Not a warning: irqbalance places interrupts again at its next pass (every
+    # ten seconds by default) and spreads the queues of a NIC over the CPUs
+    # itself; on a 2-vCPU ena host it swapped the two queues pinned here and
+    # kept one per CPU. Packets are filtered on whichever CPU receives them.
+    # A warning would also be recorded among the reasons of an nftables
+    # fallback that this has nothing to do with.
+    _auto_xdp_info "irqbalance is running and places NIC interrupts itself: it may replace the per-CPU placement applied at this start with its own. Packet filtering is not affected."
+    # A stopped service is started again by the next boot, and the placement
+    # is only applied when the firewall starts.
+    local keep="${now}, then 'axdp restart'"
+    local stopped="irqbalance is stopped until the next boot; ${later} keeps it off."
 
     if _auto_xdp_truthy "${FORCE:-0}"; then
         _auto_xdp_info "Stopping irqbalance (--force)."
-        systemctl stop irqbalance 2>/dev/null \
-            || service irqbalance stop 2>/dev/null \
-            || _auto_xdp_warn "Could not stop irqbalance; IRQ affinity may be overridden at next rebalance."
+        if systemctl stop irqbalance 2>/dev/null || service irqbalance stop 2>/dev/null; then
+            _auto_xdp_info "$stopped"
+        else
+            _auto_xdp_warn "Could not stop irqbalance; IRQ affinity may be overridden at next rebalance."
+        fi
         return 0
     fi
 
     # Only prompt if we're in a setup context where confirm_yes_no is available.
+    # Not in an installation approved in advance (--yes): that run has nobody
+    # to answer, and approving the plan did not approve stopping a service.
     if declare -F confirm_yes_no >/dev/null 2>&1; then
-        if confirm_yes_no "Stop irqbalance now to preserve IRQ affinity settings? [y/N] "; then
-            systemctl stop irqbalance 2>/dev/null \
-                || service irqbalance stop 2>/dev/null \
-                || _auto_xdp_warn "Could not stop irqbalance."
+        if ! _auto_xdp_truthy "${ASSUME_YES:-0}" \
+                && confirm_yes_no "Stop irqbalance now to preserve IRQ affinity settings? [y/N] "; then
+            if systemctl stop irqbalance 2>/dev/null || service irqbalance stop 2>/dev/null; then
+                _auto_xdp_info "$stopped"
+            else
+                _auto_xdp_warn "Could not stop irqbalance."
+            fi
         else
-            _auto_xdp_warn "irqbalance left running; IRQ affinity settings may be overridden. Re-run with --force to stop automatically."
+            _auto_xdp_info "irqbalance left running. To keep this placement later: ${keep}."
         fi
     else
-        _auto_xdp_warn "Run 'systemctl stop irqbalance' to allow IRQ affinity pinning to take effect."
+        _auto_xdp_info "No action is needed. To keep this placement instead: ${keep} (${alone} lasts until the next boot)."
     fi
 }
 
@@ -370,7 +478,15 @@ auto_tune_interface_parallelism() {
     mapfile -t cpus < <(_auto_xdp_online_cpus)
     (( ${#cpus[@]} > 0 )) || return 0
 
-    _auto_xdp_check_irqbalance
+    # irqbalance matters only where there is a placement to replace: more than
+    # one CPU, and an interface with interrupts of its own (a veth has none).
+    if (( ${#cpus[@]} > 1 )); then
+        for iface in "${ifaces_ref[@]}"; do
+            [[ -n "$(_auto_xdp_iface_irqs "$iface")" ]] || continue
+            _auto_xdp_check_irqbalance
+            break
+        done
+    fi
 
     for iface in "${ifaces_ref[@]}"; do
         _auto_xdp_tune_combined_channels "$iface" "${#cpus[@]}"
@@ -388,9 +504,61 @@ ensure_bpffs() {
     fi
 }
 
+# What `bpftool map show pinned <path>` prints, by pin path, for the maps
+# xdp_maps_ready checks. Every bpftool start costs about 0.2 s (it loads a BPF
+# iterator to name the processes that hold each map), and the check used to
+# start one per map and attribute: 12 s of a 20 s start on a 2-vCPU host.
+declare -gA _AUTO_XDP_MAP_DESCRIPTIONS=()
+
+# Fills _AUTO_XDP_MAP_DESCRIPTIONS from one `bpftool -f map show`, which
+# prints every map of the host followed by the paths it is pinned at. Without
+# those "pinned" lines a record is what `map show pinned` prints for each of
+# its paths. A listing that failed or does not look like one contributes
+# nothing, and neither does a map it does not show under the path asked for:
+# _xdp_map_description then asks bpftool about that map alone.
+_xdp_map_descriptions_load() {
+    local listing="" line="" record="" path=""
+    local -a pins=()
+    local -A found=()
+
+    listing=$(bpftool -f map show 2>/dev/null) || return 0
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^[0-9]+:\  ]]; then
+            for path in ${pins[@]+"${pins[@]}"}; do
+                found[$path]=$record
+            done
+            record=$line
+            pins=()
+        elif [[ -z "$record" || "$line" != $'\t'* ]]; then
+            return 0
+        elif [[ "$line" == $'\tpinned '* ]]; then
+            path=${line#$'\tpinned '}
+            [[ -n "$path" ]] || return 0
+            pins+=("$path")
+        else
+            record+=$'\n'$line
+        fi
+    done <<< "$listing"
+    for path in ${pins[@]+"${pins[@]}"}; do
+        found[$path]=$record
+    done
+    for path in "${!found[@]}"; do
+        _AUTO_XDP_MAP_DESCRIPTIONS[$path]=${found[$path]}
+    done
+}
+
+# Prints what `bpftool map show pinned $1` prints and returns its status.
+_xdp_map_description() {
+    if [[ -n "${_AUTO_XDP_MAP_DESCRIPTIONS[$1]+set}" ]]; then
+        printf '%s\n' "${_AUTO_XDP_MAP_DESCRIPTIONS[$1]}"
+        return 0
+    fi
+    bpftool map show pinned "$1" 2>/dev/null
+}
+
 _map_value_size_ok() {
     local _path="$1" _want="$2" _got=""
-    _got=$(bpftool map show pinned "$_path" 2>/dev/null \
+    _got=$(_xdp_map_description "$_path" \
                | sed -n 's/.*\bvalue \([0-9]*\)B.*/\1/p')
     # If bpftool can't query the map (unavailable or old format), skip the guard.
     [[ -z "$_got" || "$_got" == "$_want" ]]
@@ -398,7 +566,7 @@ _map_value_size_ok() {
 
 _map_max_entries_ok() {
     local _path="$1" _want="$2" _got=""
-    _got=$(bpftool map show pinned "$_path" 2>/dev/null \
+    _got=$(_xdp_map_description "$_path" \
                | sed -n 's/.*max_entries \([0-9]*\).*/\1/p')
     # Keep non-Linux/unit-test environments compatible when bpftool cannot
     # inspect a placeholder pin; real Linux pins report max_entries here.
@@ -407,7 +575,7 @@ _map_max_entries_ok() {
 
 _map_abi_shape_ok() {
     local path="$1" type="$2" key="$3" value="$4" info=""
-    info=$(bpftool map show pinned "$path" 2>/dev/null) || return 0
+    info=$(_xdp_map_description "$path") || return 0
     [[ "$info" =~ (^|[[:space:]])$type[[:space:]]+name[[:space:]] ]] || return 1
     [[ "$info" =~ key[[:space:]]${key}B([[:space:]]|$) ]] || return 1
     [[ "$info" =~ value[[:space:]]${value}B([[:space:]]|$) ]]
@@ -452,10 +620,14 @@ _xdp_map_abi_ready() {
 
 xdp_maps_ready() {
     local map_name=""
+    # The descriptions are those of this call: the next one may be about
+    # another generation, or about maps that were replaced in between.
+    local -A _AUTO_XDP_MAP_DESCRIPTIONS=()
     while IFS= read -r map_name; do
         [[ -n "$map_name" ]] || continue
         [[ -e "${BPF_PIN_DIR}/${map_name}" ]] || return 1
     done < <(xdp_required_map_names)
+    _xdp_map_descriptions_load
 
     # Value-size guard: catches pinned maps from an older build before the
     # caller skips reload.  Sizes are derived from the C structs in bpf/include/:
@@ -522,6 +694,7 @@ xdp_required_map_names() {
 	xdp_runtime_cfg
 	pkt_counters
 	pkt_ringbuf
+	evt_budget
 	byte_counters
 	trusted_ipv4
 	trusted_ipv6
@@ -532,6 +705,7 @@ xdp_required_map_names() {
 	udp_zone_whitelist
 	sctp_whitelist
 	icmp_tb
+	icmp_deny
 	udp_global_rl
 	udp_percpu_acc
 	tcp_port_policies
@@ -588,7 +762,7 @@ _auto_xdp_parse_link_mode() {
         python_root="${PYTHON_LIB_DIR:-}"
     fi
     PYTHONPATH="${python_root}${PYTHONPATH:+:$PYTHONPATH}" \
-        "${PYTHON3_BIN:-python3}" -m auto_xdp.xdp_link
+        "${PYTHON3_BIN:-python3}" -c "$AUTO_XDP_PY_MODULE" auto_xdp.xdp_link
 }
 
 _auto_xdp_iface_xdp_mode() {
@@ -665,6 +839,7 @@ _auto_xdp_iface_is_veth() {
     local details=""
     details=$(ip -j -d link show dev "$1" 2>/dev/null) || return 1
     "${PYTHON3_BIN:-python3}" -c '
+import sys; sys.path[:] = [p for p in sys.path if p]
 import json, sys
 try:
     links = json.load(sys.stdin)
@@ -757,6 +932,7 @@ _auto_xdp_saved_iface_mode() {
         return 0
     }
     "${PYTHON3_BIN:-python3}" - "$state_path" "$iface" <<'PY'
+import sys; sys.path[:] = [p for p in sys.path if p]
 import json, sys
 try:
     with open(sys.argv[1]) as handle:
@@ -781,6 +957,7 @@ _auto_xdp_runtime_generation() {
         "${CURRENT_LINK:-/usr/local/lib/auto_xdp/current}/release.json"; do
         [[ -f "$metadata" ]] || continue
         "${PYTHON3_BIN:-python3}" - "$metadata" <<'PY' 2>/dev/null && return 0
+import sys; sys.path[:] = [p for p in sys.path if p]
 import json, sys
 with open(sys.argv[1]) as handle:
     value = json.load(handle).get("release")
@@ -809,7 +986,7 @@ _auto_xdp_record_xdp_state() {
         args+=(--interface-state "${iface}=${mode}:${program_id}")
     done
     PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" \
-        "${PYTHON3_BIN:-python3}" -m auto_xdp.install_state record \
+        "${PYTHON3_BIN:-python3}" -c "$AUTO_XDP_PY_MODULE" auto_xdp.install_state record \
         --machine-state "$machine_state" \
         --runtime-state "$runtime_state" \
         --requested-backend "$requested" \
@@ -819,29 +996,34 @@ _auto_xdp_record_xdp_state() {
 }
 
 _auto_xdp_pinned_prog_id() {
-    bpftool -j prog show pinned "$1" 2>/dev/null | "${PYTHON3_BIN:-python3}" -c '
+    # The installer's preflight may need to run just bpftool as root.
+    local pin="$1"
+    shift
+    "$@" bpftool -j prog show pinned "$pin" 2>/dev/null | "${PYTHON3_BIN:-python3}" -c '
+import sys; sys.path[:] = [p for p in sys.path if p]
 import json, sys
 try:
     data = json.load(sys.stdin)
     if isinstance(data, list):
-        data = data[0]
+        data, = data
     value = data.get("id") if isinstance(data, dict) else None
-    if not isinstance(value, int):
+    if type(value) is not int or value <= 0:
         raise ValueError
     print(value)
-except (IndexError, ValueError, json.JSONDecodeError):
+except ValueError:
     raise SystemExit(1)
 '
 }
 
 _auto_xdp_iface_prog_id() {
     ip -j -d link show dev "$1" 2>/dev/null | "${PYTHON3_BIN:-python3}" -c '
+import sys; sys.path[:] = [p for p in sys.path if p]
 import json, sys
 
 def ids(value):
     if isinstance(value, dict):
         for key, child in value.items():
-            if (key == "id" or key.endswith("prog_id")) and isinstance(child, int):
+            if (key == "id" or key.endswith("prog_id")) and type(child) is int:
                 yield child
             else:
                 yield from ids(child)
@@ -852,13 +1034,15 @@ def ids(value):
 try:
     data = json.load(sys.stdin)
     if isinstance(data, list):
-        data = data[0]
+        data, = data
     xdp = data.get("xdp") if isinstance(data, dict) else None
-    found = list(ids(xdp))
-    if not found:
+    # iproute2 can repeat the same ID in prog and attached[]. Do not pick
+    # the first when these describe more than one program.
+    program_id, = set(ids(xdp))
+    if program_id <= 0:
         raise ValueError
-    print(found[0])
-except (IndexError, ValueError, json.JSONDecodeError):
+    print(program_id)
+except ValueError:
     raise SystemExit(1)
 '
 }
@@ -870,6 +1054,7 @@ _auto_xdp_prog_attached_anywhere() {
     # Not a pipeline: under pipefail a failing `ip` would read as "not attached".
     links=$(ip -j -d link show 2>/dev/null) || return 0
     result=$(printf '%s' "$links" | "${PYTHON3_BIN:-python3}" -c '
+import sys; sys.path[:] = [p for p in sys.path if p]
 import json, sys
 
 def ids(value):
@@ -940,6 +1125,7 @@ preseed_xdp_candidate_policy() {
     RUN_STATE_DIR="${RUN_STATE_DIR:-/run/auto_xdp}" \
     PYTHONPATH="$python_path${PYTHONPATH:+:$PYTHONPATH}" \
         "$py_bin" - "$candidate_dir" "$config_path" <<'PYEOF'
+import sys; sys.path[:] = [p for p in sys.path if p]
 import os
 import sys
 
@@ -950,6 +1136,7 @@ from auto_xdp.syncer import sync_once
 
 pin_dir, config_path = sys.argv[1:]
 apply_toml_config(load_toml_config(config_path))
+live_dir = cfg.BPF_PIN_DIR
 cfg._set_bpf_pin_dir(pin_dir)
 with XdpBackend() as backend:
     backend.module_maintenance = True
@@ -967,6 +1154,14 @@ with XdpBackend() as backend:
             file=sys.stderr,
         )
         raise SystemExit(1)
+    # A candidate's maps are new. Only the daemon downloads the blocklist, so
+    # what the running generation enforces is copied; with nothing to copy
+    # (a cold start) the map stays empty until the daemon's first refresh.
+    if cfg.ABUSEIPDB_ENABLED and os.path.abspath(live_dir) != os.path.abspath(pin_dir):
+        carried = backend.carry_over_blocklist(live_dir)
+        print("[auto_xdp] AbuseIPDB blocklist: " + (
+            f"{carried} entries carried over from the running generation."
+            if carried else "empty until the daemon's first refresh loads it."))
 PYEOF
 }
 
@@ -1200,21 +1395,62 @@ _auto_xdp_bpftool_host_tooling_error() {
         "$log_path"
 }
 
+# Reports a failed candidate load. $1 holds the condensed output of the failed
+# load. Unless that load already ran with `bpftool -d` ($3 = 1), the object $2
+# is loaded once more with -d into the throw-away pin directory $4 to obtain
+# the verbose libbpf and verifier output. The caller has already discarded the
+# candidate: the diagnostic takes seconds and decides nothing, whatever its
+# result. Both logs are condensed, so a report stays within a few hundred lines.
 _auto_xdp_report_xdp_load_failure() {
-    local log_path="${1:-}"
-    local kernel_release
+    local log_path="${1:-}" obj_path="${2:-}" verbose="${3:-0}" debug_dir="${4:-}"
+    local kernel_release debug_log="" debug_status=0
+    local -a summary_logs=("$log_path")
     kernel_release=$(uname -r)
 
     if _auto_xdp_bpftool_host_tooling_error "$log_path"; then
         _auto_xdp_warn "Unable to invoke bpftool for running kernel ${kernel_release}."
         _auto_xdp_warn "This is a host tooling issue, not a BPF verifier rejection."
         _auto_xdp_warn "Missing package: linux-tools-${kernel_release}"
-        cat "$log_path" >&2
+        cat "$log_path" >&2 || true
         return 0
     fi
 
-    _auto_xdp_warn "BPF verifier rejected candidate program; bpftool log follows."
-    cat "$log_path" >&2
+    if [[ "$verbose" != 1 && -n "$debug_dir" ]]; then
+        # A fixed name: reloads are serialized, and pins left by the
+        # diagnostic of a launcher that was killed (bpftool outlives it) are
+        # replaced here instead of accumulating.
+        if ! rm -rf "$debug_dir" 2>/dev/null || ! mkdir "$debug_dir" 2>/dev/null; then
+            _auto_xdp_warn "Cannot create $debug_dir; the verbose verifier log is unavailable."
+        elif ! debug_log=$(mktemp); then
+            debug_log=""
+            _auto_xdp_warn "Cannot create a temporary file; the verbose verifier log is unavailable."
+        else
+            _auto_xdp_bpftool_load_xdp "$debug_log" "$obj_path" "$debug_dir" -d \
+                || debug_status=$?
+            summary_logs+=("$debug_log")
+        fi
+        rm -rf "$debug_dir" 2>/dev/null \
+            || _auto_xdp_warn "Could not remove the diagnostic BPF pins at $debug_dir."
+    fi
+
+    _auto_xdp_print_verifier_summary "${summary_logs[@]}"
+    if [[ -n "$debug_log" && $debug_status -eq 0 ]]; then
+        # The verifier accepts the object, so the first load failed for another
+        # reason; the log of the successful load has nothing to add.
+        _auto_xdp_warn "Candidate program failed to load, but a diagnostic load with bpftool -d succeeded: the failure may be transient. bpftool log follows."
+    else
+        _auto_xdp_warn "BPF verifier rejected candidate program; bpftool log follows."
+    fi
+    cat "$log_path" >&2 || true
+    if [[ -n "$debug_log" ]]; then
+        if [[ $debug_status -ne 0 ]]; then
+            printf '[auto_xdp] bpftool -d diagnostic load exited %d; its log follows.\n' \
+                "$debug_status" >&2
+            cat "$debug_log" >&2 || true
+        fi
+        rm -f "$debug_log"
+    fi
+    return 0
 }
 
 syncookie_sysctl_state_path() {
@@ -1225,6 +1461,7 @@ syncookie_sysctl_acquire() {
     local state_path
     state_path=$(syncookie_sysctl_state_path)
     "${PYTHON3_BIN:-python3}" - "$state_path" <<'PY'
+import sys; sys.path[:] = [p for p in sys.path if p]
 import sys
 from auto_xdp.bpf.syncookie import acquire_sysctl
 acquire_sysctl(sys.argv[1])
@@ -1236,6 +1473,7 @@ syncookie_sysctl_release() {
     state_path=$(syncookie_sysctl_state_path)
     [[ -f "$state_path" ]] || return 0
     "${PYTHON3_BIN:-python3}" - "$state_path" <<'PY'
+import sys; sys.path[:] = [p for p in sys.path if p]
 import sys
 from auto_xdp.bpf.syncookie import release_sysctl
 raise SystemExit(0 if release_sysctl(sys.argv[1]) else 1)
@@ -1254,7 +1492,7 @@ _auto_xdp_syncookie_module() {
     local python_root="${PYTHON_LIB_DIR:-${AUTO_XDP_RUNTIME_COMMON_DIR}/..}"
     RUN_STATE_DIR="${RUN_STATE_DIR:-/run/auto_xdp}" \
     PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" \
-        "${PYTHON3_BIN:-python3}" -m auto_xdp.admin.module_runtime "${arguments[@]}" "$@"
+        "${PYTHON3_BIN:-python3}" -c "$AUTO_XDP_PY_MODULE" auto_xdp.admin.module_runtime "${arguments[@]}" "$@"
 }
 
 cleanup_syncookie_handoff() {
@@ -1266,6 +1504,7 @@ cleanup_syncookie_handoff() {
 _auto_xdp_syncookie_config_flags() {
     local python_root="${PYTHON_LIB_DIR:-${AUTO_XDP_RUNTIME_COMMON_DIR}/..}"
     PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON3_BIN:-python3}" - "$TOML_CONFIG" <<'PY'
+import sys; sys.path[:] = [p for p in sys.path if p]
 import sys
 from auto_xdp.config import module_configs
 try:
@@ -1291,6 +1530,7 @@ PY
 # Prints three lines: capability level, reason, handoff environment readiness.
 _auto_xdp_syncookie_capability() {
     "${PYTHON3_BIN:-python3}" - <<'PY'
+import sys; sys.path[:] = [p for p in sys.path if p]
 from auto_xdp.bpf.syncookie import probe_syncookie_capability
 cap = probe_syncookie_capability()
 print(cap.level)
@@ -1362,7 +1602,7 @@ ensure_linux_conntrack() {
     fi
     local python_root="${PYTHON_LIB_DIR:-${AUTO_XDP_RUNTIME_COMMON_DIR}/..}"
     PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" \
-        "${PYTHON3_BIN:-python3}" -m auto_xdp.bpf.conntrack || {
+        "${PYTHON3_BIN:-python3}" -c "$AUTO_XDP_PY_MODULE" auto_xdp.bpf.conntrack || {
         _auto_xdp_warn "Linux conntrack is required for XDP outbound replies; current attachment preserved."
         return 1
     }
@@ -1393,6 +1633,8 @@ transactional_reload_xdp() {
     # generation directories use underscores rather than `.next`/`.rollback`.
     local candidate_dir="${BPF_PIN_DIR}_next"
     local rollback_dir="${BPF_PIN_DIR}_rollback"
+    # Throw-away pins of the `bpftool -d` diagnostic for a failed load.
+    local diagnostic_dir="${BPF_PIN_DIR}_verifier"
     local had_old=0 iface mode index switched=0 rollback_ok=1
     local -a old_modes=() new_modes=()
 
@@ -1434,27 +1676,44 @@ transactional_reload_xdp() {
     local AUTO_XDP_ICMP_DEGRADE_OK="${AUTO_XDP_ICMP_DEGRADE_OK:-}"
     _auto_xdp_icmp_forget_decision  # no candidate exists now: any record is stale
 
+    # The diagnostic bpftool of a launcher that was killed keeps running and
+    # may leave pins that belong to no generation; they only hold kernel
+    # memory. The launcher's healthy start path removes them as well.
+    [[ ! -e "$diagnostic_dir" ]] || rm -rf "$diagnostic_dir" 2>/dev/null || true
+
     mkdir -p "$candidate_dir" || return 1
 
-    local saved_pin_dir="$BPF_PIN_DIR" verifier_log=""
+    local saved_pin_dir="$BPF_PIN_DIR" load_log="" load_status=0 verbose_load=0
     BPF_PIN_DIR="$candidate_dir"
-    verifier_log=$(mktemp) || {
+    load_log=$(mktemp) || {
         BPF_PIN_DIR="$saved_pin_dir"
         rm -rf "$candidate_dir"
+        _auto_xdp_warn "Cannot create a temporary file for the bpftool log; current protection was not changed."
         return 1
     }
-    if bpftool -d prog load "$xdp_obj_path" "$candidate_dir/prog" type xdp \
-            pinmaps "$candidate_dir" >"$verifier_log" 2>&1; then
-        _auto_xdp_print_verifier_summary "$verifier_log"
-    else
+    # `bpftool -d` costs seconds and about 93 MB of verifier log per load, so
+    # the transaction loads without it. AUTO_XDP_VERIFIER_SUMMARY=1 asks for
+    # the verifier summary of a successful load and pays that price up front;
+    # otherwise only a failed load is diagnosed with -d, after the fact.
+    local -a load_flags=()
+    if _auto_xdp_truthy "${AUTO_XDP_VERIFIER_SUMMARY:-}"; then
+        verbose_load=1
+        load_flags=(-d)
+    fi
+    _auto_xdp_bpftool_load_xdp "$load_log" "$xdp_obj_path" "$candidate_dir" \
+        ${load_flags[@]+"${load_flags[@]}"} || load_status=$?
+    if [[ $load_status -ne 0 ]]; then
         BPF_PIN_DIR="$saved_pin_dir"
-        _auto_xdp_print_verifier_summary "$verifier_log"
-        _auto_xdp_report_xdp_load_failure "$verifier_log"
-        rm -f "$verifier_log"
+        # Unwind before diagnosing: a start killed during the diagnostic
+        # reload must not find a half-built candidate to recover.
         rm -rf "$candidate_dir"
+        _auto_xdp_report_xdp_load_failure "$load_log" "$xdp_obj_path" \
+            "$verbose_load" "$diagnostic_dir"
+        rm -f "$load_log"
         return 1
     fi
-    rm -f "$verifier_log"
+    [[ $verbose_load -eq 0 ]] || _auto_xdp_print_verifier_summary "$load_log"
+    rm -f "$load_log"
     if ! xdp_maps_ready; then
         BPF_PIN_DIR="$saved_pin_dir"
         _auto_xdp_warn "Candidate XDP map validation failed; current protection was not changed."
@@ -1570,7 +1829,7 @@ cleanup_tc_egress_dispatch() {
 
 load_tc_egress_dispatch() {
     local object_path="" next_pin="${BPF_PIN_DIR}/tc_egress_dispatch_next"
-    local live_pin="${BPF_PIN_DIR}/tc_egress_dispatch_prog" iface_var="" iface=""
+    local live_pin="${BPF_PIN_DIR}/tc_egress_dispatch_prog" iface_var="" iface="" restored="" attach_error=""
     local -a switched=()
 
     command -v tc >/dev/null 2>&1 || {
@@ -1585,7 +1844,7 @@ load_tc_egress_dispatch() {
     rm -f "$next_pin"
     local name
     local -a load_cmd=(bpftool prog load "$object_path" "$next_pin" type classifier)
-    for name in slot_ctx_map profile_ctx_map xdp_runtime_cfg pkt_counters byte_counters pkt_ringbuf \
+    for name in slot_ctx_map profile_ctx_map xdp_runtime_cfg pkt_counters byte_counters pkt_ringbuf evt_budget \
                 endpoint_scopes tcp_whitelist udp_whitelist tcp_zone_whitelist udp_zone_whitelist \
                 tc_handler_ctx handler_egress handler_flows tc_profile_handlers tc_tcp_handlers \
                 tc_udp_handlers tc_proto_handlers handler_eg_stats; do
@@ -1604,21 +1863,22 @@ load_tc_egress_dispatch() {
     local -n egress_ifaces="$iface_var"
     for iface in "${egress_ifaces[@]}"; do
         tc qdisc add dev "$iface" clsact 2>/dev/null || true
-        if tc filter replace dev "$iface" egress pref 49153 handle 2 \
-                bpf direct-action object-pinned "$next_pin" >/dev/null 2>&1; then
+        if attach_error=$(tc filter replace dev "$iface" egress pref 49153 handle 2 \
+                bpf direct-action object-pinned "$next_pin" 2>&1 >/dev/null); then
             switched+=("$iface")
             continue
         fi
-        for iface in "${switched[@]}"; do
+        for restored in "${switched[@]}"; do
             if [[ -e "$live_pin" ]]; then
-                tc filter replace dev "$iface" egress pref 49153 handle 2 \
+                tc filter replace dev "$restored" egress pref 49153 handle 2 \
                     bpf direct-action object-pinned "$live_pin" >/dev/null 2>&1 || true
             else
-                tc filter del dev "$iface" egress protocol all pref 49153 handle 2 bpf 2>/dev/null || true
+                tc filter del dev "$restored" egress protocol all pref 49153 handle 2 bpf 2>/dev/null || true
             fi
         done
         rm -f "$next_pin"
-        _auto_xdp_warn "Failed to attach the Handler egress dispatcher on $iface."
+        attach_error=${attach_error%%$'\n'*}
+        _auto_xdp_warn "Failed to attach the Handler egress dispatcher on $iface${attach_error:+: $attach_error}."
         return 1
     done
     rm -f "$live_pin"
@@ -1724,7 +1984,7 @@ _auto_xdp_icmp_degrade_ok() {
         else
             local python_root="${PYTHON_LIB_DIR:-${AUTO_XDP_RUNTIME_COMMON_DIR}/..}"
             PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON3_BIN:-python3}" \
-                -m auto_xdp.admin.module_runtime unprotected icmp --root "$protected" >/dev/null 2>&1 \
+                -c "$AUTO_XDP_PY_MODULE" auto_xdp.admin.module_runtime unprotected icmp --root "$protected" >/dev/null 2>&1 \
                 && decision=0
         fi
     fi
@@ -1748,7 +2008,7 @@ load_icmp_module() {
     _auto_xdp_icmp_degrade_ok && degrade=(--allow-degraded)
     if ! RUN_STATE_DIR="${RUN_STATE_DIR:-/run/auto_xdp}" \
             PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON3_BIN:-python3}" \
-            -m auto_xdp.admin.module_runtime apply icmp --root "$BPF_PIN_DIR" \
+            -c "$AUTO_XDP_PY_MODULE" auto_xdp.admin.module_runtime apply icmp --root "$BPF_PIN_DIR" \
             --config "$TOML_CONFIG" --xdp "$handlers_dir/icmp_handler.o" ${degrade[@]+"${degrade[@]}"}; then
         AUTO_XDP_ATTACH_FATAL=1
         AUTO_XDP_LAST_ATTACH_ERRORS="ICMP module or its kernel dependency could not be activated"
@@ -1771,6 +2031,7 @@ load_slot_handlers() {
     local enabled_json="[]"
     if command -v "$py_bin" &>/dev/null && [[ -f "$TOML_CONFIG" ]]; then
         IFS='|' read -r default_action enabled_json < <("$py_bin" -c "
+import sys; sys.path[:] = [p for p in sys.path if p]
 import json, sys
 try:
     import tomllib
@@ -1802,6 +2063,7 @@ except (OSError, ValueError):
 
     PYTHONPATH="${INSTALL_DIR}:${PYTHONPATH:-}" "$py_bin" - "$enabled_json" "$handlers_dir" \
         "${BPF_PIN_DIR}" "$strict" <<'PYEOF'
+import sys; sys.path[:] = [p for p in sys.path if p]
 import sys, json
 from pathlib import Path
 from auto_xdp.admin import handlers
@@ -1843,6 +2105,7 @@ load_port_handlers() {
     [[ -f "$TOML_CONFIG" ]] || return 0
 
     "$py_bin" - "$TOML_CONFIG" "${BPF_PIN_DIR}" "$install_dir" "$strict" <<'PYEOF'
+import sys; sys.path[:] = [p for p in sys.path if p]
 import json
 import os
 import subprocess

@@ -22,6 +22,7 @@ struct {
     __uint(max_entries, 65536);
     __type(key, __u32);
     __type(value, __u32);
+    AXDP_PORT_ARRAY_FLAGS
 } sctp_whitelist SEC(".maps");
 
 static __always_inline int check_sctp(struct xdp_md *ctx)
@@ -48,8 +49,8 @@ static __always_inline int check_sctp(struct xdp_md *ctx)
         return XDP_PASS;
 
     count(CNT_SCTP_PORT_NOT_AUTHORIZED);
-    emit_drop(ctx, IPPROTO_SCTP, sc->family, sc->saddr, sc->daddr,
-              sctp->sport, sctp->dport, CNT_SCTP_PORT_NOT_AUTHORIZED, bpf_ktime_get_ns());
+    emit_drop_lazy(ctx, IPPROTO_SCTP, sc->family, sc->saddr, sc->daddr,
+                   sctp->sport, sctp->dport, CNT_SCTP_PORT_NOT_AUTHORIZED);
     return XDP_DROP;
 }
 

@@ -48,7 +48,7 @@ static __always_inline int dispatch_to_slot(
         if (ip_proto == IPPROTO_ICMP || ip_proto == IPPROTO_ICMPV6 ||
             (cfg && (cfg->cfg_flags & XDP_CFG_FLAG_SLOT_DROP))) {
             count(CNT_SLOT_DROP);
-            emit_drop(ctx, ip_proto, family, saddr, daddr, 0, 0, (__u8)CNT_SLOT_DROP, bpf_ktime_get_ns());
+            emit_drop_lazy(ctx, ip_proto, family, saddr, daddr, 0, 0, (__u8)CNT_SLOT_DROP);
             return XDP_DROP;
         }
     }

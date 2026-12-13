@@ -2,6 +2,7 @@ prog
 xdp_runtime_cfg
 pkt_counters
 pkt_ringbuf
+evt_budget
 byte_counters
 trusted_ipv4
 trusted_ipv6
@@ -12,6 +13,7 @@ tcp_zone_whitelist
 udp_zone_whitelist
 sctp_whitelist
 icmp_tb
+icmp_deny
 udp_global_rl
 udp_percpu_acc
 tcp_port_policies

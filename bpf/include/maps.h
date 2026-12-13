@@ -31,6 +31,7 @@ struct {
     __uint(max_entries, 65536);
     __type(key, __u32);
     __type(value, __u32);
+    AXDP_PORT_ARRAY_FLAGS
 } sctp_whitelist SEC(".maps");
 
 // Global ICMP token-bucket state (single entry, protected by spin lock)
@@ -40,6 +41,14 @@ struct {
     __type(key, __u32);
     __type(value, struct icmp_token_bucket);
 } icmp_tb SEC(".maps");
+
+// Per-CPU shortcut past the icmp_tb lock while the bucket is known to be empty.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct icmp_deny_state);
+} icmp_deny SEC(".maps");
 
 // Global UDP rate limiter: single shared entry, spinlock-protected.
 // All CPUs write to this after flushing their per-CPU local accumulator.
@@ -76,6 +85,7 @@ struct {
     __uint(max_entries, 65536);
     __type(key, __u32);
     __type(value, __u32); /* 0=off, 1=auto, 2=always */
+    AXDP_PORT_ARRAY_FLAGS
 } tcp_synck_policy SEC(".maps");
 
 struct {
@@ -104,6 +114,7 @@ struct {
     __uint(max_entries, 65536);
     __type(key, __u32);
     __type(value, __u32);
+    AXDP_PORT_ARRAY_FLAGS
 } sync_port_limit SEC(".maps");
 
 /* Per-port rate-limit isolation: outer array indexed directly by dport.

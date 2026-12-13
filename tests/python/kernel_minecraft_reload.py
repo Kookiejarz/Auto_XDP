@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest import mock
 
@@ -36,8 +37,8 @@ def dump(path):
     return json.loads(run("bpftool", "-j", "map", "dump", "pinned", path).stdout)
 
 
-def raw_value(row):
-    return bytes(int(item, 0) for item in row["value"])
+def raw(items):
+    return bytes(int(item, 0) for item in items)
 
 
 def main(root, ns, iface, local4, local6, obj, dispatcher):
@@ -95,19 +96,31 @@ def main(root, ns, iface, local4, local6, obj, dispatcher):
                             assert handlers.pinned_program_id(live / "prog") != old_program
                             assert all(handlers._pinned_map_id(state / name) == value for name, value in ids.items())
 
+                        def reload_pending():
+                            pending = dump(state / "mc_l7_pending")
+                            assert len(pending) == 1
+                            reload()
+                            assert dump(state / "mc_l7_pending") == pending, "pending deadline/budget changed"
+                            # Each replacement spends seconds in the verifier, and the
+                            # pending login keeps its wall-clock deadline across it,
+                            # as asserted above. Restart that clock: on a busy host
+                            # two replacements outlast the login window, and the
+                            # handler rightly drops the session this test still needs.
+                            value = raw(pending[0]["value"])
+                            first_seen, deadline = struct.unpack_from("=QQ", value)
+                            now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+                            update(state, "mc_l7_pending", raw(pending[0]["key"]),
+                                   struct.pack("=QQ", now, now + deadline - first_seen) + value[16:])
+
                         handshake = b"\x0f\x00\x2f\x09localhost\x63\xdd\x02"
                         send(handshake)
                         receive(handshake)
-                        pending = dump(state / "mc_l7_pending")
-                        assert len(pending) == 1
-                        before = raw_value(pending[0])
-                        reload()
-                        assert raw_value(dump(state / "mc_l7_pending")[0]) == before, "pending deadline/budget changed"
+                        reload_pending()
                         login = b"\x06\x00\x04Test"
                         send(login)
                         receive(login)
                         login_rate = dump(state / ("mc_login_rate4" if family == 2 else "mc_login_rate6"))
-                        reload()
+                        reload_pending()
                         assert dump(state / ("mc_login_rate4" if family == 2 else "mc_login_rate6")) == login_rate
                         conn.sendall(b"\x01\x02")
                         proc.stdin.write("recv 2\n")

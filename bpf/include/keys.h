@@ -52,6 +52,13 @@ struct icmp_token_bucket {
     __u64 last_refill_ns; // ktime_ns of last refill; 0 = uninitialized
 };
 
+/* What one CPU last learned about an empty ICMP bucket; see icmp_rate_limit().
+ * Zero means nothing is known and every packet takes the lock. */
+struct icmp_deny_state {
+    __u64 until_ns;   // earliest time the bucket can hold a token again
+    __u64 refill_ns;  // bucket last_refill_ns the deadline was derived from
+};
+
 // Global UDP sliding-window rate limiter: shared state, spinlock-protected.
 // byte_rate_max is runtime-configurable via bpftool; set to 0 to disable.
 // Spinlock must be the first field so the BPF verifier can locate it without BTF.

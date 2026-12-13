@@ -80,6 +80,8 @@ COUNTERS = (
     ("ESP_SPI_RESERVED", "protocol", "ESP security parameter index is reserved"),
     ("SCTP_PORT_NOT_AUTHORIZED", "policy", "SCTP destination port is not authorized"),
     ("ICMP_REPLY_UNTRACKED", "policy", "Echo reply has no matching confirmed Linux conntrack request"),
+    ("EVENT_RATE_LIMITED", "telemetry", "Eligible drop events not recorded because the per-CPU event budget was spent"),
+    ("EVENT_ALLOW_RATE_LIMITED", "telemetry", "Eligible allow events not recorded because the per-CPU allow-event budget was spent"),
 )
 
 _LEGACY_LABELS = {

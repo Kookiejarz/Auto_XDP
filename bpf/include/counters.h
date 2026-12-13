@@ -75,7 +75,9 @@ enum xdp_counter_idx {
     CNT_ESP_SPI_RESERVED             = 64,
     CNT_SCTP_PORT_NOT_AUTHORIZED      = 65,
     CNT_ICMP_REPLY_UNTRACKED          = 66,
-    CNT_MAX                          = 67,
+    CNT_EVENT_RATE_LIMITED           = 67,
+    CNT_EVENT_ALLOW_RATE_LIMITED     = 68,
+    CNT_MAX                          = 69,
 };
 
 struct {

@@ -27,6 +27,7 @@ struct {
     __uint(max_entries, 65536);
     __type(key, __u32);   // port number (host byte order) as array index
     __type(value, struct tcp_endpoint_policy);
+    AXDP_PORT_ARRAY_FLAGS
 } tcp_whitelist SEC(".maps");
 
 struct {
@@ -34,6 +35,7 @@ struct {
     __uint(max_entries, 65536);
     __type(key, __u32);   // port number (host byte order) as array index
     __type(value, __u32); // 1 = allow
+    AXDP_PORT_ARRAY_FLAGS
 } udp_whitelist SEC(".maps");
 
 struct {

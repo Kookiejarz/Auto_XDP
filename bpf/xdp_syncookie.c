@@ -197,6 +197,7 @@ struct {
     __uint(max_entries, 65536);
     __type(key, __u32);
     __type(value, __u32);
+    AXDP_PORT_ARRAY_FLAGS
 } tcp_synck_policy SEC(".maps");
 
 struct {
@@ -618,11 +619,19 @@ int xdp_syncookie(struct xdp_md *ctx)
         count(reason);
     if (verdict == XDP_DROP || reason == CNT_SYN_COOKIE_VALID) {
         __u32 unknown[4] = {};
-        emit_packet_event(ctx, pkt_len, sc ? sc->ip_proto : 0,
-                          sc ? sc->family : 0,
-                          sc ? sc->saddr : unknown, sc ? sc->daddr : unknown,
-                          sc ? sc->sport : 0, sc ? sc->dport : 0,
-                          verdict == XDP_DROP ? 1 : 2, reason, bpf_ktime_get_ns());
+        /* One call per verdict. Drop and allow events have separate budgets,
+         * and a verdict known only at run time makes the verifier walk the
+         * record writer once per budget for every state that reaches it. */
+        if (verdict == XDP_DROP)
+            emit_packet_event_lazy(ctx, pkt_len, sc ? sc->ip_proto : 0,
+                                   sc ? sc->family : 0,
+                                   sc ? sc->saddr : unknown, sc ? sc->daddr : unknown,
+                                   sc ? sc->sport : 0, sc ? sc->dport : 0, 1, reason);
+        else
+            emit_packet_event_lazy(ctx, pkt_len, sc ? sc->ip_proto : 0,
+                                   sc ? sc->family : 0,
+                                   sc ? sc->saddr : unknown, sc ? sc->daddr : unknown,
+                                   sc ? sc->sport : 0, sc ? sc->dport : 0, 2, reason);
     }
     return verdict;
 }

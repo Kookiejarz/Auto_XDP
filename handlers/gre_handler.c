@@ -37,8 +37,8 @@ static __always_inline int check_gre(struct xdp_md *ctx)
     /* Drop non-zero GRE version (version 1 = PPTP, not standard GRE) */
     if ((flags_host & 0x7) != 0) {
         count(CNT_GRE_VERSION_INVALID);
-        emit_drop(ctx, IPPROTO_GRE, sc->family, sc->saddr, sc->daddr,
-                  0, 0, CNT_GRE_VERSION_INVALID, bpf_ktime_get_ns());
+        emit_drop_lazy(ctx, IPPROTO_GRE, sc->family, sc->saddr, sc->daddr,
+                       0, 0, CNT_GRE_VERSION_INVALID);
         return XDP_DROP;
     }
 

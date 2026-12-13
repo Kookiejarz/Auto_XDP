@@ -32,8 +32,8 @@ static __always_inline int check_reply(struct xdp_md *ctx)
         return XDP_PASS;
     }
     count(CNT_ICMP_REPLY_UNTRACKED);
-    emit_drop(ctx, sc->ip_proto, query.family, query.saddr, query.daddr, 0, 0,
-              CNT_ICMP_REPLY_UNTRACKED, bpf_ktime_get_ns());
+    emit_drop_lazy(ctx, sc->ip_proto, query.family, query.saddr, query.daddr, 0, 0,
+                   CNT_ICMP_REPLY_UNTRACKED);
     return XDP_DROP;
 }
 

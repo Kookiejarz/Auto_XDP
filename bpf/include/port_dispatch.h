@@ -109,9 +109,8 @@ static __always_inline int dispatch_tcp_profile(
     }
 
     count(CNT_PROFILE_UNAVAILABLE_DROP);
-    emit_drop(ctx, IPPROTO_TCP, ct->family, ct->saddr, ct->daddr,
-              ct->sport, ct->dport, (__u8)CNT_PROFILE_UNAVAILABLE_DROP,
-              bpf_ktime_get_ns());
+    emit_drop_lazy(ctx, IPPROTO_TCP, ct->family, ct->saddr, ct->daddr,
+                   ct->sport, ct->dport, (__u8)CNT_PROFILE_UNAVAILABLE_DROP);
     return XDP_DROP;
 }
 

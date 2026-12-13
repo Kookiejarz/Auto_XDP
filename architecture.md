@@ -63,6 +63,43 @@ The new map is required by the loader and ABI manifests. Upgrade/rebuild the BPF
 object and reload the installed runtime together with the Python controller;
 existing pinned programs without `endpoint_scopes` fail the readiness check.
 
+### XDP reconciliation and readback
+
+Each policy pass indexes systemd units, process names and fallback subject
+names in configuration order. Earlier container predicates retain precedence.
+The pass resolves each listener once and shares the grant's port set across
+listeners in the same subject, zone and protocol. A new snapshot starts with
+fresh indexes.
+
+TCP and UDP each store both rates and the two source prefixes in one record
+per port. A change to any field replaces the entire record in the prepare
+stage. Two zero rates require no entry. A failed update enters the operation
+journal and keeps the affected group closed. Confirmation compares the full
+record with the target after kernel readback.
+
+Each endpoint depends on its direct scope keys. Public endpoints also depend
+on the final entries for named interfaces, where an explicit zone entry takes
+precedence over the default deny. Confirmation resolves interfaces again and
+compiles all endpoints together. It publishes the endpoint cache only after
+readback. Scope hash reads drain each batch including the final partial page.
+An unsupported batch operation or an oversized bucket restarts the scan by
+key. A failed scan leaves the previous cache intact.
+
+### Optional read-only array mapping
+
+Set `AUTO_XDP_MMAP_ARRAYS=1` in the build environment to enable
+`BPF_F_MMAPABLE` for `tcp_whitelist`, `udp_whitelist`, `sctp_whitelist`,
+`tcp_synck_policy` and `sync_port_limit`. Use the same setting for a complete
+build of XDP, TC, and the handlers. The default build keeps the original flags.
+Changing flags requires newly created maps and matching objects. The controller
+checks the live map type and flags and continues to use batch reads on old
+pins or if mapping fails. Existing pins are never converted in place.
+
+The mapping uses `PROT_READ` and the kernel's eight-byte slot alignment.
+Writes still use BPF system calls. Verification scans all slots, skips zero
+blocks and closes the mapping with its map descriptor. This does not provide
+an atomic snapshot across independently updated slots or maps.
+
 ## Runtime objects
 
 `RuntimeEndpoint` records protocol, bind address, port, bind scope, ingress
@@ -129,7 +166,7 @@ compares the runtime inventory with grants and makes no backend changes.
 `xdp_port_sync.py --mode audit --explain`; reconcile latency is logged in
 milliseconds.
 
-The daemon receives proc and relay notifications on a dedicated thread; the
+The daemon receives proc and relay notifications on a dedicated thread. The
 main thread owns discovery, configuration reload, backend creation and policy
 map writes, readback and cleanup. The receiver coalesces hints into one bounded
 pending notification, retaining the first/last receipt times and immediate relay priority.
@@ -137,8 +174,23 @@ The worker consumes hints before a round, so notifications received during a
 slow apply or verification trigger another discovery afterward. Proc events
 retain bounded debounce; relay changes and connection gaps request immediate
 reconciliation. Each source has a read budget, and the periodic full reconcile
-remains the safety net. Notifications never authorize endpoints or interrupt an
-in-flight apply; this separation does not eliminate the revocation window.
+remains the safety net. Discovery failures and failed or unconfirmed writes
+schedule retries from the first round, including on backends without a map
+verifier. A completed XDP readback counts toward the periodic map check.
+The independent check for replaced map file descriptors still runs.
+Between rounds the main thread also reads the socket
+tables once a second (sock_diag, without process attribution) for listeners
+that have no event of their own, UDP sockets and every listener under the
+nftables backend: one that has lasted two readings and differs from those the
+last round began with requests a round. Requests that follow each other wait
+2, 4, 8, 16 and then 30 seconds; a round for another reason after such a wait
+has ended starts the next wait in place of a request, so a steady stream of
+short-lived listeners soon costs at most one round per 30 seconds, and none
+beyond the periodic ones where nothing else starts rounds. The wait starts
+over after 30 seconds without a change, when a listener is again requested
+at once. Notifications never authorize
+endpoints or interrupt an in-flight apply; this separation does not eliminate
+the revocation window.
 
 ## Control and data planes
 
@@ -250,6 +302,7 @@ implement IP fragment reassembly.
 | retained sample aggregation and diagnostic models | `auto_xdp/telemetry/traffic.py` |
 | optional local country/ASN enrichment | `auto_xdp/telemetry/geoip.py` |
 | observation rendering and shared curses primitives | `auto_xdp/tui/traffic.py`, `auto_xdp/tui/widgets.py` |
+| interface counter sampling and the Overview traffic graph | `auto_xdp/tui/metrics.py`, `auto_xdp/tui/dashboard.py` |
 | TUI navigation, snapshots and management pages | `auto_xdp/tui/app.py` |
 
 The package root keeps configuration, policy, state and reconciliation modules.
@@ -259,10 +312,17 @@ update candidates recursively, and validates imports against the installed
 payload independently of the source checkout.
 
 The observation path is `XDP/TC → counters/ringbuf → relay → client → views`.
-The relay reader wakes the broadcaster through a nonblocking socketpair after
-enqueueing an event, so an idle broadcaster need not wait for its polling timeout.
-The bounded event queue and broadcast batches retain their ordering and limits;
-the wakeup carries no event data. Shutdown also wakes the broadcaster.
+The first enqueue after a drain begins wakes the broadcaster through a
+nonblocking socketpair. Further enqueues share that wakeup until the next
+drain. Shutdown also wakes the broadcaster. The bounded queue preserves the
+order of retained events.
+
+After connecting, the sync daemon sends a single ASCII `P` byte. The relay sends
+an initial `port_change` hint and then at most one hint per drain, even if
+the packet queue filled. These hints trigger discovery and carry no policy
+data. Clients that send nothing keep the normal history, live and health
+stream. A subscription that races with history replay switches to hints
+once read. The daemon can also consume the full stream from an older relay.
 TC handoff counters reuse the main pinned counter map. Built-in tail-call
 programs account for their terminal verdict exactly once, since successful BPF
 tail calls do not return to the main program's accounting wrapper. Custom
@@ -276,9 +336,42 @@ changes its map ABI and requires coordinated program/map loading. Diagnostic
 stages overlap and must never be summed into packet totals. Unknown or absent
 metrics remain unknown, including when reading older producers.
 
+Packet events are a bounded sample, not a log. Each second every CPU writes at
+most 256 drop events and 64 allow events (`EVENT_BUDGET_PER_WINDOW` and
+`EVENT_BUDGET_ALLOW_PER_WINDOW` in `telemetry.h`; the per-CPU state is the
+`evt_budget` map, shared by the main program, the SYN-cookie program and
+handlers) and counts the rest as `EVENT_RATE_LIMITED` and
+`EVENT_ALLOW_RATE_LIMITED`. The two allowances are separate, so admitted
+connections and dropped packets cannot crowd each other out of the record. The
+bound is per CPU, not per host: the ceiling is 320 events per second times the
+number of CPUs receiving traffic, which on a host with dozens of busy cores is
+more than the relay and TUI keep up with. Those counters are distinct from
+`EVENT_SUPPRESSED` (events switched off) and `EVENT_LOST` (ring full). Verdicts
+and all other counters are exact regardless.
+
 Source summaries use the same retained client window as DROP distributions.
 Only displayed addresses are enriched, using local databases and a bounded
 cache; neither the dataplane nor the ring consumer performs GeoIP lookup.
+GeoIP is disabled as shipped. The event table gains its country and ASN
+columns, and packet details their source-network line, only for a database
+that is configured and could be opened. Opening one needs the `maxminddb`
+reader, which `setup_xdp.sh` provides when `[geoip] enabled = true`: after
+enabling GeoIP, run the installer again. Until then the Sources and Health
+pages say that the reader is unavailable.
+
+Each TUI refresh reads the configuration once and takes the map ID from
+the statistics sample. Maps and Ports share a global TCP/UDP inventory.
+Only Ports applies the selected interfaces' zone overrides. The inventory
+reader uses the first flag word of each array slot and cannot write slots.
+
+The TUI samples the interface counters behind the Overview traffic graph on a
+clock of its own (`axdp tui --graph-interval`, or `g` on the Overview), apart
+from the slower inventory of ports, maps and handlers. It draws through
+`widgets.py` alone, which is where a terminal's limits are met: ASCII glyphs
+where the locale is not UTF-8, and on a terminal without colour reverse video
+for the selection only, with the focused panel marked by a bold title.
+`axdp tui` exits with status 130 on Ctrl-C; during a handler change it first
+lets the change finish and prints how it ended.
 
 ## V1 boundary
 

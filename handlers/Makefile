@@ -17,6 +17,10 @@ CFLAGS := -O3 -g -target bpf -mcpu=v3 -fno-stack-protector \
            -I. -I../bpf/include -I/usr/include -I$(ASM_INC) -I/usr/include/bpf \
           $(ARCH_FLAGS)
 
+ifeq ($(AUTO_XDP_MMAP_ARRAYS),1)
+    CFLAGS += -DAUTO_XDP_MMAP_ARRAYS=1
+endif
+
 SRCS := $(wildcard *_handler.c)
 OBJS := $(SRCS:.c=.o)
 

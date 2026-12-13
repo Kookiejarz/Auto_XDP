@@ -53,15 +53,20 @@ MC_RATE_MAP(mc_status_rate6, struct mc_rate_key_v6, RATE_MAP_MAX_ENTRIES_V6);
 MC_RATE_MAP(mc_login_rate4, struct mc_rate_key_v4, RATE_MAP_MAX_ENTRIES_V4);
 MC_RATE_MAP(mc_login_rate6, struct mc_rate_key_v6, RATE_MAP_MAX_ENTRIES_V6);
 
-static __always_inline void emit_profile_drop(struct xdp_md *ctx, __u32 pkt_len)
+/* A global function, not an inline: the verifier checks it once instead of
+ * once per drop exit. This parser has dozens of exits reached in thousands of
+ * verifier states, and walking the event writer from each of them exceeds the
+ * one-million-instruction limit. */
+__attribute__((noinline)) int emit_profile_drop(struct xdp_md *ctx, __u32 pkt_len)
 {
     __u32 zero = 0;
     struct xdp_slot_ctx *sc = bpf_map_lookup_elem(&slot_ctx_map, &zero);
     __u32 unknown[4] = {};
-    emit_packet_event(ctx, pkt_len, IPPROTO_TCP, sc ? sc->family : 0,
-                      sc ? sc->saddr : unknown, sc ? sc->daddr : unknown,
-                      sc ? sc->sport : 0, sc ? sc->dport : 0,
-                      1, CNT_PROFILE_DROP, bpf_ktime_get_ns());
+    emit_packet_event_lazy(ctx, pkt_len, IPPROTO_TCP, sc ? sc->family : 0,
+                           sc ? sc->saddr : unknown, sc ? sc->daddr : unknown,
+                           sc ? sc->sport : 0, sc ? sc->dport : 0,
+                           1, CNT_PROFILE_DROP);
+    return 0;
 }
 
 static __always_inline int profile_result(struct xdp_md *ctx, __u16 inner_off, int action)

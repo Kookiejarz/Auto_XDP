@@ -1,0 +1,641 @@
+@@LISTING
+22: hash_of_maps  name cgroup_hash  flags 0x0
+	key 8B  value 4B  max_entries 2048  memlock 164752B
+	pids systemd(1)
+24: hash  flags 0x0
+	key 4B  value 1B  max_entries 8  memlock 1680B
+	pids NetworkManager(894)
+25: percpu_array  name slot_ctx_map  flags 0x0
+	key 4B  value 44B  max_entries 1  memlock 408B
+	pinned /sys/fs/bpf/xdp_fw/slot_ctx_map
+	pinned /sys/fs/bpf/xdp_fw/modules/icmp/prog_maps/slot_ctx_map
+	btf_id 99
+26: percpu_array  name profile_ctx_map  flags 0x0
+	key 4B  value 24B  max_entries 1  memlock 360B
+	pinned /sys/fs/bpf/xdp_fw/profile_ctx_map
+	pinned /sys/fs/bpf/xdp_fw/modules/icmp/prog_maps/profile_ctx_map
+	btf_id 99
+27: percpu_array  name pkt_counters  flags 0x0
+	key 4B  value 8B  max_entries 69  memlock 1960B
+	pinned /sys/fs/bpf/xdp_fw/pkt_counters
+	pinned /sys/fs/bpf/xdp_fw/modules/icmp/prog_maps/pkt_counters
+	btf_id 99
+28: percpu_array  name byte_counters  flags 0x0
+	key 4B  value 32B  max_entries 1  memlock 376B
+	pinned /sys/fs/bpf/xdp_fw/byte_counters
+	pinned /sys/fs/bpf/xdp_fw/modules/icmp/prog_maps/byte_counters
+	btf_id 99
+29: array  name xdp_runtime_cfg  flags 0x0
+	key 4B  value 72B  max_entries 1  memlock 376B
+	pinned /sys/fs/bpf/xdp_fw/xdp_runtime_cfg
+	pinned /sys/fs/bpf/xdp_fw/modules/icmp/prog_maps/xdp_runtime_cfg
+	btf_id 99
+	pids python3(1260)
+30: ringbuf  name pkt_ringbuf  flags 0x0
+	key 0B  value 0B  max_entries 4194304  memlock 4223296B
+	pinned /sys/fs/bpf/xdp_fw/pkt_ringbuf
+	pinned /sys/fs/bpf/xdp_fw/modules/icmp/prog_maps/pkt_ringbuf
+	btf_id 99
+	pids python3(1261)
+31: percpu_array  name evt_budget  flags 0x0
+	key 4B  value 24B  max_entries 1  memlock 360B
+	pinned /sys/fs/bpf/xdp_fw/evt_budget
+	pinned /sys/fs/bpf/xdp_fw/modules/icmp/prog_maps/evt_budget
+	btf_id 99
+32: hash  name endpoint_scopes  flags 0x0
+	key 24B  value 4B  max_entries 16384  memlock 1573936B
+	pinned /sys/fs/bpf/xdp_fw/endpoint_scopes
+	btf_id 99
+	pids python3(1260)
+33: array  name tcp_whitelist  flags 0x0
+	key 4B  value 24B  max_entries 65536  memlock 1573168B
+	pinned /sys/fs/bpf/xdp_fw/tcp_whitelist
+	btf_id 99
+	pids python3(1260)
+34: array  name udp_whitelist  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pinned /sys/fs/bpf/xdp_fw/udp_whitelist
+	btf_id 99
+	pids python3(1260)
+35: hash  name tcp_zone_whitel  flags 0x0
+	key 8B  value 24B  max_entries 4096  memlock 394288B
+	pinned /sys/fs/bpf/xdp_fw/tcp_zone_whitelist
+	btf_id 99
+	pids python3(1260)
+36: hash  name udp_zone_whitel  flags 0x0
+	key 8B  value 4B  max_entries 4096  memlock 328720B
+	pinned /sys/fs/bpf/xdp_fw/udp_zone_whitelist
+	btf_id 99
+	pids python3(1260)
+37: percpu_array  name tc_handler_ctx  flags 0x0
+	key 4B  value 96B  max_entries 1  memlock 504B
+	pinned /sys/fs/bpf/xdp_fw/tc_handler_ctx
+	btf_id 99
+38: hash  name handler_egress  flags 0x0
+	key 8B  value 4B  max_entries 4096  memlock 328720B
+	pinned /sys/fs/bpf/xdp_fw/handler_egress
+	btf_id 99
+39: lru_hash  name handler_flows  flags 0x0
+	key 48B  value 32B  max_entries 65536  memlock 9438080B
+	pinned /sys/fs/bpf/xdp_fw/handler_flows
+	btf_id 99
+40: prog_array  name tc_profile_hand  flags 0x0
+	key 4B  value 4B  max_entries 256  memlock 2352B
+	owner_prog_type sched_cls  owner jited
+	pinned /sys/fs/bpf/xdp_fw/tc_profile_handlers
+	btf_id 99
+41: prog_array  name tc_tcp_handlers  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	owner_prog_type sched_cls  owner jited
+	pinned /sys/fs/bpf/xdp_fw/tc_tcp_handlers
+	btf_id 99
+42: prog_array  name tc_udp_handlers  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	owner_prog_type sched_cls  owner jited
+	pinned /sys/fs/bpf/xdp_fw/tc_udp_handlers
+	btf_id 99
+43: prog_array  name tc_proto_handle  flags 0x0
+	key 4B  value 4B  max_entries 256  memlock 2352B
+	owner_prog_type sched_cls  owner jited
+	pinned /sys/fs/bpf/xdp_fw/tc_proto_handlers
+	btf_id 99
+44: percpu_array  name handler_eg_stat  flags 0x0
+	key 4B  value 8B  max_entries 6  memlock 448B
+	pinned /sys/fs/bpf/xdp_fw/handler_eg_stats
+	btf_id 99
+45: lru_hash  name sync_handoff4  flags 0x0
+	key 12B  value 20B  max_entries 65536  memlock 6816640B
+	pinned /sys/fs/bpf/xdp_fw/sync_handoff4
+	btf_id 99
+46: lru_hash  name sync_handoff6  flags 0x0
+	key 36B  value 20B  max_entries 65536  memlock 8389504B
+	pinned /sys/fs/bpf/xdp_fw/sync_handoff6
+	btf_id 99
+47: lpm_trie  name trusted_ipv4  flags 0x1
+	key 8B  value 4B  max_entries 256  memlock 0B
+	pinned /sys/fs/bpf/xdp_fw/trusted_ipv4
+	btf_id 99
+	pids python3(1260)
+48: lpm_trie  name trusted_ipv6  flags 0x1
+	key 20B  value 4B  max_entries 256  memlock 0B
+	pinned /sys/fs/bpf/xdp_fw/trusted_ipv6
+	btf_id 99
+	pids python3(1260)
+49: array  name sctp_whitelist  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pinned /sys/fs/bpf/xdp_fw/sctp_whitelist
+	btf_id 99
+	pids python3(1260)
+50: array  name icmp_tb  flags 0x0
+	key 4B  value 24B  max_entries 1  memlock 328B
+	pinned /sys/fs/bpf/xdp_fw/icmp_tb
+	btf_id 99
+51: percpu_array  name icmp_deny  flags 0x0
+	key 4B  value 16B  max_entries 1  memlock 344B
+	pinned /sys/fs/bpf/xdp_fw/icmp_deny
+	btf_id 99
+52: array  name udp_global_rl  flags 0x0
+	key 4B  value 40B  max_entries 1  memlock 344B
+	pinned /sys/fs/bpf/xdp_fw/udp_global_rl
+	btf_id 99
+	pids python3(1260)
+53: percpu_array  name udp_percpu_acc  flags 0x0
+	key 4B  value 16B  max_entries 1  memlock 344B
+	pinned /sys/fs/bpf/xdp_fw/udp_percpu_acc
+	btf_id 99
+54: hash  name tcp_port_polici  flags 0x0
+	key 4B  value 32B  max_entries 1024  memlock 107584B
+	pinned /sys/fs/bpf/xdp_fw/tcp_port_policies
+	btf_id 99
+	pids python3(1260)
+55: array  name tcp_synck_polic  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pinned /sys/fs/bpf/xdp_fw/tcp_synck_policy
+	btf_id 99
+	pids python3(1260)
+56: array  name sync_run_cfg  flags 0x0
+	key 4B  value 24B  max_entries 1  memlock 328B
+	pinned /sys/fs/bpf/xdp_fw/sync_run_cfg
+	btf_id 99
+	pids python3(1260)
+57: array  name sync_port_rate  flags 0x0
+	key 4B  value 24B  max_entries 65536  memlock 1573168B
+	pinned /sys/fs/bpf/xdp_fw/sync_port_rate
+	btf_id 99
+58: array  name sync_port_state  flags 0x0
+	key 4B  value 16B  max_entries 65536  memlock 1048880B
+	pinned /sys/fs/bpf/xdp_fw/sync_port_state
+	btf_id 99
+59: array  name sync_port_limit  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pinned /sys/fs/bpf/xdp_fw/sync_port_limit
+	btf_id 99
+	pids python3(1260)
+61: array_of_maps  name syn4  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pinned /sys/fs/bpf/xdp_fw/syn4
+	btf_id 99
+	pids python3(1260)
+63: array_of_maps  name syn6  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pinned /sys/fs/bpf/xdp_fw/syn6
+	btf_id 99
+	pids python3(1260)
+64: hash  name udp_port_polici  flags 0x0
+	key 4B  value 24B  max_entries 1024  memlock 99376B
+	pinned /sys/fs/bpf/xdp_fw/udp_port_policies
+	btf_id 99
+	pids python3(1260)
+66: array_of_maps  name udprt4  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pinned /sys/fs/bpf/xdp_fw/udprt4
+	btf_id 99
+	pids python3(1260)
+68: array_of_maps  name udprt6  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pinned /sys/fs/bpf/xdp_fw/udprt6
+	btf_id 99
+	pids python3(1260)
+69: lru_hash  name synag4  flags 0x0
+	key 8B  value 8B  max_entries 49152  memlock 4195200B
+	pinned /sys/fs/bpf/xdp_fw/synag4
+	btf_id 99
+70: lru_hash  name synag6  flags 0x0
+	key 20B  value 8B  max_entries 16384  memlock 1573760B
+	pinned /sys/fs/bpf/xdp_fw/synag6
+	btf_id 99
+71: lru_hash  name udpag4  flags 0x0
+	key 8B  value 8B  max_entries 49152  memlock 4195200B
+	pinned /sys/fs/bpf/xdp_fw/udpag4
+	btf_id 99
+72: lru_hash  name udpag6  flags 0x0
+	key 20B  value 8B  max_entries 16384  memlock 1573760B
+	pinned /sys/fs/bpf/xdp_fw/udpag6
+	btf_id 99
+73: lpm_trie  name tcp_acl_v4  flags 0x1
+	key 8B  value 132B  max_entries 1024  memlock 0B
+	pinned /sys/fs/bpf/xdp_fw/tcp_acl_v4
+	btf_id 99
+	pids python3(1260)
+74: lpm_trie  name tcp_acl_v6  flags 0x1
+	key 20B  value 132B  max_entries 1024  memlock 0B
+	pinned /sys/fs/bpf/xdp_fw/tcp_acl_v6
+	btf_id 99
+	pids python3(1260)
+75: lpm_trie  name udp_acl_v4  flags 0x1
+	key 8B  value 132B  max_entries 1024  memlock 0B
+	pinned /sys/fs/bpf/xdp_fw/udp_acl_v4
+	btf_id 99
+	pids python3(1260)
+76: lpm_trie  name udp_acl_v6  flags 0x1
+	key 20B  value 132B  max_entries 1024  memlock 0B
+	pinned /sys/fs/bpf/xdp_fw/udp_acl_v6
+	btf_id 99
+	pids python3(1260)
+77: hash  name sit4_endpoints  flags 0x1
+	key 4B  value 4B  max_entries 64  memlock 1920B
+	pinned /sys/fs/bpf/xdp_fw/sit4_endpoints
+	btf_id 99
+	pids python3(1260)
+78: prog_array  name proto_handlers  flags 0x0
+	key 4B  value 4B  max_entries 256  memlock 2352B
+	owner_prog_type xdp  owner jited
+	pinned /sys/fs/bpf/xdp_fw/proto_handlers
+	btf_id 99
+79: prog_array  name tcp_profile_han  flags 0x0
+	key 4B  value 4B  max_entries 256  memlock 2352B
+	owner_prog_type xdp  owner jited
+	pinned /sys/fs/bpf/xdp_fw/tcp_profile_handlers
+	btf_id 99
+	pids python3(1260)
+80: prog_array  name tcp_port_handle  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	owner_prog_type xdp  owner jited
+	pinned /sys/fs/bpf/xdp_fw/tcp_port_handlers
+	btf_id 99
+81: prog_array  name udp_port_handle  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	owner_prog_type xdp  owner jited
+	pinned /sys/fs/bpf/xdp_fw/udp_port_handlers
+	btf_id 99
+82: prog_array  name syncookie_prog_  flags 0x0
+	key 4B  value 4B  max_entries 1  memlock 312B
+	owner_prog_type xdp  owner jited
+	pinned /sys/fs/bpf/xdp_fw/syncookie_prog_array
+	btf_id 99
+83: lru_hash  name hblk4  flags 0x0
+	key 4B  value 8B  max_entries 49152  memlock 4195200B
+	pinned /sys/fs/bpf/xdp_fw/hblk4
+	btf_id 99
+84: lru_hash  name hblk6  flags 0x0
+	key 16B  value 8B  max_entries 16384  memlock 1442688B
+	pinned /sys/fs/bpf/xdp_fw/hblk6
+	btf_id 99
+85: lru_hash  name udp_hv4  flags 0x0
+	key 12B  value 8B  max_entries 49152  memlock 4588416B
+	pinned /sys/fs/bpf/xdp_fw/udp_hv4
+	btf_id 99
+86: lru_hash  name udp_hv6  flags 0x0
+	key 36B  value 8B  max_entries 16384  memlock 1835904B
+	pinned /sys/fs/bpf/xdp_fw/udp_hv6
+	btf_id 99
+87: lpm_trie  name abuseipdb_v4  flags 0x1
+	key 8B  value 4B  max_entries 262144  memlock 3755968B
+	pinned /sys/fs/bpf/xdp_fw/abuseipdb_v4
+	btf_id 99
+	pids python3(1260)
+358: ringbuf  name sock_state_rb  flags 0x0
+	key 0B  value 0B  max_entries 65536  memlock 78400B
+	pinned /sys/fs/bpf/xdp_fw/sock_state_rb
+	btf_id 99
+	pids python3(1261)
+19668: percpu_array  name byte_counters  flags 0x0
+	key 4B  value 32B  max_entries 1  memlock 376B
+	btf_id 36894
+19669: array  name xdp_runtime_cfg  flags 0x0
+	key 4B  value 72B  max_entries 1  memlock 376B
+	btf_id 36894
+19670: ringbuf  name pkt_ringbuf  flags 0x0
+	key 0B  value 0B  max_entries 4194304  memlock 4223296B
+	btf_id 36894
+19673: array  name tcp_whitelist  flags 0x0
+	key 4B  value 24B  max_entries 65536  memlock 1573168B
+	btf_id 36894
+@@LISTING-STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/abuseipdb_v4
+87: lpm_trie  name abuseipdb_v4  flags 0x1
+	key 8B  value 4B  max_entries 262144  memlock 3755968B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/byte_counters
+28: percpu_array  name byte_counters  flags 0x0
+	key 4B  value 32B  max_entries 1  memlock 376B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/endpoint_scopes
+32: hash  name endpoint_scopes  flags 0x0
+	key 24B  value 4B  max_entries 16384  memlock 1573936B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/evt_budget
+31: percpu_array  name evt_budget  flags 0x0
+	key 4B  value 24B  max_entries 1  memlock 360B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/handler_eg_stats
+44: percpu_array  name handler_eg_stat  flags 0x0
+	key 4B  value 8B  max_entries 6  memlock 448B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/handler_egress
+38: hash  name handler_egress  flags 0x0
+	key 8B  value 4B  max_entries 4096  memlock 328720B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/handler_flows
+39: lru_hash  name handler_flows  flags 0x0
+	key 48B  value 32B  max_entries 65536  memlock 9438080B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/hblk4
+83: lru_hash  name hblk4  flags 0x0
+	key 4B  value 8B  max_entries 49152  memlock 4195200B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/hblk6
+84: lru_hash  name hblk6  flags 0x0
+	key 16B  value 8B  max_entries 16384  memlock 1442688B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/icmp_deny
+51: percpu_array  name icmp_deny  flags 0x0
+	key 4B  value 16B  max_entries 1  memlock 344B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/icmp_tb
+50: array  name icmp_tb  flags 0x0
+	key 4B  value 24B  max_entries 1  memlock 328B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/pkt_counters
+27: percpu_array  name pkt_counters  flags 0x0
+	key 4B  value 8B  max_entries 69  memlock 1960B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/pkt_ringbuf
+30: ringbuf  name pkt_ringbuf  flags 0x0
+	key 0B  value 0B  max_entries 4194304  memlock 4223296B
+	pids python3(1261)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/profile_ctx_map
+26: percpu_array  name profile_ctx_map  flags 0x0
+	key 4B  value 24B  max_entries 1  memlock 360B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/prog
+@@STATUS 255
+@@PIN /sys/fs/bpf/xdp_fw/proto_handlers
+78: prog_array  name proto_handlers  flags 0x0
+	key 4B  value 4B  max_entries 256  memlock 2352B
+	owner_prog_type xdp  owner jited
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/sctp_whitelist
+49: array  name sctp_whitelist  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/sit4_endpoints
+77: hash  name sit4_endpoints  flags 0x1
+	key 4B  value 4B  max_entries 64  memlock 1920B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/slot_ctx_map
+25: percpu_array  name slot_ctx_map  flags 0x0
+	key 4B  value 44B  max_entries 1  memlock 408B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/sock_state_prog
+@@STATUS 255
+@@PIN /sys/fs/bpf/xdp_fw/sock_state_rb
+358: ringbuf  name sock_state_rb  flags 0x0
+	key 0B  value 0B  max_entries 65536  memlock 78400B
+	pids python3(1261)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/syn4
+61: array_of_maps  name syn4  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/syn6
+63: array_of_maps  name syn6  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/synag4
+69: lru_hash  name synag4  flags 0x0
+	key 8B  value 8B  max_entries 49152  memlock 4195200B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/synag6
+70: lru_hash  name synag6  flags 0x0
+	key 20B  value 8B  max_entries 16384  memlock 1573760B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/sync_handoff4
+45: lru_hash  name sync_handoff4  flags 0x0
+	key 12B  value 20B  max_entries 65536  memlock 6816640B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/sync_handoff6
+46: lru_hash  name sync_handoff6  flags 0x0
+	key 36B  value 20B  max_entries 65536  memlock 8389504B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/sync_port_limit
+59: array  name sync_port_limit  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/sync_port_rate
+57: array  name sync_port_rate  flags 0x0
+	key 4B  value 24B  max_entries 65536  memlock 1573168B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/sync_port_state
+58: array  name sync_port_state  flags 0x0
+	key 4B  value 16B  max_entries 65536  memlock 1048880B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/sync_run_cfg
+56: array  name sync_run_cfg  flags 0x0
+	key 4B  value 24B  max_entries 1  memlock 328B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/syncookie_prog_array
+82: prog_array  name syncookie_prog_  flags 0x0
+	key 4B  value 4B  max_entries 1  memlock 312B
+	owner_prog_type xdp  owner jited
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tc_egress_dispatch_prog
+@@STATUS 255
+@@PIN /sys/fs/bpf/xdp_fw/tc_handler_ctx
+37: percpu_array  name tc_handler_ctx  flags 0x0
+	key 4B  value 96B  max_entries 1  memlock 504B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tc_profile_handlers
+40: prog_array  name tc_profile_hand  flags 0x0
+	key 4B  value 4B  max_entries 256  memlock 2352B
+	owner_prog_type sched_cls  owner jited
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tc_proto_handlers
+43: prog_array  name tc_proto_handle  flags 0x0
+	key 4B  value 4B  max_entries 256  memlock 2352B
+	owner_prog_type sched_cls  owner jited
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tc_tcp_handlers
+41: prog_array  name tc_tcp_handlers  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	owner_prog_type sched_cls  owner jited
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tc_udp_handlers
+42: prog_array  name tc_udp_handlers  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	owner_prog_type sched_cls  owner jited
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tcp_acl_v4
+73: lpm_trie  name tcp_acl_v4  flags 0x1
+	key 8B  value 132B  max_entries 1024  memlock 0B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tcp_acl_v6
+74: lpm_trie  name tcp_acl_v6  flags 0x1
+	key 20B  value 132B  max_entries 1024  memlock 0B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tcp_port_handlers
+80: prog_array  name tcp_port_handle  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	owner_prog_type xdp  owner jited
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tcp_port_policies
+54: hash  name tcp_port_polici  flags 0x0
+	key 4B  value 32B  max_entries 1024  memlock 107584B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tcp_profile_handlers
+79: prog_array  name tcp_profile_han  flags 0x0
+	key 4B  value 4B  max_entries 256  memlock 2352B
+	owner_prog_type xdp  owner jited
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tcp_synck_policy
+55: array  name tcp_synck_polic  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tcp_whitelist
+33: array  name tcp_whitelist  flags 0x0
+	key 4B  value 24B  max_entries 65536  memlock 1573168B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/tcp_zone_whitelist
+35: hash  name tcp_zone_whitel  flags 0x0
+	key 8B  value 24B  max_entries 4096  memlock 394288B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/trusted_ipv4
+47: lpm_trie  name trusted_ipv4  flags 0x1
+	key 8B  value 4B  max_entries 256  memlock 0B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/trusted_ipv6
+48: lpm_trie  name trusted_ipv6  flags 0x1
+	key 20B  value 4B  max_entries 256  memlock 0B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udp_acl_v4
+75: lpm_trie  name udp_acl_v4  flags 0x1
+	key 8B  value 132B  max_entries 1024  memlock 0B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udp_acl_v6
+76: lpm_trie  name udp_acl_v6  flags 0x1
+	key 20B  value 132B  max_entries 1024  memlock 0B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udp_global_rl
+52: array  name udp_global_rl  flags 0x0
+	key 4B  value 40B  max_entries 1  memlock 344B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udp_hv4
+85: lru_hash  name udp_hv4  flags 0x0
+	key 12B  value 8B  max_entries 49152  memlock 4588416B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udp_hv6
+86: lru_hash  name udp_hv6  flags 0x0
+	key 36B  value 8B  max_entries 16384  memlock 1835904B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udp_percpu_acc
+53: percpu_array  name udp_percpu_acc  flags 0x0
+	key 4B  value 16B  max_entries 1  memlock 344B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udp_port_handlers
+81: prog_array  name udp_port_handle  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	owner_prog_type xdp  owner jited
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udp_port_policies
+64: hash  name udp_port_polici  flags 0x0
+	key 4B  value 24B  max_entries 1024  memlock 99376B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udp_whitelist
+34: array  name udp_whitelist  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udp_zone_whitelist
+36: hash  name udp_zone_whitel  flags 0x0
+	key 8B  value 4B  max_entries 4096  memlock 328720B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udpag4
+71: lru_hash  name udpag4  flags 0x0
+	key 8B  value 8B  max_entries 49152  memlock 4195200B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udpag6
+72: lru_hash  name udpag6  flags 0x0
+	key 20B  value 8B  max_entries 16384  memlock 1573760B
+	btf_id 99
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udprt4
+66: array_of_maps  name udprt4  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/udprt6
+68: array_of_maps  name udprt6  flags 0x0
+	key 4B  value 4B  max_entries 65536  memlock 524592B
+	pids python3(1260)
+@@STATUS 0
+@@PIN /sys/fs/bpf/xdp_fw/xdp_runtime_cfg
+29: array  name xdp_runtime_cfg  flags 0x0
+	key 4B  value 72B  max_entries 1  memlock 376B
+	btf_id 99
+	pids python3(1260)
+@@STATUS 0

@@ -32,9 +32,12 @@ compile_bpf_object() {
     local obj_path="$2"
     local include_root="${3:-.}"
     local vmlinux_dir="${4:-}"
-    local -a vmlinux_flags=()
+    local -a extra_flags=()
     if [[ -n "$vmlinux_dir" ]]; then
-        vmlinux_flags=(-DAUTO_XDP_VMLINUX_H "-I${vmlinux_dir}")
+        extra_flags=(-DAUTO_XDP_VMLINUX_H "-I${vmlinux_dir}")
+    fi
+    if [[ "${AUTO_XDP_MMAP_ARRAYS:-0}" == 1 ]]; then
+        extra_flags+=(-DAUTO_XDP_MMAP_ARRAYS=1)
     fi
 
     if ! clang -O3 -g \
@@ -49,7 +52,7 @@ compile_bpf_object() {
         -I/usr/include/bpf \
         -I"${include_root}/bpf/include" \
         -I"$include_root" \
-        "${vmlinux_flags[@]}" \
+        "${extra_flags[@]}" \
         -c "$src_path" -o "$obj_path"; then
         return 1
     fi
@@ -111,6 +114,7 @@ generate_xdp_map_abi() {
 # Map capacities derived from bpf/include/map_sizes.h and counters.h.
 pkt_counters percpu_array 4 8 ${counters}
 byte_counters percpu_array 4 32 1
+evt_budget percpu_array 4 24 1
 endpoint_scopes hash 24 4 16384
 tc_handler_ctx percpu_array 4 96 1
 handler_egress hash 8 4 4096
@@ -379,6 +383,7 @@ compile_xdp_program() {
             handler_log=$(mktemp)
             if make -C "$_handlers_dir" -f Makefile --no-print-directory \
                     CLANG="clang" \
+                    AUTO_XDP_MMAP_ARRAYS="${AUTO_XDP_MMAP_ARRAYS:-0}" \
                     ASM_INC="$ASM_INC" \
                     ARCH_FLAGS="-D__TARGET_ARCH_${TARGET_ARCH} ${HOST_ARCH_FLAG}" \
                     >"$handler_log" 2>&1; then

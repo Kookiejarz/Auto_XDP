@@ -1363,6 +1363,7 @@ test_required_icmp_module_failure_preserves_attachment() (
 
 test_icmp_module_failure_degrades_only_a_cold_start() (
     source "$REPO_ROOT/setup_xdp.sh"
+    use_test_install_paths
     set +e
     local tmpdir status attached
     tmpdir=$(mktemp -d)
@@ -1396,7 +1397,7 @@ test_icmp_module_failure_degrades_only_a_cold_start() (
         _auto_xdp_icmp_degrade_ok && printf 'policy-degrade-ok\n' >>"$tmpdir/loader.log"
         return 0
     }
-    bpftool() { printf 'new\n' >"$5"; }
+    bpftool() { printf 'new\n' >"$4"; }
     _auto_xdp_iface_xdp_mode() { printf '%s' "$attached"; }
     _auto_xdp_attach_candidate() { AUTO_XDP_LAST_ATTACH_MODE=native; touch "$tmpdir/attach"; }
     _auto_xdp_verify_iface_program() { return 0; }
@@ -1581,6 +1582,7 @@ test_resume_reuses_the_interrupted_reload_icmp_decision() (
 
 test_reload_records_its_icmp_decision_and_scans_every_interface() (
     source "$REPO_ROOT/setup_xdp.sh"
+    use_test_install_paths
     set +e
     local tmpdir
     tmpdir=$(mktemp -d)
@@ -1594,8 +1596,9 @@ test_reload_records_its_icmp_decision_and_scans_every_interface() (
     # The protected generation runs on eth0 only, outside the new target set.
     ip() { printf '%s\n' '[{"ifname":"eth0","xdp":{"prog":{"id":7}}},{"ifname":"eth1"}]'; }
     python3() {
-        if [[ "$1" == "-c" ]]; then command python3 "$@"; return; fi
-        printf '%s\n' "$*" >>"$tmpdir/query.log"
+        # Module starts go through the working-directory-safe bootstrap.
+        if [[ "$1" == "-c" && "$2" != "$AUTO_XDP_PY_MODULE" ]]; then command python3 "$@"; return; fi
+        printf '%s\n' "${*:3}" >>"$tmpdir/query.log"
         return 0  # no working handler in the protected generation
     }
     _auto_xdp_icmp_protected_attached "$BPF_PIN_DIR" || return 1
@@ -1926,6 +1929,7 @@ test_syncookie_program_expected_mirrors_load_gate() (
 
 test_candidate_preseed_passes_syncookie_expectation_to_backend() (
     source "$REPO_ROOT/setup_xdp.sh"
+    use_test_install_paths
     set +e
 
     local tmpdir argument expected
@@ -1935,6 +1939,9 @@ test_candidate_preseed_passes_syncookie_expectation_to_backend() (
         "$tmpdir/python/auto_xdp/__init__.py" \
         "$tmpdir/python/auto_xdp/backends/__init__.py"
     cat > "$tmpdir/python/auto_xdp/config.py" <<'PY'
+BPF_PIN_DIR = "/sys/fs/bpf/xdp_fw"
+ABUSEIPDB_ENABLED = False
+
 def apply_toml_config(_config):
     return None
 
@@ -2051,6 +2058,7 @@ test_syncookie_load_reuses_the_preseed_capability_probe() (
 
 test_candidate_preseed_rejects_map_update_failures() (
     source "$REPO_ROOT/setup_xdp.sh"
+    use_test_install_paths
     set +e
 
     local tmpdir
@@ -2061,6 +2069,9 @@ test_candidate_preseed_rejects_map_update_failures() (
         "$tmpdir/python/auto_xdp/backends/__init__.py"
 
     cat > "$tmpdir/python/auto_xdp/config.py" <<'PY'
+BPF_PIN_DIR = "/sys/fs/bpf/xdp_fw"
+ABUSEIPDB_ENABLED = False
+
 def apply_toml_config(_config):
     return None
 

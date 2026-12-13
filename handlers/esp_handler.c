@@ -35,8 +35,8 @@ static __always_inline int check_esp(struct xdp_md *ctx)
     /* RFC 4303 §2.1: SPI values 0x00–0xFF are reserved */
     if (bpf_ntohl(esp->spi) < 256) {
         count(CNT_ESP_SPI_RESERVED);
-        emit_drop(ctx, IPPROTO_ESP, sc->family, sc->saddr, sc->daddr,
-                  0, 0, CNT_ESP_SPI_RESERVED, bpf_ktime_get_ns());
+        emit_drop_lazy(ctx, IPPROTO_ESP, sc->family, sc->saddr, sc->daddr,
+                       0, 0, CNT_ESP_SPI_RESERVED);
         return XDP_DROP;
     }
 

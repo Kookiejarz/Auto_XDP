@@ -30,8 +30,8 @@ static __always_inline int drop_bogon_source(
     struct xdp_md *ctx, const struct flow_key *key, __u8 l4proto)
 {
     count(CNT_BOGON_DROP);
-    emit_drop(ctx, l4proto, key->family, key->saddr, key->daddr,
-              key->sport, key->dport, (__u8)CNT_BOGON_DROP, bpf_ktime_get_ns());
+    emit_drop_lazy(ctx, l4proto, key->family, key->saddr, key->daddr,
+                   key->sport, key->dport, (__u8)CNT_BOGON_DROP);
     return XDP_DROP;
 }
 
@@ -52,7 +52,6 @@ static __always_inline int check_tcp_policy(
     __u32 bogon_source)
 {
     struct tcp_endpoint_policy endpoint_policy = {};
-    __u8 reason = CNT_PORT_NOT_AUTHORIZED;
     enum linux_ct_class ct_class = linux_ct_classify(ctx, key, IPPROTO_TCP);
 
     if (ct_class == LINUX_CT_REPLY) {
@@ -62,13 +61,21 @@ static __always_inline int check_tcp_policy(
     if (bogon_source && !flow_source_trusted(key))
         return drop_bogon_source(ctx, key, IPPROTO_TCP);
 
-    __u64 now = bpf_ktime_get_ns();
-    struct xdp_runtime_cfg *cfg = runtime_cfg();
     if (!endpoint_scope_allowed(ctx, key->family, IPPROTO_TCP, key->daddr, dest_port) ||
-        !tcp_endpoint_policy_lookup(ctx, dest_port, &endpoint_policy))
-        goto drop;
+        !tcp_endpoint_policy_lookup(ctx, dest_port, &endpoint_policy)) {
+        count(CNT_PORT_NOT_AUTHORIZED);
+        count(CNT_TCP_DROP);
+        emit_drop_lazy(ctx, IPPROTO_TCP, key->family, key->saddr, key->daddr,
+                       key->sport, key->dport, CNT_PORT_NOT_AUTHORIZED);
+        return XDP_DROP;
+    }
 
+    /* Ordinary established traffic needs neither a timestamp nor SYN config. */
+    __u8 reason;
+    __u64 now;
     if ((tcp_flags & TCP_FLAG_SYN) && !(tcp_flags & TCP_FLAG_ACK)) {
+        now = bpf_ktime_get_ns();
+        struct xdp_runtime_cfg *cfg = runtime_cfg();
         bool bypass_rate = flow_source_trusted(key) ||
                            tcp_acl_allowed(key, dest_port);
         if (!bypass_rate && abuseipdb_active() && key->family == CT_FAMILY_IPV4 &&
@@ -108,7 +115,7 @@ static __always_inline int check_tcp_policy(
      * Linux answered itself must pass. A cookie answer on a reused tuple with a
      * stale ORIGINAL entry also skips it; the TC handoff validates that cookie. */
     if (pure_ack && ct_class != LINUX_CT_ORIGINAL &&
-        syncookie_ack_enabled(dest_port, now))
+        syncookie_ack_enabled(dest_port, bpf_ktime_get_ns()))
         try_dispatch_syncookie(ctx, key, l3_off, inner_off);
 
     if (endpoint_policy.profile_id)
@@ -143,9 +150,8 @@ static __always_inline int check_tcp_ipv4(
         count(CNT_TCP_DROP);
         __u32 s[4] = { (__u32)ip->saddr, 0, 0, 0 };
         __u32 d[4] = { (__u32)ip->daddr, 0, 0, 0 };
-        __u64 _now = bpf_ktime_get_ns();
-        emit_drop(ctx, IPPROTO_TCP, CT_FAMILY_IPV4, s, d,
-                  tcp->source, tcp->dest, malform, _now);
+        emit_drop_lazy(ctx, IPPROTO_TCP, CT_FAMILY_IPV4, s, d,
+                       tcp->source, tcp->dest, malform);
         return XDP_DROP;
     }
 
@@ -182,9 +188,8 @@ static __always_inline int check_tcp_ipv6(
         __u32 s[4], d[4];
         __builtin_memcpy(s, &ipv6->saddr, 16);
         __builtin_memcpy(d, &ipv6->daddr, 16);
-        __u64 _now = bpf_ktime_get_ns();
-        emit_drop(ctx, IPPROTO_TCP, CT_FAMILY_IPV6, s, d,
-                  tcp->source, tcp->dest, malform, _now);
+        emit_drop_lazy(ctx, IPPROTO_TCP, CT_FAMILY_IPV6, s, d,
+                       tcp->source, tcp->dest, malform);
         return XDP_DROP;
     }
 
@@ -221,8 +226,8 @@ static __always_inline int check_udp_ipv4(
         count(CNT_UDP_DROP);
         __u32 s[4] = { (__u32)ip->saddr, 0, 0, 0 };
         __u32 d[4] = { (__u32)ip->daddr, 0, 0, 0 };
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV4, s, d,
-                  udp->source, udp->dest, malform, bpf_ktime_get_ns());
+        emit_drop_lazy(ctx, IPPROTO_UDP, CT_FAMILY_IPV4, s, d,
+                       udp->source, udp->dest, malform);
         return XDP_DROP;
     }
 
@@ -361,8 +366,8 @@ static __always_inline int check_udp_ipv6(
         __u32 s[4], d[4];
         __builtin_memcpy(s, &ipv6->saddr, 16);
         __builtin_memcpy(d, &ipv6->daddr, 16);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV6, s, d,
-                  udp->source, udp->dest, malform, bpf_ktime_get_ns());
+        emit_drop_lazy(ctx, IPPROTO_UDP, CT_FAMILY_IPV6, s, d,
+                       udp->source, udp->dest, malform);
         return XDP_DROP;
     }
 
@@ -475,21 +480,47 @@ static __always_inline int check_udp_ipv6(
     return XDP_PASS;
 }
 
-// ICMP token-bucket rate limiter: returns XDP_PASS or XDP_DROP.
-// Tokens refill at (1e9/cfg->icmp_ns_per_token) per second up to cfg->icmp_token_max.
-static __always_inline int icmp_rate_limit(void)
+/* ICMP token-bucket rate limiter: returns XDP_PASS or XDP_DROP for a packet
+ * stamped `now`. Tokens refill at (1e9/cfg->icmp_ns_per_token) per second up to
+ * cfg->icmp_token_max.
+ *
+ * A flood finds the bucket empty almost every time, and the lock would then
+ * serialise all CPUs just to say "drop". A CPU that sees the bucket empty
+ * under the lock therefore records the earliest time a token can exist and
+ * the bucket's refill stamp, and drops later packets on its own while both
+ * still hold. That is the verdict the locked path would give:
+ *  - last_refill_ns changes whenever tokens are added (refill or first use),
+ *    and only then. While it equals the recorded stamp the bucket is exactly
+ *    as this CPU left it: empty, with the same refill clock. Another CPU's
+ *    refill, a reset bucket, or a slot left over from another bucket all
+ *    change the stamp and send the packet back to the lock.
+ *  - An empty bucket gains its next token at last_refill_ns + ns_per_token, so
+ *    before that time the locked path computes zero new tokens and drops. This
+ *    CPU's clock is not behind the stamp either: it was already at or past it
+ *    when it found the bucket empty.
+ *  - ns_per_token is the one input not re-read here. A lower value (a higher
+ *    configured rate) would let the locked path pass earlier, so the deadline
+ *    is capped ICMP_DENY_RECHECK_NS ahead: a new rate applies within 100 ms.
+ * A missing slot only disables the shortcut; a missing bucket still passes. */
+#define ICMP_DENY_RECHECK_NS (100ULL * 1000000ULL)
+
+static __always_inline int icmp_rate_limit(__u64 now)
 {
     __u32 key = 0;
     struct icmp_token_bucket *tb = bpf_map_lookup_elem(&icmp_tb, &key);
     if (!tb)
         return XDP_PASS; // fail-open: never block because of a map miss
 
-    __u64 now = bpf_ktime_get_ns();
+    struct icmp_deny_state *deny = bpf_map_lookup_elem(&icmp_deny, &key);
+    if (deny && now < deny->until_ns && tb->last_refill_ns == deny->refill_ns)
+        return XDP_DROP;
+
     struct xdp_runtime_cfg *cfg = runtime_cfg();
     __u64 token_max = (cfg && cfg->icmp_token_max) ? cfg->icmp_token_max : 100ULL;
     __u64 ns_per_token = (cfg && cfg->icmp_ns_per_token)
                        ? cfg->icmp_ns_per_token
                        : NS_PER_SEC / 100ULL;
+    __u64 refill_ns;
     int ret;
 
     bpf_spin_lock(&tb->lock);
@@ -517,16 +548,25 @@ static __always_inline int icmp_rate_limit(void)
     } else {
         ret = XDP_DROP;
     }
+    refill_ns = tb->last_refill_ns;
 
     bpf_spin_unlock(&tb->lock);
+
+    if (ret == XDP_DROP && deny) {
+        __u64 until_ns = refill_ns + ns_per_token;
+        if (until_ns > now + ICMP_DENY_RECHECK_NS)
+            until_ns = now + ICMP_DENY_RECHECK_NS;
+        deny->until_ns = until_ns;
+        deny->refill_ns = refill_ns;
+    }
     return ret;
 }
 
 static __always_inline int _xdp_fw(struct xdp_md *ctx) {
     void *data_end = (void *)(long)ctx->data_end;
     void *data     = (void *)(long)ctx->data;
-    /* Successful ICMP/slot packets need no timestamp. TCP and UDP obtain
-     * their own only after the conntrack reply fast path. */
+    /* Slot packets and ICMP outside the rate limiter need no timestamp. TCP
+     * and UDP obtain their own only after the conntrack reply fast path. */
 
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
@@ -547,7 +587,7 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
         eth_proto == bpf_htons(ETH_P_8021AD)) {
         count(CNT_VLAN_DROP);
         { __u32 z[4]; __builtin_memset(z, 0, 16);
-          emit_drop(ctx, 0, 0, z, z, 0, 0, (__u8)CNT_VLAN_DROP, bpf_ktime_get_ns()); }
+          emit_drop_lazy(ctx, 0, 0, z, z, 0, 0, (__u8)CNT_VLAN_DROP); }
         return XDP_DROP;
     }
 
@@ -581,7 +621,7 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
             count(CNT_FRAG_DROP);
             { __u32 s[4] = { (__u32)ip->saddr, 0, 0, 0 };
               __u32 d[4] = { (__u32)ip->daddr, 0, 0, 0 };
-              emit_drop(ctx, ip->protocol, CT_FAMILY_IPV4, s, d, 0, 0, (__u8)CNT_FRAG_DROP, bpf_ktime_get_ns()); }
+              emit_drop_lazy(ctx, ip->protocol, CT_FAMILY_IPV4, s, d, 0, 0, (__u8)CNT_FRAG_DROP); }
             return XDP_DROP;
         }
 
@@ -616,7 +656,7 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
             count(CNT_BOGON_DROP);
             { __u32 s[4] = { (__u32)ip->saddr, 0, 0, 0 };
               __u32 d[4] = { (__u32)ip->daddr, 0, 0, 0 };
-              emit_drop(ctx, ip->protocol, CT_FAMILY_IPV4, s, d, 0, 0, (__u8)CNT_BOGON_DROP, bpf_ktime_get_ns()); }
+              emit_drop_lazy(ctx, ip->protocol, CT_FAMILY_IPV4, s, d, 0, 0, (__u8)CNT_BOGON_DROP); }
             return XDP_DROP;
         }
 
@@ -642,14 +682,15 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
                 return XDP_PASS;
             }
             // Echo request from untrusted source: token-bucket rate limit.
-            if (icmp_type == ICMP_ECHO &&
-                !is_trusted_v4(ip->saddr) &&
-                icmp_rate_limit() == XDP_DROP) {
-                count(CNT_ICMP_DROP);
-                { __u32 s[4] = { (__u32)ip->saddr, 0, 0, 0 };
-                  __u32 d[4] = { (__u32)ip->daddr, 0, 0, 0 };
-                  emit_drop(ctx, IPPROTO_ICMP, CT_FAMILY_IPV4, s, d, 0, 0, (__u8)CNT_ICMP_DROP, bpf_ktime_get_ns()); }
-                return XDP_DROP;
+            if (icmp_type == ICMP_ECHO && !is_trusted_v4(ip->saddr)) {
+                __u64 now = bpf_ktime_get_ns();
+                if (icmp_rate_limit(now) == XDP_DROP) {
+                    count(CNT_ICMP_DROP);
+                    { __u32 s[4] = { (__u32)ip->saddr, 0, 0, 0 };
+                      __u32 d[4] = { (__u32)ip->daddr, 0, 0, 0 };
+                      emit_drop(ctx, IPPROTO_ICMP, CT_FAMILY_IPV4, s, d, 0, 0, (__u8)CNT_ICMP_DROP, now); }
+                    return XDP_DROP;
+                }
             }
             count(CNT_IPV4_OTHER);
             return XDP_PASS;
@@ -669,7 +710,7 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
             count(CNT_TUNNEL_ENDPOINT_NOT_AUTHORIZED);
             { __u32 s[4] = { (__u32)ip->saddr, 0, 0, 0 };
               __u32 d[4] = { (__u32)ip->daddr, 0, 0, 0 };
-              emit_drop(ctx, IPPROTO_IPV6, CT_FAMILY_IPV4, s, d, 0, 0, (__u8)CNT_TUNNEL_ENDPOINT_NOT_AUTHORIZED, bpf_ktime_get_ns()); }
+              emit_drop_lazy(ctx, IPPROTO_IPV6, CT_FAMILY_IPV4, s, d, 0, 0, (__u8)CNT_TUNNEL_ENDPOINT_NOT_AUTHORIZED); }
             return XDP_DROP;
         }
         case IPPROTO_SCTP: {
@@ -713,7 +754,7 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
             { __u32 s[4], d[4];
               __builtin_memcpy(s, &ipv6->saddr, 16);
               __builtin_memcpy(d, &ipv6->daddr, 16);
-              emit_drop(ctx, 0, CT_FAMILY_IPV6, s, d, 0, 0, (__u8)CNT_FRAG_DROP, bpf_ktime_get_ns()); }
+              emit_drop_lazy(ctx, 0, CT_FAMILY_IPV6, s, d, 0, 0, (__u8)CNT_FRAG_DROP); }
             return XDP_DROP;
         }
         if (nexthdr == IPV6_EXTHDR_MALFORMED_SENTINEL)
@@ -759,7 +800,7 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
                 { __u32 s[4], d[4];
                   __builtin_memcpy(s, &ipv6->saddr, 16);
                   __builtin_memcpy(d, &ipv6->daddr, 16);
-                  emit_drop(ctx, nexthdr, CT_FAMILY_IPV6, s, d, 0, 0, (__u8)CNT_BOGON_DROP, bpf_ktime_get_ns()); }
+                  emit_drop_lazy(ctx, nexthdr, CT_FAMILY_IPV6, s, d, 0, 0, (__u8)CNT_BOGON_DROP); }
                 return XDP_DROP;
             }
         }
@@ -782,14 +823,16 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
                                         l3_off, inner_off, src, dst);
             }
             if (icmp6->icmp6_type == ICMPV6_ECHO_REQUEST &&
-                !is_trusted_v6(&ipv6->saddr) &&
-                icmp_rate_limit() == XDP_DROP) {
-                count(CNT_ICMP_DROP);
-                { __u32 s[4], d[4];
-                  __builtin_memcpy(s, &ipv6->saddr, 16);
-                  __builtin_memcpy(d, &ipv6->daddr, 16);
-                  emit_drop(ctx, IPPROTO_ICMPV6, CT_FAMILY_IPV6, s, d, 0, 0, (__u8)CNT_ICMP_DROP, bpf_ktime_get_ns()); }
-                return XDP_DROP;
+                !is_trusted_v6(&ipv6->saddr)) {
+                __u64 now = bpf_ktime_get_ns();
+                if (icmp_rate_limit(now) == XDP_DROP) {
+                    count(CNT_ICMP_DROP);
+                    { __u32 s[4], d[4];
+                      __builtin_memcpy(s, &ipv6->saddr, 16);
+                      __builtin_memcpy(d, &ipv6->daddr, 16);
+                      emit_drop(ctx, IPPROTO_ICMPV6, CT_FAMILY_IPV6, s, d, 0, 0, (__u8)CNT_ICMP_DROP, now); }
+                    return XDP_DROP;
+                }
             }
             count(CNT_IPV6_OTHER);
             return XDP_PASS;
