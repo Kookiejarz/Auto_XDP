@@ -14,7 +14,7 @@ source "$REPO_ROOT/tests/bash/testlib.sh"
 
 FIXTURES="$REPO_ROOT/tests/bash/fixtures/xdp_map_abi"
 
-# The oracle: the check as it was before it read a listing, renamed only.
+# The oracle uses the original per-pin queries.
 
 oracle_map_value_size_ok() {
     local _path="$1" _want="$2" _got=""
@@ -61,11 +61,14 @@ oracle_xdp_map_abi_ready() {
 }
 
 oracle_xdp_maps_ready() {
-    local map_name=""
+    local map_name="" missing=0
+    # Drain the name list even if a pin is missing. Returning mid-stream
+    # can give the producer a broken pipe and pollute the warnings.
     while IFS= read -r map_name; do
         [[ -n "$map_name" ]] || continue
-        [[ -e "${BPF_PIN_DIR}/${map_name}" ]] || return 1
+        [[ -e "${BPF_PIN_DIR}/${map_name}" ]] || missing=1
     done < <(xdp_required_map_names)
+    (( missing == 0 )) || return 1
 
     for map_name in tcp_whitelist tcp_zone_whitelist profile_ctx_map; do
         oracle_map_value_size_ok "${BPF_PIN_DIR}/${map_name}" 24 || {
@@ -273,6 +276,30 @@ test_ready_generation_is_checked_with_one_bpftool_process() (
 
     _assert_same_outcome "ready generation" 0 || return 1
     assert_eq "$(<"$BPFTOOL_CALLS")" "-f map show" "bpftool invocations of one check"
+)
+
+test_missing_pin_finishes_manifest_without_pipe_errors() (
+    source "$REPO_ROOT/runtime/auto_xdp_runtime_common.sh"
+    use_test_install_paths
+    set +e
+    local tmpdir check
+    _start_world
+    # Force a write larger than the pipe buffer after the first missing
+    # pin. A runner that ignores SIGPIPE reports a diagnostic on stderr.
+    xdp_required_map_names() {
+        trap '' PIPE
+        printf 'missing\n'
+        printf '%131072s\n' x
+    }
+    : > "$BPFTOOL_CALLS"
+    for check in oracle_xdp_maps_ready xdp_maps_ready; do
+        assert_eq "$(_outcome "$check")" "1" "$check should reject a missing pin quietly" || return 1
+    done
+    xdp_required_map_names() { printf 'prog\n'; return 1; }
+    assert_eq "$(_outcome xdp_maps_ready)" "1" "partial manifest" || return 1
+    xdp_required_map_names() { return 0; }
+    assert_eq "$(_outcome xdp_maps_ready)" "1" "empty manifest" || return 1
+    assert_eq "$(<"$BPFTOOL_CALLS")" "" "no bpftool for a missing pin"
 )
 
 test_listing_decisions_match_the_per_map_oracle() (

@@ -619,14 +619,18 @@ _xdp_map_abi_ready() {
 }
 
 xdp_maps_ready() {
-    local map_name=""
+    local map_name="" required_names=""
     # The descriptions are those of this call: the next one may be about
     # another generation, or about maps that were replaced in between.
     local -A _AUTO_XDP_MAP_DESCRIPTIONS=()
+    # Finish reading the small manifest before the first missing pin can
+    # return early and close a process-substitution pipe under its writer.
+    required_names=$(xdp_required_map_names) || return 1
+    [[ -n "$required_names" ]] || return 1
     while IFS= read -r map_name; do
         [[ -n "$map_name" ]] || continue
         [[ -e "${BPF_PIN_DIR}/${map_name}" ]] || return 1
-    done < <(xdp_required_map_names)
+    done <<< "$required_names"
     _xdp_map_descriptions_load
 
     # Value-size guard: catches pinned maps from an older build before the
@@ -684,8 +688,10 @@ xdp_required_map_names() {
         while IFS= read -r line || [[ -n "$line" ]]; do
             line=${line%%#*}
             line=${line%$'\r'}
-            [[ -n "$line" ]] && printf '%s\n' "$line"
-        done < "$maps_file"
+            if [[ -n "$line" ]]; then
+                printf '%s\n' "$line" || return 1
+            fi
+        done < "$maps_file" || return 1
         return 0
     fi
 
