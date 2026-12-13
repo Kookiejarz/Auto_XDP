@@ -9,6 +9,7 @@ Protocol: line-delimited JSON.
   Live:       {"type":"event",...}
   Health:     {"type":"telemetry_status","packet_state":..., ...} (once per second)
               packet_state is ready, waiting, inactive, or error.
+  A client may send P to receive only coalesced {"type":"port_change"} hints.
 """
 from __future__ import annotations
 
@@ -38,6 +39,7 @@ import uuid
 from auto_xdp.bpf.syscall import obj_get
 from auto_xdp.config import load_toml_config
 from auto_xdp.discovery.sock_state import SOCK_STATE_EVENT_SIZE, SockStateReader
+from auto_xdp.telemetry.relay_client import PORT_CHANGES_ONLY
 from auto_xdp.telemetry.events import (
     PACKET_EVENT_SIZES,
     PACKET_EVENT_V1_SIZE,
@@ -338,6 +340,9 @@ class RelayServer:
         self._history: collections.deque[dict] = collections.deque(maxlen=max_events)
         self._max_history_send = max_history_send
         self._clients: dict[int, socket.socket] = {}   # fd → socket
+        self._port_clients: set[int] = set()
+        self._port_pending = threading.Event()
+        self._wake_pending = threading.Event()
         self._server: socket.socket | None = None
         self._wakeup_reader: socket.socket | None = None
         self._wakeup_writer: socket.socket | None = None
@@ -399,6 +404,20 @@ class RelayServer:
             log.warning("Rejected unauthorized relay client")
             conn.close()
             return
+        # A subscription already waiting on the socket can skip replay.
+        # A request racing accept() is handled in the live read loop.
+        try:
+            request = conn.recv(1, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            request = None
+        except OSError:
+            conn.close()
+            return
+        if request == PORT_CHANGES_ONLY:
+            conn.setblocking(False)
+            self._clients[conn.fileno()] = conn
+            self._subscribe_ports(conn.fileno())
+            return
         # The initial history can exceed the Unix socket send buffer.  Give
         # sendall() a bounded blocking window, then switch live fan-out back
         # to non-blocking mode.
@@ -436,6 +455,7 @@ class RelayServer:
         return message
 
     def _drop_client(self, fd: int) -> None:
+        self._port_clients.discard(fd)
         conn = self._clients.pop(fd, None)
         if conn:
             self._client_disconnects += 1
@@ -445,13 +465,22 @@ class RelayServer:
                 pass
             log.debug("client disconnected fd=%d total=%d", fd, len(self._clients))
 
+    def _subscribe_ports(self, fd: int) -> None:
+        if fd not in self._port_clients:
+            self._port_clients.add(fd)
+            # Cover changes between the client's connect and this switch.
+            if not self._send_line(self._clients[fd], {"type": "port_change"}):
+                self._drop_client(fd)
+
     def _broadcast(self, event: dict) -> None:
-        if not self._clients:
+        if len(self._clients) == len(self._port_clients):
             return
         msg = event if "type" in event else {"type": "event", **event}
         line = (json.dumps(msg, separators=(",", ":")) + "\n").encode()
         dead: list[int] = []
         for fd, conn in list(self._clients.items()):
+            if fd in self._port_clients:
+                continue
             try:
                 conn.sendall(line)
             except OSError:
@@ -467,14 +496,21 @@ class RelayServer:
         event.update(session_id=self._session_id, seq=self._seq)
         event.setdefault("seen_at", time.time())
         self._decoded_events += 1
+        port_change = event.get("type") == "port_change"
+        if port_change:
+            # The sample queue can overflow. Listener discovery must still
+            # run, and the ordinary stream must retain its sequence order.
+            self._port_pending.set()
         try:
             self._queue.put_nowait(event)
         except queue.Full:
-            if event.get("type") == "port_change":
+            if port_change:
                 self._port_events_dropped += 1
             else:
                 self._queue_dropped += 1
-        else:
+                return
+        if not self._wake_pending.is_set():
+            self._wake_pending.set()
             self._wake_broadcaster()
 
     def _wake_broadcaster(self) -> None:
@@ -504,6 +540,14 @@ class RelayServer:
 
     def _flush_batch(self) -> int:
         """Bound work so continuous input cannot starve health and new clients."""
+        # Re-arm before draining. A concurrent enqueue is either consumed
+        # now or leaves a wake for the next pass through select().
+        self._wake_pending.clear()
+        if self._port_pending.is_set():
+            self._port_pending.clear()
+            for fd in tuple(self._port_clients):
+                if not self._send_line(self._clients[fd], {"type": "port_change"}):
+                    self._drop_client(fd)
         sent = 0
         for _ in range(EVENT_BROADCAST_BATCH):
             try:
@@ -627,6 +671,8 @@ class RelayServer:
                                 data = b""
                             if not data:
                                 self._drop_client(rfd)
+                            elif data == PORT_CHANGES_ONLY:
+                                self._subscribe_ports(rfd)
 
                 self._flush_batch()
 
@@ -663,6 +709,7 @@ class RelayServer:
             except OSError:
                 pass
         self._clients.clear()
+        self._port_clients.clear()
         if self._server:
             try:
                 self._server.close()

@@ -13,6 +13,7 @@ import pytest
 import pkt_relay
 from auto_xdp.admin import cli as admin_cli
 from auto_xdp.admin import stats
+from auto_xdp.discovery import notifications
 from auto_xdp.telemetry.events import decode_event, describe_reason, reason_info
 
 
@@ -98,6 +99,91 @@ def test_relay_flush_is_bounded_and_history_retains_wire_identity(monkeypatch):
     assert server._queue.qsize() == 1
     assert [event["seq"] for event in server._history] == [1, 2]
     assert server._health_status()["retained_events"] == 2
+
+
+def test_only_first_enqueue_in_a_burst_wakes_and_drain_rearms(monkeypatch):
+    server = relay()
+    wake = Mock()
+    monkeypatch.setattr(server, "_wake_broadcaster", wake)
+    for _ in range(100):
+        server._enqueue({"verdict": "DROP"})
+    assert wake.call_count == 1
+    seen = []
+
+    def send(event):
+        seen.append(event["seq"])
+        if len(seen) == 1:
+            server._enqueue({"verdict": "PASS"})
+
+    monkeypatch.setattr(server, "_broadcast", send)
+    assert server._flush_batch() == 101
+    assert wake.call_count == 2
+    assert seen == list(range(1, 102))
+
+
+@pytest.mark.component
+def test_sync_client_skips_history_and_retains_hints_when_packet_queue_is_full(relay_path, monkeypatch):
+    server = pkt_relay.RelayServer(Mock(), sock_path=str(relay_path))
+    server._queue = queue.Queue(maxsize=1)
+    monkeypatch.setattr(pkt_relay, "_peer_is_authorized", lambda conn: True)
+    monkeypatch.setattr(server, "_history_message", Mock(side_effect=AssertionError("unexpected replay")))
+    server._open_server()
+    client = notifications._open_relay_client(str(relay_path))
+    assert client is not None
+    try:
+        server._accept_client()
+        assert notifications._drain_relay_lines(client)
+        server._enqueue({"verdict": "DROP"})
+        server._flush_batch()
+        server._broadcast(server._health_status())
+        with pytest.raises(BlockingIOError):
+            client.recv(4096)
+        server._enqueue({"verdict": "PASS"})
+        for port in (80, 443):
+            server._enqueue({"type": "port_change", "port": port})
+        assert server._flush_batch() == 1
+        assert json.loads(client.recv(4096)) == {"type": "port_change"}
+        assert server._health_status()["port_events_dropped"] == 2
+        assert [e["seq"] for e in server._history] == [1, 2]
+        fd, = server._port_clients
+        server._drop_client(fd)
+        assert not server._port_clients
+    finally:
+        client.close()
+        server._cleanup()
+
+
+@pytest.mark.component
+def test_subscription_after_replay_switches_to_port_notices(relay_path, monkeypatch):
+    server = pkt_relay.RelayServer(Mock(), sock_path=str(relay_path))
+    monkeypatch.setattr(pkt_relay, "_peer_is_authorized", lambda conn: True)
+    ready = threading.Event()
+    stopped = threading.Event()
+    def wait_for_stop():
+        ready.set()
+        stopped.wait(5)
+
+    monkeypatch.setattr(server, "_reader_loop", wait_for_stop)
+    worker = threading.Thread(target=server.run, daemon=True)
+    worker.start()
+    try:
+        assert ready.wait(3)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(3)
+            client.connect(str(relay_path))
+            with client.makefile("rb") as stream:
+                assert json.loads(stream.readline())["type"] == "history"
+                assert json.loads(stream.readline())["type"] == "telemetry_status"
+                client.sendall(pkt_relay.PORT_CHANGES_ONLY)
+                assert json.loads(stream.readline()) == {"type": "port_change"}
+                server._enqueue({"verdict": "PASS"})
+                server._enqueue({"type": "port_change", "port": 443})
+                assert json.loads(stream.readline()) == {"type": "port_change"}
+    finally:
+        stopped.set()
+        server.stop()
+        worker.join(3)
+    assert not worker.is_alive()
 
 
 @pytest.mark.component

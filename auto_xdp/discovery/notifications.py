@@ -11,7 +11,7 @@ import threading
 import time
 
 from auto_xdp.discovery.proc_events import open_proc_connector
-from auto_xdp.telemetry.relay_client import MAX_MESSAGE_BYTES, MAX_READS_PER_POLL
+from auto_xdp.telemetry.relay_client import MAX_MESSAGE_BYTES, MAX_READS_PER_POLL, PORT_CHANGES_ONLY
 
 log = logging.getLogger(__name__)
 EVENT_SOURCE_RETRY_INTERVAL_SECONDS = 5.0
@@ -23,6 +23,9 @@ def _open_relay_client(sock_path: str) -> socket.socket | None:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.setblocking(False)
         sock.connect(sock_path)
+        # A legacy relay continues sending the full stream. Reconciliation
+        # needs only the fact that listeners may have changed.
+        sock.sendall(PORT_CHANGES_ONLY)
     except BlockingIOError:
         pass
     except OSError:
@@ -50,6 +53,10 @@ def _drain_relay_lines(sock: socket.socket, pending: bytearray | None = None) ->
         while (line_end := pending.find(b"\n")) >= 0:
             raw_line = bytes(pending[:line_end])
             del pending[:line_end + 1]
+            # Skip packet samples and history on legacy connections. Escaped
+            # JSON might still decode to a port change.
+            if found or (b"port_change" not in raw_line and b"\\" not in raw_line):
+                continue
             try:
                 message = json.loads(raw_line)
             except (ValueError, UnicodeDecodeError, RecursionError):

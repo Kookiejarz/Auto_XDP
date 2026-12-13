@@ -206,13 +206,17 @@ class TestRelaySecurity(unittest.TestCase):
         server = self._relay("/tmp")
         conn = mock.MagicMock()
         conn.fileno.return_value = 7
+        conn.recv.side_effect = BlockingIOError()
         server._server = mock.MagicMock()
         server._server.accept.return_value = (conn, None)
 
         with mock.patch.object(relay_mod, "_peer_is_authorized", return_value=True):
             server._accept_client()
 
-        self.assertEqual(conn.method_calls[0], mock.call.settimeout(1.0))
+        self.assertEqual(conn.method_calls[:2], [
+            mock.call.recv(1, socket.MSG_DONTWAIT), mock.call.settimeout(1.0),
+        ])
+        self.assertEqual(json.loads(conn.sendall.call_args_list[0].args[0])["type"], "history")
         self.assertEqual(conn.method_calls[-2], mock.call.setblocking(False))
         self.assertIs(server._clients[7], conn)
 

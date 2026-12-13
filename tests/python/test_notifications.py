@@ -40,9 +40,11 @@ def test_explicit_wake_is_retained_without_event_sources(monkeypatch, when):
         receiver.wake()
     else:
         original_wait = receiver._condition.wait
+        wakes = iter([receiver.wake])
         def register(timeout):
             # The condition predicate was checked, but no waiter exists yet.
-            receiver.wake()
+            # Only the first wait is woken: the one below must find nothing.
+            next(wakes, lambda: None)()
             return original_wait(timeout)
         monkeypatch.setattr(receiver._condition, "wait", register)
     receiver.start()
@@ -63,6 +65,26 @@ def test_busy_relay_yields_and_ignores_malformed_messages():
     assert events._drain_relay_lines(sock, pending)
     assert 0 < sock.recv.call_count < 32
     assert pending == bytearray()
+
+
+def test_legacy_stream_skips_samples_and_distinguishes_history_from_live_hints(monkeypatch):
+    sock = mock.Mock()
+    loads = mock.Mock(wraps=events.json.loads)
+    monkeypatch.setattr(events.json, "loads", loads)
+    pending = bytearray()
+    sock.recv.side_effect = [
+        b'{"type":"event","verdict":"PASS"}\n' * 128
+        + b'{"type":"history","events":[{"type":"port_change"}]}\n'
+        + b'{"type":"port_',
+        BlockingIOError(),
+        b'\\u0063hange"}\n' + PORT_CHANGE,
+        BlockingIOError(),
+    ]
+    assert not events._drain_relay_lines(sock, pending)
+    assert loads.call_count == 1
+    assert events._drain_relay_lines(sock, pending)
+    assert loads.call_count == 2
+    assert not pending
 
 
 def test_relay_rejects_unbounded_partial_lines(monkeypatch):

@@ -11,6 +11,8 @@ from typing import Any
 
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MAX_READS_PER_POLL = 8
+# Optional single-byte subscription. Older relays ignore client input.
+PORT_CHANGES_ONLY = b"P"
 
 
 class RelayClient:
