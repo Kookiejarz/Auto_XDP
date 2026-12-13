@@ -1,21 +1,27 @@
-"""Bounded, read-only host and interface sampling for the terminal dashboard."""
+"""Bounded, read-only interface sampling for the terminal dashboard."""
 from __future__ import annotations
 
+import math
+import threading
+import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-import socket
 
 
-@dataclass(frozen=True)
-class HostMetrics:
-    hostname: str = ""
-    cpu_percent: float | None = None
-    cores: tuple[tuple[str, float | None], ...] = ()
-    memory_used: int | None = None
-    memory_total: int | None = None
-    load: tuple[float, ...] = ()
-    uptime: float | None = None
+NETWORK_HISTORY_SAMPLES = 240
+MIN_GRAPH_INTERVAL = 0.1
+
+
+def graph_interval_seconds(value: str | float) -> float:
+    message = f"Graph interval must be a finite number of at least {MIN_GRAPH_INTERVAL:g} seconds"
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise ValueError(message) from None
+    if not math.isfinite(seconds) or seconds < MIN_GRAPH_INTERVAL:
+        raise ValueError(message)
+    return seconds
 
 
 @dataclass(frozen=True)
@@ -30,76 +36,20 @@ class NetworkMetrics:
     speed_mbps: int | None = None
     rx_history: tuple[float | None, ...] = ()
     tx_history: tuple[float | None, ...] = ()
+    interval: float = 2.0
 
 
-class ResourceSampler:
-    def __init__(self, proc_root: Path = Path("/proc"), net_root: Path = Path("/sys/class/net")) -> None:
-        self.proc_root = proc_root
+class NetworkSampler:
+    def __init__(self, net_root: Path = Path("/sys/class/net")) -> None:
         self.net_root = net_root
-        self.hostname = socket.gethostname()
-        self._cpu: dict[str, tuple[int, int]] = {}
         self._network: tuple[tuple[str, str], float, tuple[int, ...]] | None = None
-        self._rx: deque[float | None] = deque(maxlen=240)
-        self._tx: deque[float | None] = deque(maxlen=240)
+        self._rx: deque[float | None] = deque(maxlen=NETWORK_HISTORY_SAMPLES)
+        self._tx: deque[float | None] = deque(maxlen=NETWORK_HISTORY_SAMPLES)
 
     def _read(self, path: Path) -> str:
         return path.read_text(encoding="utf-8").strip()
 
-    def _host(self) -> HostMetrics:
-        cpu: dict[str, tuple[int, int]] = {}
-        percentages: dict[str, float | None] = {}
-        try:
-            for line in self._read(self.proc_root / "stat").splitlines():
-                fields = line.split()
-                if not fields or not (fields[0] == "cpu" or fields[0][3:].isdigit() and fields[0].startswith("cpu")):
-                    continue
-                ticks = [int(value) for value in fields[1:9]]
-                if len(ticks) < 4 or min(ticks) < 0:
-                    continue
-                total, idle = sum(ticks), ticks[3] + (ticks[4] if len(ticks) > 4 else 0)
-                name = fields[0]
-                cpu[name] = (total, idle)
-                previous = self._cpu.get(name)
-                percent = None
-                if previous is not None:
-                    delta, idle_delta = total - previous[0], idle - previous[1]
-                    if delta > 0 and 0 <= idle_delta <= delta:
-                        percent = 100.0 * (delta - idle_delta) / delta
-                percentages[name] = percent
-        except (OSError, ValueError):
-            cpu = {}
-            percentages = {}
-        self._cpu = cpu
-
-        memory_used = memory_total = None
-        try:
-            memory = {}
-            for line in self._read(self.proc_root / "meminfo").splitlines():
-                key, value = line.split(":", 1)
-                memory[key] = int(value.split()[0]) * 1024
-            total = memory.get("MemTotal", 0)
-            available = memory.get("MemAvailable")
-            if total > 0 and available is not None and 0 <= available <= total:
-                memory_total, memory_used = total, total - available
-        except (OSError, ValueError, IndexError):
-            pass
-        load: tuple[float, ...] = ()
-        uptime = None
-        try:
-            load = tuple(float(value) for value in self._read(self.proc_root / "loadavg").split()[:3])
-        except (OSError, ValueError):
-            pass
-        try:
-            uptime = float(self._read(self.proc_root / "uptime").split()[0])
-        except (OSError, ValueError, IndexError):
-            pass
-        return HostMetrics(
-            self.hostname, percentages.get("cpu"),
-            tuple((name[3:], percent) for name, percent in percentages.items() if name != "cpu"),
-            memory_used, memory_total, load, uptime,
-        )
-
-    def _interface(self, iface: str, now: float) -> NetworkMetrics:
+    def sample(self, iface: str, now: float) -> NetworkMetrics:
         path = self.net_root / iface
         rates: tuple[float | None, ...] = (None,) * 4
         values: tuple[int, ...] | None = None
@@ -139,5 +89,53 @@ class ResourceSampler:
             rates[0], rates[1], rates[2], rates[3], speed, tuple(self._rx), tuple(self._tx),
         )
 
-    def sample(self, iface: str, now: float) -> tuple[HostMetrics, NetworkMetrics]:
-        return self._host(), self._interface(iface, now)
+
+class NetworkMonitor:
+    """Sample interface counters independently of the dashboard's inventory collector."""
+
+    def __init__(self, interval: float) -> None:
+        self._changed = threading.Condition()
+        self._latest = NetworkMetrics(interval=graph_interval_seconds(interval))
+        self._sampler = NetworkSampler()
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, name="auto-xdp-tui-network", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        with self._changed:
+            self._stopped = True
+            self._changed.notify()
+        self._thread.join(timeout=1.0)
+
+    def latest(self) -> NetworkMetrics:
+        with self._changed:
+            return self._latest
+
+    def configure(self, *, iface: str | None = None, interval: float | None = None) -> None:
+        with self._changed:
+            current = self._latest
+            iface = current.iface if iface is None else iface
+            interval = current.interval if interval is None else interval
+            if (iface, interval) != (current.iface, current.interval):
+                # Each horizontal step represents the same interval on the same interface.
+                self._latest = NetworkMetrics(iface=iface, interval=interval)
+                self._sampler = NetworkSampler()
+                self._changed.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._changed:
+                self._changed.wait_for(lambda: self._stopped or bool(self._latest.iface))
+                if self._stopped:
+                    return
+                sampler, current = self._sampler, self._latest
+            started = time.monotonic()
+            reading = sampler.sample(current.iface, started)
+            with self._changed:
+                if sampler is self._sampler:
+                    self._latest = replace(reading, interval=current.interval)
+                    remaining = current.interval - (time.monotonic() - started)
+                    self._changed.wait_for(lambda: self._stopped or sampler is not self._sampler,
+                                           timeout=min(remaining, threading.TIMEOUT_MAX / 2))

@@ -1,6 +1,7 @@
 """Kernel program inventory, available modules, and their handler view."""
 from __future__ import annotations
 
+import curses
 import json
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from typing import Any
 from auto_xdp import config as configuration
 from auto_xdp.admin import handler_catalog, module_runtime
 from auto_xdp.tui.layout import Column, table_columns, table_line
-from auto_xdp.tui.widgets import _add, _box, _color, _CP_GREEN, _CP_MUTED, _CP_YELLOW, _CP_SELECTED
+from auto_xdp.tui.widgets import _add, _box, _color, _CP_GREEN, _CP_MUTED, _CP_TEXT, _CP_YELLOW, selected_attr
 
 
 HANDLER_REFRESH_INTERVAL = 5.0
@@ -155,6 +156,12 @@ def _pin_key(pin: str) -> tuple[str, int] | None:
     return None
 
 
+def runtime_interfaces(context: handler_catalog.Context) -> list[str]:
+    from auto_xdp.admin.runtime import _load_env_file
+    env = _load_env_file(context.config.parent / "auto_xdp.env")
+    return env.get("IFACES", env.get("IFACE", context.iface)).split()
+
+
 def collect_handlers(bpf_pin_dir: str, config: dict[str, Any], cache: HandlerCache,
                      *, generation: str = "", now: float | None = None,
                      context: handler_catalog.Context | None = None) -> HandlerInventory:
@@ -220,11 +227,7 @@ def collect_handlers(bpf_pin_dir: str, config: dict[str, Any], cache: HandlerCac
         detail = f"pin refers to program {pinned_id}" if program_id and pinned_id and program_id != pinned_id else ""
         if kind == "SYNCOOKIE" and program_id:
             tc_id = pins.get("modules/syncookie/ingress")
-            interfaces = []
-            if context is not None:
-                from auto_xdp.admin.runtime import _load_env_file
-                env = _load_env_file(context.config.parent / "auto_xdp.env")
-                interfaces = env.get("IFACES", env.get("IFACE", context.iface)).split()
+            interfaces = runtime_interfaces(context) if context is not None else []
             if not tc_id:
                 state, detail = "incomplete", "TC ingress companion is missing"
             elif not interfaces:
@@ -306,6 +309,36 @@ def _include_catalog(inventory: HandlerInventory, context: handler_catalog.Conte
     inventory.status = inventory.status.replace("Kernel dispatch tables · read only", "Live dispatch + local module catalog")
 
 
+def module_row(inventory: HandlerInventory, module: handler_catalog.Module,
+               binding: tuple[str, int] | None = None) -> HandlerRow | None:
+    """The row this list shows for a module; of several, the one at the given (kind, key).
+
+    A module taken off that binding is on offer again, or is not listed there
+    at all: its rows at other targets do not speak for this one.
+    """
+    rows = [row for row in inventory.rows
+            if row.module is not None and (row.module.path == module.path or row.module.id == module.id)]
+    if binding is not None:
+        return next((row for row in rows if (row.kind, row.key) == binding),
+                    next((row for row in rows if row.kind == "AVAILABLE"), None))
+    return next((row for row in rows if not row.kind.startswith("TC_")), rows[0] if rows else None)
+
+
+# States that are normal for a row nobody has to look at.
+_QUIET_STATES = frozenset({"loaded", "available"})
+
+
+def state_color(row: HandlerRow) -> int:
+    """Green is serving traffic, yellow needs attention, plain text is merely on offer."""
+    warning = row.module.error or row.module.build_error if row.module else ""
+    return _CP_YELLOW if warning or row.state not in _QUIET_STATES else _CP_GREEN if row.state == "loaded" else _CP_TEXT
+
+
+def state_mark(row: HandlerRow) -> str:
+    """The same verdict for a terminal without colour, as the dashboard header marks health."""
+    return "●" if row.state == "loaded" else "▲" if state_color(row) == _CP_YELLOW else ""
+
+
 def handler_capacity(height: int) -> int:
     return max(0, (height - 5) // 2)
 
@@ -361,14 +394,18 @@ def draw_handlers(win: Any, inventory: HandlerInventory, scroll: int, cursor: in
         y = 3 + index * 2
         _, binding = handler_labels(row)
         warning = row.module.error or row.module.build_error if row.module else ""
-        color = _CP_GREEN if row.state == "loaded" and not warning else _CP_YELLOW
+        selected = scroll + index == cursor
+        color = state_color(row)
         if warning:
             _add(win, y, 1, "⚠", _color(_CP_YELLOW))
         _add(win, y, 2, table_line(columns, dict(binding=binding, state=row.state,
                                               id=str(row.program_id or "-"), name=row.name)),
-             _color(_CP_SELECTED if scroll + index == cursor else color))
+             (selected_attr() if selected else _color(color)) | (curses.A_BOLD if row.state == "loaded" else 0))
         details = (["Last build/check failed · Enter configure, e errors"] if row.module and row.module.build_error else [])
-        details += [f"config={row.source}" if row.source else "", f"pin={row.pin}" if row.pin else "", row.detail]
+        # File paths matter when acting on a row; elsewhere they only push the description off screen.
+        if selected or cursor < 0:
+            details += [f"config={row.source}" if row.source else "", f"pin={row.pin}" if row.pin else ""]
+        details.append(row.detail)
         _add(win, y + 1, 4, " · ".join(item for item in details if item) or "active dispatch entry; no ownership pin/config path", _color(_CP_MUTED))
     if not inventory.rows and visible:
         _add(win, 3, 2, "No loaded handlers, pinned candidates or configured slots.", _color(_CP_MUTED))

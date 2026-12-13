@@ -1,15 +1,16 @@
-"""Dashboard charts and host meters. Drawing uses snapshots only."""
+"""Dashboard chart and navigation. Drawing uses snapshots only."""
 from __future__ import annotations
 
 import curses
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Sequence
 
 from auto_xdp.admin.formatting import human_bytes
-from auto_xdp.tui.metrics import HostMetrics, NetworkMetrics
+from auto_xdp.tui.metrics import NETWORK_HISTORY_SAMPLES, NetworkMetrics
 from auto_xdp.tui.traffic import _events_suppressed
 from auto_xdp.tui.widgets import (
-    _add, _box, _color, _meter, _CP_BLUE, _CP_CYAN, _CP_GREEN,
-    _CP_MUTED, _CP_RED, _CP_YELLOW, _CP_SELECTED, _CP_GRAPH_RX, _CP_GRAPH_TX,
+    _add, _box, _clip, _color, _panel_footer, _CP_BLUE, _CP_BORDER, _CP_CYAN, _CP_GREEN,
+    _CP_MUTED, _CP_RED, _CP_YELLOW, graph_cell, selected_attr, _CP_GRAPH_RX, _CP_GRAPH_TX,
 )
 
 
@@ -32,97 +33,127 @@ def _bits(rate: float | None) -> str:
     return f"{bits:.0f} b/s"
 
 
-def _graph(win: Any, y: int, x: int, width: int, height: int,
-           history: tuple[float | None, ...], color: int) -> None:
-    if width <= 0 or height <= 0:
-        return
-    samples = history[-width:]
-    values = (None,) * (width - len(samples)) + samples
-    peak = max((value for value in samples if value is not None), default=0.0)
-    glyphs = " ▁▂▃▄▅▆▇█"
+SCROLL_STEPS = 4
+SCROLL_FRAME_MS = 60
+
+
+def _one_new_sample(old: tuple[float | None, ...], new: tuple[float | None, ...]) -> bool:
+    retained = len(new) - 1
+    return (retained > 0 and len(new) == min(len(old) + 1, NETWORK_HISTORY_SAMPLES)
+            and new[:-1] == old[-retained:])
+
+
+@dataclass
+class TrafficScroll:
+    current: NetworkMetrics | None = None
+    previous: NetworkMetrics | None = None
+    started: float = 0.0
+
+    def frame(self, network: NetworkMetrics | None, now: float) -> int:
+        """Animate a single appended reading. A reset, page change or missed sample jumps to live."""
+        if network is not self.current:
+            old = self.current
+            self.previous = None
+            # Fast sampling can deliver the next point before a full slide would finish.
+            if (old is not None and network is not None and old.iface == network.iface
+                    and old.interval == network.interval and network.interval >= SCROLL_STEPS * SCROLL_FRAME_MS / 1000
+                    and (old.rx_history != network.rx_history or old.tx_history != network.tx_history)
+                    and _one_new_sample(old.rx_history, network.rx_history)
+                    and _one_new_sample(old.tx_history, network.tx_history)
+                    and (network.rx_history[-1] is not None or network.tx_history[-1] is not None)):
+                self.previous = old
+            self.current = network
+            self.started = now
+        if self.previous is None:
+            return SCROLL_STEPS
+        step = min(SCROLL_STEPS, int((now - self.started) * 1000 / SCROLL_FRAME_MS))
+        if step == SCROLL_STEPS:
+            self.previous = None
+        return step
+
+
+def _dot_heights(history: tuple[float | None, ...], dots: int, height: int) -> tuple[list[int], float | None]:
+    window = min(NETWORK_HISTORY_SAMPLES, dots)
+    recent = history[-window:]
+    peak = max((value for value in recent if value is not None), default=None)
+    heights = [0] * (window - len(recent))
+    for value in recent:
+        # A measured zero draws one baseline dot; zero height means no reading.
+        levels = round(value / peak * height * 4) if value is not None and peak else 0
+        heights.append(max(1, levels) if value is not None else 0)
+    if dots > window:
+        # A fully populated history spans even an ultrawide terminal.
+        heights = [heights[i * window // dots] for i in range(dots)]
+    return heights, peak
+
+
+def _scroll_height(old: int, new: int, step: int) -> int:
+    # Each measured dot belongs to the nearest column while sliding. Paint its
+    # full height there so a one-dot spike survives on the intermediate frames.
+    nearest = old if step * 2 < SCROLL_STEPS else new
+    if not old or not new:
+        return nearest  # A missing sample moves as a gap.
+    edge = round((old * (SCROLL_STEPS - step) + new * step) / SCROLL_STEPS)
+    return max(nearest, edge)
+
+
+def _graph(win: Any, y: int, width: int, height: int, history: tuple[float | None, ...],
+           color: int, accent: int, *, downward: bool, previous: tuple[float | None, ...] = (),
+           step: int = SCROLL_STEPS) -> float | None:
+    """Draw two chronological samples per cell. The label always uses the measured peak."""
+    if width < 1 or height < 1:
+        return None
+    dots = width * 2
+    heights, peak = _dot_heights(history, dots, height)
+    if previous and step < SCROLL_STEPS:
+        old, _ = _dot_heights(previous, dots, height)
+        heights = [_scroll_height(a, b, step) for a, b in zip(old, heights)]
     for row in range(height):
-        floor = (height - row - 1) * 8
-        line = []
-        for value in values:
-            if value is None:
-                line.append(" ")
-            elif peak <= 0:
-                line.append("▁" if row == height - 1 else " ")
-            else:
-                level = max(0, min(8, round(value / peak * height * 8) - floor))
-                line.append(glyphs[level])
-        _add(win, y + row, x, "".join(line), _color(color))
+        distance = row if downward else height - 1 - row
+        floor = distance * 4
+        line = "".join(graph_cell(min(4, max(0, heights[i] - floor)), min(4, max(0, heights[i + 1] - floor)),
+                                  downward=downward) for i in range(0, dots, 2))
+        ink = accent if distance * 2 >= height - 1 else color
+        _add(win, y + row, 2, line, _color(ink))
+    return peak
 
 
-def _draw_network(win: Any, network: NetworkMetrics, snap: Any) -> None:
+def _draw_network(win: Any, network: NetworkMetrics, snap: Any, *,
+                  previous: NetworkMetrics | None = None, step: int = SCROLL_STEPS) -> None:
     h, w = win.getmaxyx()
+    # Between full frames this panel is repainted alone, over itself, and its
+    # labels change width with the reading.
+    win.erase()
     link = f" · {network.speed_mbps / 1000:g} Gb/s link" if network.speed_mbps else ""
     _box(win, f"Network / {network.iface or snap.iface}{link}", accent=_CP_CYAN)
-    interior = max(0, h - 3)
-    rx_height = max(0, (interior - 2) // 2)
-    tx_height = max(0, interior - 2 - rx_height)
-    tx_y = 2 + rx_height
-    _add(win, 1, 2, f"↓ RX  {_bits(network.rx_bytes_rate):>13}", _color(_CP_CYAN))
-    _add(win, tx_y, 2, f"↑ TX  {_bits(network.tx_bytes_rate):>13}", _color(_CP_BLUE))
-    if w >= 58:
-        _add(win, 1, 25, f"{_number(network.rx_packets_rate):>7} pps", _color(_CP_MUTED))
-        _add(win, tx_y, 25, f"{_number(network.tx_packets_rate):>7} pps", _color(_CP_MUTED))
-        rx_total = human_bytes(network.rx_bytes) if network.rx_bytes is not None else "--"
-        tx_total = human_bytes(network.tx_bytes) if network.tx_bytes is not None else "--"
-        _add(win, 1, max(40, w - 22), f"total {rx_total}", _color(_CP_MUTED))
-        _add(win, tx_y, max(40, w - 22), f"total {tx_total}", _color(_CP_MUTED))
-    _graph(win, 2, 2, w - 4, rx_height, network.rx_history, _CP_GRAPH_RX)
-    _graph(win, tx_y + 1, 2, w - 4, tx_height, network.tx_history, _CP_GRAPH_TX)
-    rate = snap.rates.get("XDP_TOTAL", (None, None))[0]
-    dropped = snap.rates.get("XDP_DROP_TOTAL", (None, None))[0]
-    if snap.backend == "xdp":
-        text = f" XDP {_number(rate)} pps · drop {_number(dropped)} pps "
-    else:
-        text = " interface counters · auto-scaled history "
-    _add(win, h - 1, 2, text, _color(_CP_MUTED))
-
-
-def _percent(value: float | None) -> str:
-    return "--" if value is None else f"{value:4.1f}%"
-
-
-def _usage_color(value: float | None) -> int:
-    return _CP_RED if value is not None and value >= 90 else _CP_YELLOW if value is not None and value >= 75 else _CP_GREEN
-
-
-def _draw_system(win: Any, host: HostMetrics) -> None:
-    h, w = win.getmaxyx()
-    _box(win, "Host resources", accent=_CP_BLUE)
-    _add(win, 1, 2, "CPU", _color(_CP_MUTED))
-    _meter(win, 1, 7, w - 17, host.cpu_percent, _usage_color(host.cpu_percent))
-    _add(win, 1, w - 9, _percent(host.cpu_percent), _color(_usage_color(host.cpu_percent)))
-    memory = (100 * host.memory_used / host.memory_total
-              if host.memory_used is not None and host.memory_total else None)
-    _add(win, 2, 2, "MEM", _color(_CP_MUTED))
-    _meter(win, 2, 7, w - 17, memory, _CP_BLUE)
-    _add(win, 2, w - 9, _percent(memory), _color(_CP_BLUE))
-    if h >= 6:
-        used = human_bytes(host.memory_used) if host.memory_used is not None else "--"
-        total = human_bytes(host.memory_total) if host.memory_total is not None else "--"
-        _add(win, 3, 2, f"Memory {used} / {total}", _color(_CP_MUTED))
-    if h >= 7:
-        load = " / ".join(f"{value:.2f}" for value in host.load) or "--"
-        _add(win, 4, 2, f"Load {load}", _color(_CP_MUTED))
-    if h >= 9 and host.cores:
-        columns = max(1, (w - 4) // 28)
-        column_width = max(1, (w - 4) // columns)
-        visible_rows = h - 7
-        for idx, (name, percent) in enumerate(host.cores[:visible_rows * columns]):
-            row, column = divmod(idx, columns)
-            x = 2 + column * column_width
-            _add(win, 6 + row, x, f"{name:>2}", _color(_CP_MUTED))
-            _meter(win, 6 + row, x + 4, column_width - 11, percent, _usage_color(percent))
-            _add(win, 6 + row, x + column_width - 6, _percent(percent), _color(_usage_color(percent)))
-    uptime = ""
-    if host.uptime is not None:
-        hours = int(host.uptime) // 3600
-        uptime = f" up {hours // 24}d {hours % 24:02}:{int(host.uptime) // 60 % 60:02} "
-    _add(win, h - 1, 2, uptime or " /proc · waiting for baseline ", _color(_CP_MUTED))
+    width = max(0, w - 4)
+    plot_rows = max(0, h - 5)
+    rx_h = (plot_rows + 1) // 2
+    axis_y = 2 + rx_h
+    rx_peak = _graph(win, 2, width, rx_h, network.rx_history, _CP_GRAPH_RX, _CP_CYAN, downward=False,
+                     previous=previous.rx_history if previous else (), step=step)
+    tx_peak = _graph(win, axis_y + 1, width, plot_rows - rx_h, network.tx_history,
+                     _CP_GRAPH_TX, _CP_BLUE, downward=True, previous=previous.tx_history if previous else (), step=step)
+    _add(win, axis_y, 2, "─" * width, _color(_CP_BORDER))
+    _add(win, axis_y, 2, "0 ", _color(_CP_MUTED))
+    _add(win, axis_y, w - 6, " now", _color(_CP_MUTED))
+    for y, label, rate, pps, total, peak, color in (
+        (1, "RX", network.rx_bytes_rate, network.rx_packets_rate, network.rx_bytes, rx_peak, _CP_CYAN),
+        (h - 2, "TX", network.tx_bytes_rate, network.tx_packets_rate, network.tx_bytes, tx_peak, _CP_BLUE),
+    ):
+        _add(win, y, 2, f"{label}  {_bits(rate):>13}", _color(color) | curses.A_BOLD)
+        if w >= 58:
+            _add(win, y, 23, f"{_number(pps):>7} pps", _color(_CP_MUTED))
+        if w >= 78:
+            size = human_bytes(total) if total is not None else "--"
+            _add(win, y, w - 20, f"total {size}", _color(_CP_MUTED))
+            _add(win, y, 38, _clip(f"peak {_bits(peak)}", w - 58), _color(_CP_MUTED))
+        else:
+            label_peak = f"peak {_bits(peak)}"
+            _add(win, y, w - 2 - len(label_peak), label_peak, _color(_CP_MUTED))
+    samples = min(max(len(network.rx_history), len(network.tx_history)), NETWORK_HISTORY_SAMPLES, width * 2)
+    note = f"g interval {network.interval:g}s · {samples} {'sample' if samples == 1 else 'samples'}"
+    _panel_footer(win, note, key="v", action="sources", attr=_color(_CP_MUTED))
 
 
 _PAGES = (
@@ -159,22 +190,66 @@ def _policy_badge(snap: Any) -> tuple[str, int]:
     return "Mode UNKNOWN | check config", _CP_RED
 
 
-def _draw_header(stdscr: Any, snap: Any, page: str, clock: str) -> None:
+def health_issues(snap: Any, relay: Any = None) -> list[str]:
+    """What an operator should look at, most serious first. Empty means nothing known is wrong.
+
+    The mode badge already says whether filtering is active; this covers what
+    it cannot: protection that failed to come up, and views that are blind.
+    """
+    issues: list[str] = []
+    if getattr(snap, "protection_error", ""):
+        issues.append(snap.protection_error)
+    for row in getattr(getattr(snap, "handlers", None), "rows", ()):
+        module = getattr(row, "module", None)
+        if module is not None and (module.error or module.build_error):
+            issues.append(f"module {row.name}: last build or check failed")
+    runtime = getattr(snap, "cookie_runtime", None)
+    if getattr(snap, "cookie_configured", None) and runtime is not None and not runtime[0]:
+        issues.append("SYN cookie configured but not active")
+    if getattr(snap, "audit_status", ""):
+        issues.append(snap.audit_status)
+    if _events_suppressed(snap):
+        issues.append("packet events off")
+    elif snap.backend == "xdp":
+        lost = snap.rates.get("EVENT_LOST", (None, None))[0]
+        if lost:
+            issues.append("packet events are being lost")
+        # Counters stay exact under a flood; the drop list is then a sample.
+        # Sampled allow events are normal on a busy server and not reported.
+        if snap.rates.get("EVENT_RATE_LIMITED", (None, None))[0]:
+            issues.append("packet events are rate-limited")
+        status = getattr(relay, "status", "relay: connected")
+        if status != "relay: connected":
+            issues.append("relay " + status.removeprefix("relay: "))
+    return issues
+
+
+def _draw_header(stdscr: Any, snap: Any, page: str, clock: str, issues: Sequence[str] | None = None) -> None:
     _, w = stdscr.getmaxyx()
     _add(stdscr, 0, 1, "AUTO XDP", _color(_CP_CYAN) | curses.A_BOLD)
     badge, badge_color = _policy_badge(snap)
     _add(stdscr, 0, 12, badge, _color(badge_color) | curses.A_BOLD)
-    identity = snap.host.hostname or snap.attach_target or snap.iface
-    suppressed = _events_suppressed(snap)
+    identity = snap.hostname or snap.attach_target or snap.iface
     identity_x = 14 + len(badge)
-    identity_right = w - 39 if suppressed else w - len(clock) - 4
-    _add(stdscr, 0, identity_x, identity[:max(0, identity_right - identity_x)], _color(_CP_MUTED))
-    if suppressed:
-        _add(stdscr, 0, max(24, w - 37), " EVENTS SUPPRESSED ", _color(_CP_RED))
+    right = w - len(clock) - 4
+    if issues is None:
+        issues = health_issues(snap)
+    # One place answers "is anything wrong?": the first issue and how many there are.
+    # "OK" is claimed only next to a green badge; a host that is not filtering
+    # (by design in audit mode, or by fault) is not described as fine.
+    health = (f"▲ {issues[0]}" + (f" (+{len(issues) - 1} more)" if len(issues) > 1 else "") if issues
+              else "● OK" if badge_color == _CP_GREEN else "")
+    health = _clip(health, max(0, right - identity_x) + 1)
+    health_x = right - len(health)
+    if health:
+        serious = bool(getattr(snap, "protection_error", ""))
+        color = _CP_GREEN if not issues else _CP_RED if serious else _CP_YELLOW
+        _add(stdscr, 0, health_x, health, _color(color) | (curses.A_BOLD if issues else 0))
+    _add(stdscr, 0, identity_x, identity[:max(0, health_x - 2 - identity_x)], _color(_CP_MUTED))
     _add(stdscr, 0, max(0, w - len(clock) - 2), clock, _color(_CP_MUTED))
     for x, text, target in page_tabs(w):
         active = target == page
-        _add(stdscr, 1, x, text, (_color(_CP_SELECTED) | curses.A_BOLD) if active else _color(_CP_MUTED))
+        _add(stdscr, 1, x, text, (selected_attr() | curses.A_BOLD) if active else _color(_CP_MUTED))
 
 
 def _draw_footer(stdscr: Any, snap: Any, error: str, focus: str, page: str, *,
@@ -182,7 +257,7 @@ def _draw_footer(stdscr: Any, snap: Any, error: str, focus: str, page: str, *,
     h, w = stdscr.getmaxyx()
     if copy_mode:
         text = " COPY MODE · screen paused · drag to select · F2 resume · q quit"
-        _add(stdscr, h - 1, 0, text.ljust(max(0, w - 1)), _color(_CP_SELECTED))
+        _add(stdscr, h - 1, 0, text.ljust(max(0, w - 1)), selected_attr())
         return
     if error:
         _add(stdscr, h - 1, 1, error, _color(_CP_RED) | curses.A_BOLD)

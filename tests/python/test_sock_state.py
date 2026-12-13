@@ -351,9 +351,24 @@ class TestSnapshotWorkerWakeup(unittest.TestCase):
         worker._stop = threading.Event()
         worker._wakeup = threading.Event()
         worker._thread = mock.MagicMock()
+        # The worker also owns the interface sampler behind the traffic graph.
+        worker.network = mock.MagicMock()
         worker.stop()
         self.assertTrue(worker._wakeup.is_set())
         self.assertTrue(worker._stop.is_set())
+        worker.network.stop.assert_called_once_with()
+        worker._thread.join.assert_called_once()
+
+    def test_a_real_worker_stops_both_of_its_threads(self):
+        args = mock.Mock(interval=30, graph_interval=None, iface="lo")
+        with mock.patch.object(tui_mod, "_collect_snapshot", side_effect=RuntimeError("no kernel here")):
+            worker = tui_mod.SnapshotWorker(args)
+            worker.start()
+            try:
+                self.assertTrue(worker._thread.is_alive() and worker.network._thread.is_alive())
+            finally:
+                worker.stop()
+        self.assertFalse(worker._thread.is_alive() or worker.network._thread.is_alive())
 
 
 if __name__ == "__main__":

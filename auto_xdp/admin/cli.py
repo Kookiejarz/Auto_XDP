@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import ipaddress
 import json
 import os
 import re
 import socket
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -799,6 +799,56 @@ def _cmd_explain(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_ingress(args: argparse.Namespace) -> int:
+    """Exit 0 only when traffic for PROTOCOL/PORT addressed to a local address is admitted.
+
+    `explain` lists a wildcard listener once per zone, so a listener granted in
+    the zone it is actually reached through still shows BLOCK for every other
+    zone. A lock-out check has to look at the zone of the address in use.
+    """
+    protocol, _, raw_port = args.endpoint.lower().partition("/")
+    if protocol not in {"tcp", "udp", "sctp"} or not (raw_port.isascii() and raw_port.isdigit()) \
+            or not 1 <= int(raw_port) <= 65535:
+        raise ValueError("endpoint must be PROTOCOL/PORT, for example tcp/22")
+    port = int(raw_port)
+    try:
+        address = ipaddress.ip_address(args.address.split("%", 1)[0])
+    except ValueError:
+        raise ValueError(f"invalid local address: {args.address}") from None
+    try:
+        snapshot = cfg.parse_toml_config(config_file.load_toml(Path(args.config)))
+        observed = discovery.get_listening_ports(config=snapshot)
+        desired = policy.resolve_desired_state(observed, config=snapshot)
+    except (OSError, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    zone = discovery._endpoint_zone(str(address), config=snapshot)
+    if zone not in snapshot.ZONES:
+        # Whatever no zone claims by interface or CIDR arrives as public.
+        zone = "public"
+
+    def covers(endpoint: Any) -> bool:
+        if endpoint.bind_scope == "wildcard":
+            return bool(endpoint.ingress_zone == zone)
+        try:
+            return ipaddress.ip_address(endpoint.host_address.split("%", 1)[0]) == address
+        except ValueError:
+            return False
+
+    target = f"{protocol}/{port} at {address} ({zone} zone)"
+    decisions = [
+        item for item in desired.exposure_decisions
+        if item.endpoint.protocol == protocol and item.endpoint.host_port == port and covers(item.endpoint)
+    ]
+    if not decisions:
+        print(f"{target}: no live runtime endpoint", file=sys.stderr)
+        return 1
+    blocked = [item for item in decisions if item.action != "allow"]
+    for item in blocked:
+        print(f"{target}: {_endpoint_text(item.endpoint)} is blocked ({item.reason})", file=sys.stderr)
+    return 1 if blocked else 0
+
+
 def _cmd_exclude_list(args: argparse.Namespace) -> int:
     _, data = config_file.load_config(args.config)
     discovery = data.get("discovery", {})
@@ -1276,6 +1326,8 @@ def _cmd_tui(args: argparse.Namespace) -> int:
 
     try:
         return run_tui(args)
+    except KeyboardInterrupt:
+        return 130
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -1552,6 +1604,11 @@ def build_parser() -> argparse.ArgumentParser:
     explain_cmd.add_argument("endpoint", help="runtime endpoint, for example tcp/443")
     explain_cmd.set_defaults(func=_cmd_explain)
 
+    check_ingress = subparsers.add_parser("check-ingress")
+    check_ingress.add_argument("endpoint", help="runtime endpoint, for example tcp/22")
+    check_ingress.add_argument("address", help="local address the traffic is addressed to")
+    check_ingress.set_defaults(func=_cmd_check_ingress)
+
     stats_cmd = subparsers.add_parser("stats")
     stats_cmd.add_argument("--watch", action="store_true")
     stats_cmd.add_argument("--rates", action="store_true")
@@ -1563,6 +1620,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     tui_cmd = subparsers.add_parser("tui")
     tui_cmd.add_argument("--interval", type=float, default=2.0)
+    tui_cmd.add_argument("--graph-interval", type=float, metavar="SEC",
+                         help="RX/TX sample interval in seconds (minimum 0.1, defaults to --interval)")
     tui_cmd.add_argument("--socket")
     tui_cmd.add_argument("--max-events", dest="tui_max_events", type=int)
     tui_cmd.add_argument("--interface", dest="iface", default=argparse.SUPPRESS)

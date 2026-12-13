@@ -1,4 +1,5 @@
 import curses
+from dataclasses import replace
 from types import SimpleNamespace
 import unicodedata
 from unittest import mock
@@ -9,23 +10,39 @@ from auto_xdp.telemetry.relay_client import RelayClient
 from auto_xdp.tui.app import (
     MapUsage, TuiSnapshot, _draw, _draw_maps, _draw_ports, _initial_tui_page, _make_win_set,
 )
-from auto_xdp.tui.metrics import HostMetrics, NetworkMetrics, ResourceSampler
+from auto_xdp.tui.metrics import NetworkMetrics, NetworkSampler
 from auto_xdp.tui.traffic import _draw_events, _event_bottom_top, _resize_event_top
-from auto_xdp.tui.traffic import _event_capacity, _events_suppressed
+from auto_xdp.tui.traffic import _event_capacity, _event_columns, _events_suppressed
 from auto_xdp.tui.mouse import _mouse_action, _port_window_start, _enable_mouse, _disable_mouse
 from auto_xdp.tui.services import EventServices
 from auto_xdp.tui.dashboard import page_tabs
 from auto_xdp.tui.handlers import HandlerInventory, HandlerRow, draw_handlers
 
 
+@pytest.fixture(autouse=True)
+def no_loaded_programs(monkeypatch):
+    # The handler list must not come from the programs this machine has loaded.
+    monkeypatch.setattr("auto_xdp.tui.handlers._query", lambda *args: [])
+
+
+def _cell_width(char):
+    return 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+
+
 class Canvas:
-    """A strict terminal grid: unlike curses, clipping errors fail the test."""
+    """A strict terminal grid: unlike curses, clipping errors fail the test.
+
+    `calls` lists what was written since the window was erased. `cells` is what
+    the terminal would then show: a cell keeps its character until another is
+    written over it, or its window is erased.
+    """
     def __init__(self, h, w, *, root=None, y=0, x=0):
         self.h, self.w, self.y, self.x = h, w, y, x
         self.root = root or self
         if root is None:
             self.calls = []
             self.rects = []
+            self.cells = {}
 
     def getmaxyx(self):
         return self.h, self.w
@@ -41,11 +58,21 @@ class Canvas:
         return Canvas(h, w, root=self.root, y=self.y + y, x=self.x + x)
 
     def addstr(self, y, x, text, attr=0):
-        cells = sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in {"W", "F"} else 1 for c in text)
+        cells = sum(_cell_width(c) for c in text)
         assert 0 <= y < self.h and 0 <= x < self.w
         assert x + cells <= self.w, (self.h, self.w, y, x, text)
         assert all(c.isprintable() for c in text)
         self.root.calls.append((self.y + y, self.x + x, text, attr))
+        column = self.x + x
+        for char in text:
+            if _cell_width(char):
+                self.root.cells[self.y + y, column] = char
+                column += _cell_width(char)
+
+    def shown(self):
+        """The rows of this window as the terminal shows them."""
+        return ["".join(self.root.cells.get((row, column), " ") for column in range(self.x, self.x + self.w)).rstrip()
+                for row in range(self.y, self.y + self.h)]
 
     def border(self, *args):
         pass
@@ -56,8 +83,14 @@ class Canvas:
     def refresh(self):
         pass
 
+    def _holds(self, y, x):
+        return self.y <= y < self.y + self.h and self.x <= x < self.x + self.w
+
     def erase(self):
-        self.root.calls.clear()
+        # A window clears its own cells and no other window's.
+        self.root.calls[:] = [call for call in self.root.calls if not self._holds(call[0], call[1])]
+        for cell in [cell for cell in self.root.cells if self._holds(*cell)]:
+            del self.root.cells[cell]
 
 
 def _snapshot():
@@ -65,8 +98,7 @@ def _snapshot():
         backend="xdp", policy_mode="enforce", iface="enp1s0", attach_mode="xdp native", attach_target="enp1s0",
         attach_targets=[("enp1s0", "xdp native")], status="updated 12:34:56",
         rates={"XDP_TOTAL": (1500000, None), "XDP_DROP_TOTAL": (1400000, None)},
-        host=HostMetrics("perf", 72.5, tuple((str(i), 20 + i * 10) for i in range(8)),
-                         8 * 1024**3, 32 * 1024**3, (2.3, 1.9, 1.2), 90000),
+        hostname="perf",
         network=NetworkMetrics(
             iface="enp1s0", rx_bytes=10**10, tx_bytes=10**9,
             rx_bytes_rate=10**8, tx_bytes_rate=10**7, rx_packets_rate=1500000,
@@ -94,12 +126,21 @@ def test_all_pages_fit_supported_terminal_sizes(width, height, page):
     rendered = "\n".join(call[2] for call in screen.calls)
     assert "AUTO XDP" in rendered
     if page == "maps":
-        for column in ("type", "used", "max", "memory"):
+        for column in ("TYPE", "USED", "MAX", "MEMORY"):
             assert column in rendered
     if page == "overview":
-        for title in ("Network", "Protection", "Host resources", "Recent events", "BPF maps"):
+        for title in ("Network", "Protection", "ports / services", "BPF maps", "Recent events", "perf"):
             assert title in rendered
-        assert len(screen.rects) == 6
+        assert "Host resources" not in rendered
+        assert wins.network.getbegyx() == (2, 0)
+        top_h, left_w = wins.network.getmaxyx()
+        middle_h, _ = wins.ports.getmaxyx()
+        assert wins.summary.getbegyx() == (2, left_w + 1)
+        assert wins.ports.getbegyx() == (2 + top_h, 0)
+        assert wins.maps.getbegyx() == (2 + top_h, left_w + 1)
+        assert wins.events.getbegyx() == (2 + top_h + middle_h, 0)
+        assert wins.events.getmaxyx() == (height - 3 - top_h - middle_h, width)
+        assert len(screen.rects) == 5
         for index, (y, x, h, w) in enumerate(screen.rects):
             assert y >= 2 and y + h <= height - 1
             for other_y, other_x, other_h, other_w in screen.rects[index + 1:]:
@@ -111,6 +152,119 @@ def test_small_terminal_shows_resize_message():
     relay = RelayClient("/unused")
     _draw(screen, TuiSnapshot(), relay, "", 0, 0, "ports", {}, None, "all")
     assert any("80x20" in call[2] for call in screen.calls)
+
+
+@pytest.mark.parametrize("focus,title", [("ports", "ports / services"), ("maps", "BPF maps"),
+                                         ("events", "Recent events")])
+def test_small_overview_scrolls_the_table_under_the_pointer(focus, title):
+    screen = Canvas(20, 80)
+    wins = _make_win_set(screen)
+    with mock.patch("curses.color_pair", side_effect=lambda pair: pair << 8):
+        _draw(screen, _snapshot(), RelayClient("/unused"), "", 0, 0, focus, {}, wins, "all")
+    top, left = getattr(wins, focus).getbegyx()
+    assert any((y, x) == (top, left + 2) and title in value for y, x, value, _ in screen.calls)
+    wheel = _mouse_action(screen, wins, "overview", left + 2, top + 2, curses.BUTTON4_PRESSED)
+    assert wheel is not None and (wheel.kind, wheel.target) == ("scroll", focus)
+
+
+@pytest.mark.parametrize("downward,expected", [
+    (False, [" ⡇ ", "⢀⣿⣄"]),
+    (True, ["⠈⣿⠋", " ⡇ "]),
+])
+def test_mirrored_graph_keeps_each_half_cell_and_unknown_samples(downward, expected):
+    from auto_xdp.tui.dashboard import _graph
+    screen = Canvas(2, 10)
+    peak = _graph(screen, 0, 3, 2, (None, 0.0, 8.0, 4.0, 2.0, 1.0), 2, 3, downward=downward)
+    assert peak == 8.0
+    assert [value for _, _, value, _ in screen.calls] == expected
+
+
+def test_ultrawide_graph_spans_the_retained_history_and_keeps_startup_blank():
+    from auto_xdp.tui.dashboard import _graph
+    screen = Canvas(1, 310)
+    peak = _graph(screen, 0, 300, 1, (10.0,) * 240, 2, 3, downward=False)
+    assert peak == 10.0
+    assert screen.calls[-1][2] == "⣿" * 300
+    _graph(screen, 0, 300, 1, (10.0,), 2, 3, downward=False)
+    assert screen.calls[-1][2].startswith(" " * 298)
+    assert screen.calls[-1][2].endswith("⣿")
+
+
+def test_scrolling_braille_keeps_a_single_sample_spike_and_a_gap_in_every_frame():
+    from auto_xdp.tui.dashboard import SCROLL_STEPS, _graph
+    old = (None, 0., 8., 0., None, 2.)
+    new = (0., 8., 0., None, 2., 3.)
+    frames = []
+    for step in range(SCROLL_STEPS + 1):
+        screen = Canvas(2, 10)
+        assert _graph(screen, 0, 3, 2, new, 2, 3, downward=False, previous=old, step=step) == 8.
+        pixels = [0] * 6
+        for _, _, line, _ in screen.calls:
+            for i, char in enumerate(line):
+                mask = ord(char) - 0x2800 if char != " " else 0
+                pixels[i*2] += (mask & 0x47).bit_count()
+                pixels[i*2+1] += (mask & 0xb8).bit_count()
+        early = step * 2 < SCROLL_STEPS
+        assert pixels[2 if early else 1] == 8
+        assert pixels[4 if early else 3] == 0
+        frames.append(tuple(pixels))
+    assert len(set(frames)) == SCROLL_STEPS + 1
+
+
+def test_scroll_requires_one_contiguous_sample_and_resets_when_hidden():
+    from auto_xdp.tui.dashboard import SCROLL_STEPS, TrafficScroll
+    scroll = TrafficScroll()
+
+    def sample(values, iface="eth0"):
+        return NetworkMetrics(iface=iface, rx_history=values, tx_history=values)
+
+    history = (0., 4., 1.) * 80
+    first = sample(history)
+    second = sample(history[1:] + (2.,))
+    assert scroll.frame(first, 10.) == SCROLL_STEPS
+    assert scroll.frame(second, 11.) == 0
+    assert scroll.frame(second, 11.125) == 2
+    assert scroll.frame(second, 12.) == SCROLL_STEPS
+    assert scroll.previous is None
+    assert scroll.frame(sample(history), 13.) == SCROLL_STEPS  # skipped updates
+    assert scroll.frame(None, 14.) == SCROLL_STEPS
+    assert scroll.frame(second, 15.) == SCROLL_STEPS
+    assert scroll.frame(sample((None,)), 16.) == SCROLL_STEPS  # counter reset
+    assert scroll.frame(sample((None, 8.), "eth1"), 17.) == SCROLL_STEPS
+
+
+def test_ascii_mode_draws_distinct_traffic_levels_and_border_hints(monkeypatch):
+    from auto_xdp.tui import widgets
+    from auto_xdp.tui.dashboard import _draw_network
+    snap = _snapshot()
+    monkeypatch.setattr(widgets, "_ascii_glyphs", True)
+    screen = Canvas(12, 80)
+    _draw_network(screen, snap.network, snap)
+    assert all(line.isascii() for _, _, line, _ in screen.calls)
+    assert any("#" in line for _, _, line, _ in screen.calls)
+    assert any("." in line and set(line) <= set(" .:=#") for _, _, line, _ in screen.calls)
+    assert any(y == 11 and line == " v " for y, _, line, _ in screen.calls)
+
+
+def test_overview_keeps_selection_on_a_monochrome_terminal(monkeypatch):
+    from auto_xdp.tui import widgets
+    monkeypatch.setattr(widgets, "_MISSING_PAIRS", set())
+    monkeypatch.setattr(widgets, "_ascii_glyphs", True)
+    monkeypatch.setattr(curses, "has_colors", lambda: False)
+    monkeypatch.setattr(curses, "curs_set", mock.Mock(side_effect=curses.error))
+    monkeypatch.setattr(curses, "color_pair", mock.Mock(side_effect=AssertionError("no colour pairs")))
+    widgets.set_cursor(0)
+    widgets._init_colors()
+    screen = Canvas(30, 120)
+    snap = _snapshot()
+    relay = RelayClient("/unused")
+    relay._append(dict(src="192.0.2.1", dport=443, proto="TCP", verdict="ALLOW"))
+    _draw(screen, snap, relay, "", 0, 0, "ports", {}, _make_win_set(screen), "all", port_cursor=0)
+    # Without colour, reverse video belongs to the selection: the focused
+    # table is known by its marker and bold title.
+    assert [attr for _, _, line, attr in screen.calls if line.startswith(" > ports / services")] == [curses.A_BOLD]
+    assert [line.split()[1] for y, _, line, attr in screen.calls if attr & curses.A_REVERSE and y > 1] == ["443"]
+    assert any("LIMIT" in line for _, _, line, _ in screen.calls)
 
 
 def test_map_fixed_capacity_is_not_a_pressure_alarm():
@@ -135,14 +289,14 @@ def test_maps_table_uses_available_width_without_losing_numeric_columns(width):
     assert "~2147483647" in line and "4294967295" in line
     assert "50.0%" in line and "8.00 GiB" in line
     header = next(text for y, x, text, _ in screen.calls if y == 1 and x == 2)
-    assert all(column in header.split() for column in ("map", "type", "used", "max", "usage", "memory"))
+    assert all(column in header.split() for column in ("MAP", "TYPE", "USED", "MAX", "USAGE", "MEMORY"))
     if width >= 140:
         assert "large_connection_tracking_map_v6" in line
         assert "lru_percpu_hash" in line
         assert "1234567" in line
-        assert "count source" in header and "cached" in line
+        assert "COUNT SOURCE" in header and "cached" in line
     if width == 80:
-        assert "id" not in header.split() and "count source" not in header
+        assert "ID" not in header.split() and "COUNT SOURCE" not in header
 
 
 def test_wide_maps_show_usage_bars_and_preserve_skip_and_fixed_meanings():
@@ -171,7 +325,7 @@ def test_overview_map_panel_expands_names_and_marks_truncation(width):
     line = next(text for y, x, text, _ in screen.calls if y == 2 and x == 2)
     assert "skip/49k" in line
     if width == 56:
-        assert "memory" in "".join(text for y, _, text, _ in screen.calls if y == 1)
+        assert "MEMORY" in "".join(text for y, _, text, _ in screen.calls if y == 1)
     assert "…" in line
 
 
@@ -200,8 +354,85 @@ def test_exact_map_bytes_and_total_do_not_double_count_aliases_or_hide_unknown_m
 def test_compact_map_panel_shows_each_map_memory_when_it_fits():
     screen = Canvas(8, 56)
     _draw_maps(screen, [MapUsage("state", "hash", 0, 20, 0.0, memlock=4096)], 0, False)
-    assert "memory" in "".join(text for y, _, text, _ in screen.calls if y == 1)
+    assert "MEMORY" in "".join(text for y, _, text, _ in screen.calls if y == 1)
     assert "4.00 KiB" in "".join(text for y, _, text, _ in screen.calls if y == 2)
+
+
+@pytest.mark.parametrize("memory,total", [
+    ((4096,), "4.00 KiB"), ((4096, None), "≥4.00 KiB"), ((None,), "--"), ((5 * 1024**3,) * 12, "60.00 GiB"),
+])
+def test_compact_map_footer_shows_the_whole_memory_total_or_none_of_it(memory, total):
+    rows = [MapUsage(f"map{index}", "hash", 0, 20, 0.0, map_id=index, memlock=size) for index, size in enumerate(memory)]
+    position = f" 1-{min(len(rows), 5)}/{len(rows)} · m expand"
+    shown = set()
+    for width in range(30, 50):     # the Overview panel is 30 columns wide on an 80-column terminal
+        screen = Canvas(8, width)
+        _draw_maps(screen, rows, 0, False)
+        footer, = [text for y, x, text, _ in screen.calls if (y, x) == (7, 2)]
+        # "4.00 Ki" or "60.0" at the border would be read as the total.
+        fits = 2 + len(f"{position} · {total}") < width     # up to the corner of the frame
+        assert footer == (f"{position} · {total}" if fits else position)
+        shown.add(fits)
+    assert shown == ({True} if total == "--" else {False, True})
+
+
+def _longest_whole(parts, width):
+    """The line a footer made of these parts shows in a window this wide: as many leading parts as fit whole."""
+    lines = ["".join(parts[:count]) for count in range(1, len(parts) + 1)]
+    return max((line for line in lines if 2 + len(line) < width), key=len)     # from column 2 up to the corner
+
+
+def test_expanded_map_footer_ends_with_a_whole_reading():
+    rows = [MapUsage(f"map{index}", "hash", 0, 20, 0.0, map_id=index, memlock=None if index < 2 else 107374182)
+            for index in range(123)]
+    parts = [" 101-117/123 · m back", " · b units", " · reported ≥12.10 GiB", " (12,992,276,022 B)", " + 2 unknown"]
+    shown = set()
+    for width in range(80, 112):
+        screen = Canvas(20, width)
+        _draw_maps(screen, rows, 100, True, expanded=True, exact_bytes=True)
+        footer, = [text for y, x, text, _ in screen.calls if (y, x) == (19, 2)]
+        # At 80 columns the old line ended "(12,992,276,022 B) + 2 ": two of what?
+        assert footer == _longest_whole(parts, width)
+        shown.add(footer)
+    assert shown == {"".join(parts[:4]), "".join(parts)}
+
+
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("observed", [False, True])
+def test_port_footer_shows_each_hint_whole_or_not_at_all(focused, observed):
+    rows = [("TCP", port, "https", "server", "syn 100/s") for port in range(443, 460)]
+    shown = set()
+    for width in range(46, 170):
+        parts = [" 1-5/17 · t TCP / u UDP "]
+        if observed:
+            parts += ["· not filtering ", "· a audit "]
+        if focused:
+            parts += ["· enter events "] + ["· double-click details "] * (width >= 78)
+        if width >= 100:
+            parts += ["  excluded: 12 ports, 34 src CIDRs", "  (axdp exclude list)"]
+        screen = Canvas(8, width)
+        _draw_ports(screen, rows, {}, focused=focused, observed=observed, excluded=(12, 34))
+        footer, = [text for y, x, text, _ in screen.calls if (y, x) == (7, 2)]
+        # "excluded: 1" at the frame would be eleven ports short.
+        assert footer == _longest_whole(parts, width)
+        shown.add(footer)
+    assert len(shown) >= 2      # the line grows with the panel
+
+
+def test_sources_footer_gives_the_day_each_database_was_built_or_leaves_it_out():
+    from auto_xdp.tui.traffic import _draw_top_traffic
+    relay = RelayClient("/unused")
+    relay._append({"src": "2001:db8::1", "sport": 12345, "dport": 443, "proto": "TCP", "verdict": "DROP"})
+    built = "country=2026-11-01T00:00:00+00:00; asn=2026-11-03T12:30:00.5+00:00"    # as GeoIPResolver.lookup reports it
+    for status in ("ready: country, asn", "degraded: asn: lookups of IPv6 addresses need an IPv6 database"):
+        geo = SimpleNamespace(status=status, databases=("country", "asn"),
+                              lookup=lambda ip: {"country_code": "US", "db_updated_at": built})
+        screen = Canvas(12, 80)
+        _draw_top_traffic(screen, relay, geo)
+        footer, = [text for y, x, text, _ in screen.calls if (y, x) == (11, 2)]
+        # Cut at the frame, "asn=2026-11" names a month and "as" names nothing.
+        assert footer == _longest_whole([f"GeoIP: {status}", "; DB updated: country=2026-11-01; asn=2026-11-03"], 80)
+    assert footer == f"GeoIP: {status}"
 
 
 @pytest.mark.parametrize("width,height", [(80, 17), (140, 39), (200, 47)])
@@ -356,9 +587,9 @@ def test_packet_recording_on_renders_current_service_in_both_event_views(compact
     snap.packet_events_enabled = True
     screen = Canvas(12, width)
     with mock.patch("curses.color_pair", return_value=0):
-        _draw_events(screen, relay, snap, 0, False, compact=compact)
+        _draw_events(screen, relay, snap, 0, False, compact=compact, detail=True)
     rendered = "\n".join(text for _, _, text, _ in screen.calls)
-    assert "SERVICE" in rendered if compact else "service" in rendered
+    assert "SERVICE" in rendered  # every table uses the same header style
     assert "ssh" in rendered
     assert "records OFF" not in rendered
     if not compact:
@@ -438,7 +669,7 @@ def mouse_main(monkeypatch, tmp_path):
     from auto_xdp.tui import app
 
     def run(snap, clicks=(), initial="overview", *, keys_override=None, mouse_available=True,
-            poll_callback=None):
+            poll_callback=None, get_snapshot=None, size=(42, 140), databases=()):
         class Screen(Canvas):
             def bkgd(self, *args):
                 pass
@@ -458,8 +689,10 @@ def mouse_main(monkeypatch, tmp_path):
         keys = iter((list(keys_override) if keys_override is not None
                      else [curses.KEY_MOUSE] * len(clicks)) + [ord("q")])
         events = iter(clicks)
-        worker, resolver, draw = mock.Mock(), mock.Mock(), mock.Mock()
+        worker, resolver, draw = mock.Mock(), mock.Mock(databases=databases), mock.Mock()
         worker.get.return_value = (snap, "")
+        if get_snapshot is not None:
+            worker.get.side_effect = lambda: (get_snapshot(), "")
         relay = RelayClient("/unused")
         monkeypatch.setattr(relay, "poll", mock.Mock(
             side_effect=(lambda: poll_callback(relay)) if poll_callback is not None else None))
@@ -478,12 +711,348 @@ def mouse_main(monkeypatch, tmp_path):
         args = SimpleNamespace(config=str(tmp_path / "config.toml"), run_state_dir=str(tmp_path),
                                socket="/unused", tui_max_events=500, bpf_pin_dir=str(tmp_path / "bpffs"),
                                handlers_dir=str(tmp_path / "handlers"), install_dir=str(tmp_path / "release"))
-        assert app._curses_main(Screen(42, 140), args) == 0
+        assert app._curses_main(Screen(*size), args) == 0
         draw.worker, draw.relay = worker, relay
         draw.enable_mouse, draw.disable_mouse = enable_mouse, disable_mouse
         return draw
 
     return run
+
+
+def test_tab_moves_the_highlight_to_exactly_one_table(mouse_main, monkeypatch):
+    from auto_xdp.tui import widgets
+    monkeypatch.setattr(curses, "color_pair", lambda pair: pair << 8)
+    draws = mouse_main(_snapshot(), keys_override=[-1, 9, 9, 9], size=(20, 80)).call_args_list
+    assert len(draws) == 4
+    for draw, active in zip(draws, ("ports", "maps", "events", "ports")):
+        _draw(*draw.args, **draw.kwargs)
+        screen, wins = draw.args[0], draw.args[8]
+        for table in ("ports", "maps", "events"):
+            y, x = getattr(wins, table).getbegyx()
+            border_attr = next(attr for row, col, _, attr in screen.calls if (row, col) == (y, x))
+            title, title_attr = next((text, attr) for row, col, text, attr in screen.calls
+                                     if (row, col) == (y, x + 2))
+            focused = table == active
+            assert border_attr == widgets._color(widgets._CP_FOCUS if focused else widgets._CP_BORDER)
+            assert title.startswith(" › ") == focused
+            assert bool(title_attr & curses.A_REVERSE) == focused
+
+
+@pytest.mark.parametrize("size", [(20, 80), (30, 120)])
+def test_port_enter_filters_the_visible_events_and_keeps_port_focus(mouse_main, size):
+    draw = mouse_main(_snapshot(), keys_override=[curses.KEY_DOWN, 10], size=size)
+    assert draw.call_args.args[6] == "ports"
+    assert draw.call_args.args[10] == "overview"
+    assert draw.call_args.args[13] == 444
+
+
+def test_only_the_network_pane_redraws_between_real_samples(mouse_main, monkeypatch):
+    from auto_xdp.tui import app
+    snap = _snapshot()
+    first = NetworkMetrics(iface="eth0", rx_history=(1., 10.), tx_history=(2., 5.))
+    second = NetworkMetrics(iface="eth0", rx_history=(1., 10., 3.), tx_history=(2., 5., 9.))
+    ticks = iter([10., 11., 11.065, 11.125, 11.185, 11.245, 11.445])
+    now = 10.
+
+    def read():
+        nonlocal now
+        now = next(ticks)
+        snap.network = first if now == 10. else second
+        snap.collected_at = 10. if now == 10. else 11.
+        return snap
+
+    chart = mock.Mock()
+    monkeypatch.setattr(app, "_draw_network", chart)
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    dashboard = mouse_main(snap, get_snapshot=read, keys_override=[-1] * 7)
+    assert [call.kwargs["chart_frame"] for call in dashboard.call_args_list] == [4, 0]
+    assert [call.kwargs["step"] for call in chart.call_args_list] == [1, 2, 3, 4]
+    dashboard.worker.wakeup.assert_not_called()
+
+
+@pytest.mark.parametrize("answer,expected", [("0.5", 0.5), ("5", 5), ("", None), ("nan", None), ("bad", None)])
+def test_overview_edits_graph_interval_only(mouse_main, monkeypatch, answer, expected):
+    from auto_xdp.tui import app
+    prompt = mock.Mock(return_value=answer)
+    monkeypatch.setattr(app, "_tui_prompt", prompt)
+    draw = mouse_main(_snapshot(), keys_override=[ord("g")])
+    assert "currently 2s" in prompt.call_args.args[1]
+    if expected is not None:
+        draw.worker.network.configure.assert_called_once_with(interval=expected)
+    else:
+        draw.worker.network.configure.assert_not_called()
+    assert bool(draw.call_args.args[3]) == (answer in {"nan", "bad"})
+    draw.worker.wakeup.assert_not_called()
+
+
+def test_a_new_graph_interval_withdraws_only_the_complaint_about_the_last_one(mouse_main, monkeypatch):
+    from auto_xdp.tui import app
+    refused = "Graph interval must be a finite number of at least 0.1 seconds"
+    answers = iter(["bad", "0", "5", "1"])
+    monkeypatch.setattr(app, "_tui_prompt", lambda screen, label: next(answers))
+    monkeypatch.setattr(app, "edit_handler", mock.Mock(return_value="Configuration saved, but activation failed"))
+    snap = _snapshot()
+    snap.handlers = HandlerInventory([HandlerRow("SLOT", 47, 15, "gre", "loaded")])
+    # A failed Apply leaves its message; then two refused intervals and two accepted ones.
+    draw = mouse_main(snap, keys_override=[ord("h"), 10, ord("o"), ord("g"), ord("g"), ord("g"), ord("g")])
+    assert [call.args[3] for call in draw.call_args_list] == [
+        "", "Configuration saved, but activation failed", "Configuration saved, but activation failed",
+        refused, refused, "Configuration saved, but activation failed", "Configuration saved, but activation failed"]
+    assert [call.kwargs for call in draw.worker.network.configure.call_args_list] == [dict(interval=5), dict(interval=1)]
+
+
+def test_fast_graph_repaints_new_readings_without_inventory_or_animation(mouse_main, monkeypatch):
+    from auto_xdp.tui import app
+    snap = _snapshot()
+    readings = iter((NetworkMetrics(iface="eth0", interval=0.1, rx_history=values, tx_history=values)
+                     for values in ((1.,), (1., 2.), (1., 2., 3.))))
+
+    def read():
+        snap.network = next(readings)
+        return snap
+
+    chart = mock.Mock()
+    monkeypatch.setattr(app, "_draw_network", chart)
+    monkeypatch.setattr(app.time, "monotonic", lambda: 10.)
+    draw = mouse_main(snap, get_snapshot=read, keys_override=[-1] * 3)
+    assert draw.call_count == 1
+    assert [call.kwargs["step"] for call in chart.call_args_list] == [4, 4]
+
+
+def test_minimum_overview_shows_event_source_port_and_reason_together():
+    screen = Canvas(20, 80)
+    relay = RelayClient("/unused")
+    relay._append(dict(src="198.51.100.222", sport=65535, dport=9443, proto="TCP",
+                       verdict="DROP", reason="PORT_NOT_AUTHORIZED"))
+    wins = _make_win_set(screen)
+    _draw(screen, _snapshot(), relay, "", 0, 0, "ports", {}, wins, "all")
+    event_y, _ = wins.events.getbegyx()
+    data = next(text for y, x, text, _ in screen.calls if (y, x) == (event_y + 2, 2))
+    assert all(value in data for value in ("DROP", "198.51.100.222/65535", "9443", "PORT_NOT_AUTHORIZED"))
+
+
+def _geoip(*databases, **location):
+    """A resolver with these databases open; one with none is GeoIP as shipped: disabled."""
+    geoip = mock.Mock(databases=databases)
+    geoip.lookup.return_value = location
+    return geoip
+
+
+@pytest.mark.parametrize("page", ["overview", "events"])
+@pytest.mark.parametrize("databases", [("country", "asn"), ("country",), ("asn",), ()])
+@pytest.mark.parametrize("width,extra", [
+    (80, {"CC"}), (83, {"CC"}), (84, {"CC"}), (96, {"CC", "BYTES"}), (112, {"CC", "BYTES", "DESTINATION"}),
+    (136, {"CC", "ASN", "BYTES", "DESTINATION"}), (156, {"CC", "ASN", "BYTES", "DESTINATION"}),
+])
+def test_event_tables_show_the_same_fields_and_right_align_headers_and_values(page, databases, width, extra):
+    relay = RelayClient("/unused")
+    relay._append(dict(src="198.51.100.222", sport=65535, dst="192.0.2.10", dport=49873, proto="TCP",
+                       pkt_len=74, verdict="DROP", reason="PORT_NOT_AUTHORIZED"))
+    relay._append(dict(src="192.0.2.1", sport=55, dst="192.0.2.10", dport=22, proto="TCP",
+                       bytes=0, verdict="ALLOW", reason="TCP_NEW_ALLOW"))
+    geoip = _geoip(*databases, country_code="CA", asn=64500)
+    # A column only a database can fill is shown only while that database is open.
+    extra = extra - {label for label, kind in (("CC", "country"), ("ASN", "asn")) if kind not in databases}
+    screen = Canvas(30, width)
+    wins = _make_win_set(screen)
+    _draw(screen, _service_snapshot(), relay, "", 0, 0, "events", {}, wins, "all", page=page, geoip=geoip)
+    top = wins.events.getbegyx()[0] if page == "overview" else 2
+    header, row, second = [text for y, x, text, _ in screen.calls if x == 2 and top < y <= top + 3]
+    fields = dict(zip(header.split(), row.split(), strict=True))
+    expected = {"CC": "CA", "ASN": "AS64500", "BYTES": "74", "DESTINATION": "192.0.2.10"}
+    assert fields.keys() & expected.keys() == extra
+    assert all(fields[key] == expected[key] for key in extra)
+    assert fields["SOURCE"] == "198.51.100.222/65535"
+    assert len(header) == width - 4 and header.endswith("REASON")
+    # Below 84 columns the country code is paid for by the verdict and the service.
+    tight = "CC" in extra and width < 84
+    service = "SVC" if tight else "SERVICE"
+    aligned = {"PORT": ("49873", "22"), service: ("?" if tight else "unknown", "ssh"),
+               "REASON": ("PORT_NOT_AUTHORIZED", "TCP_NEW_ALLOW")}
+    if "BYTES" in extra:
+        aligned["BYTES"] = ("74", "0")
+    for label, (first_value, second_value) in aligned.items():
+        end = header.index(label) + len(label)
+        assert row[:end].endswith(first_value) and second[:end].endswith(second_value)
+    assert dict(zip(header.split(), second.split(), strict=True))["ACT"] == (
+        "PASS" if tight or page == "overview" else "ALLOW")
+    # Only an address whose location has a column to go in is looked up.
+    assert geoip.lookup.call_args_list == (
+        [mock.call("198.51.100.222"), mock.call("192.0.2.1")] if extra & {"CC", "ASN"} else [])
+
+
+@pytest.mark.parametrize("width", [80, 96, 112, 136, 156, 240])
+@pytest.mark.parametrize("databases", [("country", "asn"), ("country",), ("asn",), ()])
+def test_event_columns_always_fit_and_never_squeeze_the_source_or_the_reason(width, databases):
+    columns = _event_columns(width, databases)
+    sizes = {column.key: size for column, size in columns}
+    assert sum(sizes.values()) + len(columns) - 1 == width - 4
+    assert sizes["source"] >= len("198.51.100.222/65535") and sizes["reason"] >= len("PORT_NOT_AUTHORIZED")
+    assert ("country" in sizes, "asn" in sizes) == ("country" in databases, "asn" in databases and width >= 136)
+
+
+def test_recent_events_distinguish_missing_bytes_zero_and_socket_changes():
+    relay = RelayClient("/unused")
+    relay._append(dict(src="192.0.2.5", dport=22, proto="TCP", reason="TCP_PASS", verdict="ALLOW"))
+    relay._append(dict(src="192.0.2.6", dport=22, proto="TCP", reason="TCP_PASS", verdict="ALLOW", bytes=0))
+    relay._append(dict(type="port_change", action="open", proto="udp", family=4, port=53))
+    screen = Canvas(8, 156)
+    # Both databases are open and neither knows these addresses.
+    _draw_events(screen, relay, _snapshot(), 0, False, compact=True, geoip=_geoip("country", "asn"))
+    header, first, second, socket = [text for y, x, text, _ in screen.calls if x == 2 and 1 <= y <= 4]
+    fields = dict(zip(header.split(), first.split(), strict=True))
+    assert [fields[key] for key in ("CC", "ASN", "BYTES", "DESTINATION")] == ["-"] * 4
+    assert dict(zip(header.split(), second.split(), strict=True))["BYTES"] == "0"
+    assert socket[header.index("CC"):header.index("PORT")].isspace()
+    assert socket[header.index("BYTES"):header.index("BYTES") + len("BYTES")].isspace()
+    assert socket.endswith("SOCKET open")
+    assert "SOCK" in socket and "UDP4" in socket and "53" in socket and "SOCKET open" in socket
+
+
+@pytest.mark.parametrize("width", [80, 112, 156])
+def test_geoip_as_shipped_costs_the_event_table_no_columns_and_no_detail_line(width):
+    from auto_xdp.telemetry.geoip import GeoIPResolver
+    disabled = GeoIPResolver.from_config({})
+    unusable = GeoIPResolver.from_config({"geoip": {"enabled": True}})      # enabled, with no database
+    assert (disabled.status, disabled.databases) == ("disabled", ())
+    assert unusable.status.startswith("unavailable") and unusable.databases == ()
+    relay = RelayClient("/unused")
+    relay._append(dict(src="198.51.100.222", sport=65535, dst="192.0.2.10", dport=22, proto="TCP",
+                       pkt_len=74, verdict="DROP", reason="PORT_NOT_AUTHORIZED", ifindex=3))
+    shown = []
+    for geoip in (None, disabled, unusable):
+        screen = Canvas(12, width)
+        _draw_events(screen, relay, _service_snapshot(), 0, True, detail=True, geoip=geoip)
+        shown.append([text for _, x, text, _ in screen.calls if x == 2])
+    assert shown[0] == shown[1] == shown[2]
+    header, row, *detail, footer = shown[0][1:]
+    assert not {"CC", "ASN"} & set(header.split())
+    assert [line.split()[0] for line in detail] == ["src=198.51.100.222:65535", "dst=192.0.2.10:22", "Reason"]
+
+
+def test_a_usable_geoip_database_is_reported_until_the_resolver_is_closed():
+    from auto_xdp.telemetry.geoip import GeoIPResolver
+    reader = mock.Mock()
+    reader.metadata.return_value = SimpleNamespace(ip_version=6, build_epoch=0)
+    module = mock.Mock()
+    module.open_database.side_effect = [reader, FileNotFoundError("no such database")]
+    with mock.patch("auto_xdp.telemetry.geoip.importlib.import_module", return_value=module):
+        resolver = GeoIPResolver.from_config({"geoip": {"enabled": True, "country_db": "/country.mmdb",
+                                                        "asn_db": "/missing.mmdb"}})
+    assert resolver.databases == ("country",) and resolver.status.startswith("degraded")
+    assert [column.key for column, _ in _event_columns(156, resolver.databases)].count("country") == 1
+    resolver.close()
+    assert resolver.databases == ()
+
+
+def test_a_missing_geoip_reader_says_how_to_get_it_on_one_line_of_the_smallest_terminal():
+    from auto_xdp.telemetry.geoip import GeoIPResolver
+    from auto_xdp.tui.traffic import _draw_top_traffic
+    config = {"geoip": {"enabled": True, "country_db": "/usr/share/GeoIP/GeoLite2-Country.mmdb"}}
+    absent = ModuleNotFoundError("No module named 'maxminddb'", name="maxminddb")
+    with mock.patch("auto_xdp.telemetry.geoip.importlib.import_module", side_effect=absent):
+        resolver = GeoIPResolver.from_config(config)
+    assert resolver.status == "unavailable: reader: maxminddb unavailable; rerun setup_xdp.sh for it"
+    assert resolver.databases == ()
+    screen = Canvas(12, 80)
+    _draw_top_traffic(screen, RelayClient("/unused"), resolver)
+    assert screen.shown()[11].strip("╰─╯") == "GeoIP: " + resolver.status
+    # A reader that is installed and does not load is a different fault, and says which.
+    broken = OSError("libmaxminddb.so.0: cannot open shared object file")
+    with mock.patch("auto_xdp.telemetry.geoip.importlib.import_module", side_effect=broken):
+        status = GeoIPResolver.from_config(config).status
+    assert status.endswith("rerun setup_xdp.sh for it (libmaxminddb.so.0: cannot open shared object file)")
+
+
+@pytest.mark.parametrize("detail,width", [(False, 156), (True, 156), (True, 80)])
+@pytest.mark.parametrize("sockets_only", [False, True])
+def test_event_fields_sent_as_null_read_as_missing_ones_do(detail, width, sockets_only):
+    packet = ("src", "sport", "dst", "dport", "proto", "verdict", "reason", "reason_detail", "ifindex", "pkt_len")
+    socket = ("action", "proto", "family", "port", "session_id", "seq")
+
+    def shown(value):
+        relay = RelayClient("/unused")
+        if not sockets_only:
+            relay._append({key: value for key in packet if value is not ...})
+        relay._append(dict(type="port_change", **{key: value for key in socket if value is not ...}))
+        for record in relay.events:
+            record["seen_at"] = 0       # no clock in the comparison
+        screen = Canvas(12, width)
+        _draw_events(screen, relay, _snapshot(), 0, True, detail=detail, geoip=_geoip("country", "asn"))
+        return screen.shown()
+
+    nulls, absent = shown(None), shown(...)
+    assert nulls == absent and "None" not in "\n".join(nulls)
+    if sockets_only:
+        assert nulls[2].split()[1:-1] == ["--:--:--", "SOCKET", "change", "-?", "local:-", "svc(current)=-",
+                                          "id=unknown"][:7 if width >= 110 else 6]
+    else:
+        row = nulls[2].split()[1:-1]
+        assert row[:6] == ["--:--:--", "-", "-", "-/-", "-", "-"] and row[-1] == "unknown" and set(row[6:-1]) == {"-"}
+        assert nulls[3 + 4 * detail].split()[1:-1] == ["--:--:--", "SOCK", "-?", "-", "-", "SOCKET", "change"]
+        if detail:
+            assert [" ".join(line.split()[1:-1]) for line in nulls[3:7]] == [
+                "src=? if=? len=?", "dst=? service(current)=-", "Source network unavailable",
+                "Reason Unknown reason; producer may use a newer event catalogue"]
+
+
+def test_recent_socket_trace_shows_its_history_id_without_a_geoip_lookup():
+    relay = RelayClient("/unused")
+    relay._append(dict(type="port_change", action="open", proto="tcp", family=4, port=22,
+                       session_id="abcdef123456", seq=17))
+    geoip = mock.Mock()
+    screen = Canvas(8, 156)
+    _draw_events(screen, relay, _snapshot(), 0, False, compact=True, geoip=geoip)
+    header, row = [text for y, x, text, _ in screen.calls if x == 2 and y in (1, 2)]
+    assert "HISTORY ID" in header.upper() and "id=abcdef:17" in row
+    geoip.lookup.assert_not_called()
+
+
+def test_expanded_events_show_ipv6_endpoints_and_recorded_details_at_minimum_width():
+    relay = RelayClient("/unused")
+    src = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
+    dst = "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff"
+    relay._append(dict(proto="UDP", dport=53, src="192.0.2.9"))
+    relay._append(dict(type="port_change", port=22, proto="tcp", action="open"))
+    relay._append(dict(proto="TCP", src=src, sport=65535, dst=dst, dport=22, pkt_len=0,
+                       ifindex=3, reason="TCP_NEW_ALLOW", reason_detail="Recorded policy explanation"))
+    geoip = _geoip("country", "asn", country_name="Canada", asn=64500, network="2001:db8::/32", as_org="Example Net")
+    screen = Canvas(12, 80)
+    _draw_events(screen, relay, _service_snapshot(), 0, True, dport_filter=22, detail=True, geoip=geoip)
+    rows = [text for _, x, text, _ in screen.calls if x == 2]
+    assert f"src=[{src}]:65535  if=3 len=0 B" in rows
+    assert f"dst=[{dst}]:22  service(current)=ssh" in rows
+    assert "Source network  Canada · AS64500 · 2001:db8::/32 · Example Net" in rows
+    assert "Reason  Recorded policy explanation" in rows
+    assert rows[-1].startswith("d one line · 1 retained matches")
+    geoip.lookup.assert_called_once_with(src)
+
+
+# A packet's details take five lines where a GeoIP database names its source network, four elsewhere.
+@pytest.mark.parametrize("databases,tops,pages", [
+    (("country", "asn"), [11, 15, 13, 15, 20, 12], [(13, "14-19/26 [PAUSED]"), (20, "21-26/26 [LIVE]")]),
+    (("asn",), [11, 15, 13, 15, 20, 12], [(13, "14-19/26 [PAUSED]"), (20, "21-26/26 [LIVE]")]),
+    ((), [11, 15, 12, 15, 18, 12], [(12, "13-17/26 [PAUSED]"), (18, "19-26/26 [LIVE]")]),
+])
+def test_expanded_events_page_by_record_height_and_follow_incoming_traffic(mouse_main, databases, tops, pages):
+    packet = dict(proto="TCP", src="198.51.100.1", dport=22, verdict="ALLOW")
+    socket = dict(type="port_change", port=22, proto="tcp", action="open")
+    batches = iter(([socket] * 9 + [packet] * 6 + [socket] * 9 + [packet], [], [], [], [packet], []))
+
+    def poll(relay):
+        for record in next(batches):
+            relay._append(record)
+
+    draw = mouse_main(_snapshot(), poll_callback=poll, size=(20, 80), databases=databases,
+                      keys_override=[ord("e"), ord("d"), curses.KEY_PPAGE, curses.KEY_NPAGE, -1, ord("d")])
+    assert [(call.args[5], call.kwargs["event_detail"]) for call in draw.call_args_list] == list(
+        zip(tops, [False, True, True, True, True, False]))
+    for top, expected in pages:
+        screen = Canvas(17, 80)
+        _draw_events(screen, draw.relay, _snapshot(), top, True, detail=True, geoip=_geoip(*databases))
+        rows = [(y, text) for y, x, text, _ in screen.calls if x == 2 and y > 1]
+        assert [y for y, _ in rows] == list(range(2, 17))
+        assert expected in rows[-1][1]
 
 
 def test_copy_mode_freezes_display_drains_relay_and_restores_clicks(mouse_main):
@@ -771,14 +1340,6 @@ def test_maps_byte_toggle_is_available_from_keyboard(mouse_main):
     assert draw.call_args.kwargs["map_bytes"] is True
 
 
-def _proc_fixture(root, *, user=100, idle=100, available=256):
-    root.mkdir(exist_ok=True)
-    (root / "stat").write_text(f"cpu {user} 0 0 {idle} 0 0 0 0 999 999\ncpu0 {user} 0 0 {idle} 0 0 0 0\n")
-    (root / "meminfo").write_text(f"MemTotal: 1024 kB\nMemAvailable: {available} kB\n")
-    (root / "loadavg").write_text("1.0 2.0 3.0 1/10 123\n")
-    (root / "uptime").write_text("90000.0 100000.0\n")
-
-
 def _network_fixture(root, *, index=2, values=(1000, 2000, 10, 20)):
     path = root / "eth0"
     (path / "statistics").mkdir(parents=True, exist_ok=True)
@@ -788,19 +1349,13 @@ def _network_fixture(root, *, index=2, values=(1000, 2000, 10, 20)):
         (path / "statistics" / name).write_text(str(value))
 
 
-def test_resource_sampling_uses_deltas_and_memavailable(tmp_path):
-    proc, net = tmp_path / "proc", tmp_path / "net"
-    _proc_fixture(proc)
+def test_network_sampling_uses_counter_deltas(tmp_path):
+    net = tmp_path / "net"
     _network_fixture(net)
-    sampler = ResourceSampler(proc, net)
-    first, network = sampler.sample("eth0", 10)
-    assert first.cpu_percent is None and network.rx_bytes_rate is None
-    assert first.memory_used == 768 * 1024
-    _proc_fixture(proc, user=130, idle=170)
+    sampler = NetworkSampler(net)
+    assert sampler.sample("eth0", 10).rx_bytes_rate is None
     _network_fixture(net, values=(3000, 2600, 14, 24))
-    host, network = sampler.sample("eth0", 12)
-    assert host.cpu_percent == 30
-    assert host.cores == (("0", 30),)
+    network = sampler.sample("eth0", 12)
     assert network.rx_bytes_rate == 1000
     assert network.tx_bytes_rate == 300
     assert network.rx_packets_rate == 2
@@ -808,30 +1363,28 @@ def test_resource_sampling_uses_deltas_and_memavailable(tmp_path):
 
 
 def test_counter_reset_and_interface_replacement_do_not_spike_graph(tmp_path):
-    proc, net = tmp_path / "proc", tmp_path / "net"
-    _proc_fixture(proc)
+    net = tmp_path / "net"
     _network_fixture(net)
-    sampler = ResourceSampler(proc, net)
+    sampler = NetworkSampler(net)
     sampler.sample("eth0", 1)
     _network_fixture(net, values=(3000, 3000, 30, 30))
     sampler.sample("eth0", 2)
     _network_fixture(net, values=(100, 100, 1, 1))
-    _, network = sampler.sample("eth0", 3)
+    network = sampler.sample("eth0", 3)
     assert network.rx_bytes_rate is None
     assert network.rx_history == (None,)
     _network_fixture(net, index=3, values=(10000000, 10000000, 1000, 1000))
-    _, network = sampler.sample("eth0", 4)
+    network = sampler.sample("eth0", 4)
     assert network.rx_bytes_rate is None and network.rx_history == (None,)
 
 
 def test_unavailable_metrics_are_unknown_and_history_is_bounded(tmp_path):
-    sampler = ResourceSampler(tmp_path / "missing", tmp_path / "net")
-    host, network = sampler.sample("eth0", 1)
-    assert host.cpu_percent is None and host.memory_used is None
+    sampler = NetworkSampler(tmp_path / "net")
+    network = sampler.sample("eth0", 1)
     assert network.rx_bytes_rate is None and network.rx_bytes is None
     _network_fixture(tmp_path / "net")
     for tick in range(2, 270):
-        _, network = sampler.sample("eth0", tick)
+        network = sampler.sample("eth0", tick)
     assert len(network.rx_history) == 240
     assert len(network.tx_history) == 240
 
@@ -930,3 +1483,200 @@ def test_retry_after_saved_activation_failure(tmp_path, monkeypatch, intervening
     else:
         assert "Configuration saved" in result
         assert activate.call_count == 2
+
+
+def _pair(attr):
+    """The colour pair of a call drawn while color_pair is patched to `pair << 8`."""
+    return (attr >> 8) & 0xFF
+
+
+def _header_text(snap, relay=None, width=120):
+    from auto_xdp.tui.dashboard import _draw_header, health_issues
+    screen = Canvas(24, width)
+    with mock.patch("curses.color_pair", side_effect=lambda pair: pair << 8):
+        _draw_header(screen, snap, "overview", "12:34:56", health_issues(snap, relay))
+    return screen, next(((text, attr) for y, _, text, attr in screen.calls if y == 0 and text[:1] in ("●", "▲")),
+                        ("", 0))
+
+
+def test_header_states_health_once_and_names_the_first_issue():
+    from auto_xdp.tui.widgets import _CP_GREEN, _CP_RED, _CP_YELLOW
+    relay = RelayClient("/unused")
+    relay.status = "relay: connected"
+    snap = _snapshot()
+    _, (text, attr) = _header_text(snap, relay)
+    assert text == "● OK" and _pair(attr) == _CP_GREEN
+
+    relay.status = "relay: disconnected"
+    _, (text, attr) = _header_text(snap, relay)
+    assert text == "▲ relay disconnected" and _pair(attr) == _CP_YELLOW
+
+    snap.rates["EVENT_LOST"] = (12.0, None)
+    snap.cookie_configured, snap.cookie_runtime = True, (0, 50, 80, 1000, 10**9)
+    _, (text, _) = _header_text(snap, relay)
+    assert text == "▲ SYN cookie configured but not active (+2 more)"
+
+    # Protection that failed to come up outranks everything and is shown in red.
+    snap.protection_error = "Protection inactive: maps missing"
+    _, (text, attr) = _header_text(snap, relay)
+    assert text.startswith("▲ Protection inactive: maps missing") and _pair(attr) == _CP_RED
+
+    # Recording switched off on purpose is one issue, not a lost relay as well.
+    quiet = _snapshot()
+    quiet.under_attack, quiet.packet_events_enabled = True, False
+    quiet.rates["EVENT_RATE_LIMITED"] = (900.0, None)
+    _, (text, _) = _header_text(quiet, relay)
+    assert text == "▲ packet events off"
+
+    # Audit and observe modes run no XDP program, so there is no relay to miss;
+    # but a host that is not filtering is never labelled OK.
+    audit = _snapshot()
+    audit.policy_mode, audit.backend = "audit", "inactive"
+    relay.status = "relay: disconnected"
+    _, (text, _) = _header_text(audit, relay)
+    assert text == ""
+    broken = _snapshot()
+    broken.backend, broken.attach_targets = "inactive", []
+    relay.status = "relay: connected"
+    _, (text, _) = _header_text(broken, relay)
+    assert text == ""  # the red "not active" badge speaks for itself
+
+
+def test_health_says_when_the_event_list_is_only_a_sample():
+    from auto_xdp.tui.dashboard import health_issues
+    relay = RelayClient("/unused")
+    relay.status = "relay: connected"
+    snap = _snapshot()
+    for idle in ((None, None), (0.0, None)):
+        snap.rates["EVENT_RATE_LIMITED"] = idle
+        assert health_issues(snap, relay) == []
+    # A flood spends the per-CPU event budget: counters stay exact, events are sampled.
+    snap.rates["EVENT_RATE_LIMITED"] = (120000.0, None)
+    assert health_issues(snap, relay) == ["packet events are rate-limited"]
+    snap.rates["EVENT_LOST"] = (3.0, None)
+    assert health_issues(snap, relay) == ["packet events are being lost", "packet events are rate-limited"]
+    # Admitted connections are sampled on any busy server; that is not a fault.
+    busy = _snapshot()
+    busy.rates["EVENT_ALLOW_RATE_LIMITED"] = (5000.0, None)
+    assert health_issues(busy, relay) == []
+
+
+@pytest.mark.parametrize("width", [80, 81, 96, 120, 240])
+def test_header_health_never_overlaps_the_badge_or_the_clock(width):
+    snap = _snapshot()
+    snap.protection_error = "Protection inactive: " + "a very long reason " * 12
+    snap.hostname = "a-rather-long-hostname.example.internal"
+    screen, (text, _) = _header_text(snap, None, width)
+    row = sorted((x, x + len(body)) for y, x, body, _ in screen.calls if y == 0)
+    assert all(end <= start for (_, end), (start, _) in zip(row, row[1:])), row
+    assert text.startswith("▲ Protection inactive")
+
+
+def test_events_page_shows_one_packet_per_line_until_details_are_asked_for():
+    assert _event_capacity(23) == 20
+    assert _event_capacity(23, detail=True) == 5 and _event_capacity(23, detail=True, located=True) == 4
+    # The overview panel and socket-only traces were always one line each.
+    assert _event_capacity(23, compact=True, detail=True, located=True) == 20
+    assert _event_capacity(23, port_only=True, detail=True, located=True) == 20
+    relay = RelayClient("/unused")
+    for index in range(12):
+        relay._append(dict(proto="TCP", src="198.51.100.1", sport=50000 + index, dst="192.0.2.1", dport=22,
+                           verdict="DROP", reason="PORT_NOT_AUTHORIZED", ifindex=3, pkt_len=60))
+    def rows(detail, geoip=None):
+        screen = Canvas(15, 120)
+        with mock.patch("curses.color_pair", return_value=0):
+            _draw_events(screen, relay, _snapshot(), 0, False, detail=detail, geoip=geoip)
+        texts = [text for _, _, text, _ in screen.calls]
+        return (sum("PORT_NOT_AUTHORIZED" in text for text in texts), sum("if=3" in text for text in texts),
+                sum(text.startswith("Source network") for text in texts))
+    assert rows(False) == (12, 0, 0) and rows(True) == (3, 3, 0)
+    assert rows(False, _geoip("country")) == (12, 0, 0) and rows(True, _geoip("country")) == (2, 2, 2)
+
+
+def test_handler_rows_are_coloured_by_state_and_show_paths_only_when_selected():
+    from auto_xdp.tui.widgets import _CP_GREEN, _CP_SELECTED, _CP_TEXT, _CP_YELLOW
+    inventory = HandlerInventory([
+        HandlerRow("SLOT", 47, 15, "gre", "loaded", "protocol_handlers/47/prog", "/custom/gre.c", "gre detail"),
+        HandlerRow("SLOT", 50, None, "esp", "available", source="/custom/esp.c", detail="esp detail"),
+        HandlerRow("PROGRAM", 0, None, "cookie", "missing", source="/custom/cookie.o", detail="cookie detail"),
+    ])
+    screen = Canvas(24, 120)
+    with mock.patch("curses.color_pair", side_effect=lambda pair: pair << 8):
+        draw_handlers(screen, inventory, 0, cursor=1)
+    by_row = {y: (text, attr) for y, x, text, attr in screen.calls if x in (2, 4)}
+    assert _pair(by_row[3][1]) == _CP_GREEN       # serving traffic
+    assert _pair(by_row[5][1]) == _CP_SELECTED    # the cursor
+    assert _pair(by_row[7][1]) == _CP_YELLOW      # needs attention
+    assert "config=" not in by_row[4][0] and by_row[4][0] == "gre detail"
+    assert by_row[6][0].startswith("config=/custom/esp.c")
+    screen = Canvas(24, 120)
+    with mock.patch("curses.color_pair", side_effect=lambda pair: pair << 8):
+        draw_handlers(screen, inventory, 0, cursor=0)
+    assert _pair(next(attr for y, x, _, attr in screen.calls if (y, x) == (5, 2))) == _CP_TEXT  # merely on offer
+
+
+def test_compact_map_panel_reports_whole_percentages():
+    rows = [MapUsage("idle", "hash", 0, 1000, 0.0), MapUsage("light", "hash", 2, 1000, 0.2),
+            MapUsage("busy", "hash", 615, 1000, 61.5), MapUsage("fixed", "array", 16, 16, 100.0)]
+    screen = Canvas(8, 44)
+    _draw_maps(screen, rows, 0, False)
+    lines = [text for y, x, text, _ in screen.calls if 2 <= y < 6 and x == 2]
+    assert [line.split()[-1] for line in lines] == ["0%", "<1%", "62%", "fixed"]
+
+
+@pytest.mark.parametrize("width", [49, 57, 58, 77, 78, 120])
+def test_network_graphs_state_their_scale(width):
+    from auto_xdp.tui.dashboard import _draw_network
+    snap = _snapshot()
+    screen = Canvas(12, width)
+    _draw_network(screen, snap.network, snap)
+    labels = [(x, text) for _, x, text, _ in screen.calls if text.startswith("peak ")]
+    assert [text for _, text in labels] == ["peak 800.00 Mb/s", "peak 80.00 Mb/s"]
+    # Beside the totals where those fit, at the right edge of a narrower panel.
+    assert [x for x, _ in labels] == ([38, 38] if width >= 78 else [width - 18, width - 17])
+    for row, rate, peak, packets in ((1, "RX 800.00 Mb/s", "peak 800.00 Mb/s", "1.50M pps"),
+                                     (10, "TX 80.00 Mb/s", "peak 80.00 Mb/s", "12.00k pps")):
+        line = " ".join(screen.shown()[row].split())
+        assert rate in line and peak in line                    # neither label is written over the other
+        assert (packets in line) is (width >= 58)
+        assert ("total" in line) is (width >= 78)
+
+
+def _reading(snap, rate, total):
+    return replace(snap.network, rx_history=(rate,), tx_history=(rate,), rx_bytes_rate=rate, tx_bytes_rate=rate,
+                   rx_bytes=total, tx_bytes=total)
+
+
+@pytest.mark.parametrize("width", [49, 57, 58, 77, 78, 120])
+@pytest.mark.parametrize("ascii_mode", [False, True])
+def test_the_network_panel_redrawn_over_itself_shows_only_the_new_reading(monkeypatch, width, ascii_mode):
+    """Between full frames only this panel is drawn again; a terminal keeps every cell that is not rewritten."""
+    from auto_xdp.tui import widgets
+    from auto_xdp.tui.dashboard import _draw_network
+    monkeypatch.setattr(widgets, "_ascii_glyphs", ascii_mode)
+    snap = _snapshot()
+    # Each pair of readings makes a label shorter: a longer one would cover the old text by itself.
+    readings = [_reading(snap, 124998.75, 1023 * 2**20), _reading(snap, 125000.0, 2**30),      # 999.99 kb/s, 1.00 Mb/s
+                snap.network, _reading(snap, None, None), _reading(snap, 1.0, 1)]
+    screen = Canvas(12, width)
+    for reading in readings:
+        _draw_network(screen, reading, snap)
+        fresh = Canvas(12, width)
+        _draw_network(fresh, reading, snap)
+        assert screen.shown() == fresh.shown()
+    assert "peak 8 b/s" in " ".join(screen.shown())
+
+
+def test_the_network_panel_redrawn_alone_leaves_the_other_panels_as_they_were():
+    from auto_xdp.tui.dashboard import _draw_network
+    snap, relay = _snapshot(), RelayClient("/unused")
+    snap.network = _reading(snap, 124998.75, 1023 * 2**20)
+    screen = Canvas(24, 100)
+    wins = _make_win_set(screen)
+    _draw(screen, snap, relay, "", 0, 0, "ports", {}, wins, "all")
+    assert "peak 999.99 kb/s" in " ".join(screen.shown())
+    later = replace(snap, network=_reading(snap, 125000.0, 2**30))
+    _draw_network(wins.network, later.network, later)      # the frame between two full ones
+    fresh = Canvas(24, 100)
+    _draw(fresh, later, relay, "", 0, 0, "ports", {}, _make_win_set(fresh), "all")
+    assert screen.shown() == fresh.shown()

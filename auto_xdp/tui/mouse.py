@@ -54,7 +54,7 @@ def _mouse_action(screen: Any, wins: Any, page: str, x: int, y: int, state: int)
     if page == "events" and y == 2 and click:
         return MouseAction("clear_filter")
     if page == "overview" and wins is not None:
-        for target in ("maps", "events", "ports"):
+        for target in ("ports", "maps", "events"):
             win = getattr(wins, target)
             top, left = win.getbegyx()
             h, w = win.getmaxyx()

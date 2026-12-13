@@ -97,8 +97,12 @@ def main(root, iface, repository):
             wait(lambda s: "Configuration saved" in s, "saved draft")
             assert "handler_bindings" not in config_file.load_toml(config)
             keys("a")
-            wait(lambda s: "Applied TUI demo" in s, "applied module")
+            applied = wait(lambda s: "Applied TUI demo" in s, "applied module")
             first = handlers.pinned_program_id(live / "prog")
+            # The form ends on what the handler list observes, not on what Apply reported.
+            assert f"observed ● loaded · program {first}" in applied and f"│ ● loaded · program {first}" in applied, applied
+            assert "Working ·" not in applied
+            capture("02-applied-loaded")
             assert run_packet(root, ifindex, packet)[0] == 2
             keys("Down", "Down", "Right", "s")
             wait(lambda s: "Configuration saved" in s, "saved changed compiler parameter")
@@ -109,12 +113,13 @@ def main(root, iface, repository):
             wait(lambda s: "Applied TUI demo" in s, "applied changed parameter")
             second = handlers.pinned_program_id(live / "prog")
             assert second != first and run_packet(root, ifindex, packet)[0] == 1
-            capture("02-applied-drop")
+            assert f"observed ● loaded · program {second}" in capture("02-applied-drop")
             source = custom / "catalog/tui-demo/main.c"
             source.write_text(SOURCE + "\n#error TUI_EXPECTED_COMPILE_FAILURE\n")
             original = config.read_bytes()
             keys("a")
-            wait(lambda s: "e errors" in s, "compile failure warning")
+            failed = wait(lambda s: "e errors" in s, "compile failure warning")
+            assert f"observed ● loaded · program {second}" in failed      # nothing was saved: the header is left alone
             keys("e")
             wait(lambda s: "TUI_EXPECTED_COMPILE_FAILURE" in s, "compiler diagnostic viewer")
             capture("03-compiler-diagnostics")
@@ -135,7 +140,8 @@ def main(root, iface, repository):
             third = handlers.pinned_program_id(live / "prog")
             assert third != second and run_packet(root, ifindex, packet)[0] == 1
             keys("Escape")
-            wait(lambda s: "Handlers & slots" in s and "Last build/check failed" not in s, "cleared catalog warning")
+            listing = wait(lambda s: "Handlers & slots" in s and "Last build/check failed" not in s, "cleared catalog warning")
+            assert any("loaded" in line and str(third) in line for line in listing.splitlines()), listing
             broken = base / "broken"
             (broken / "include").mkdir(parents=True)
             (broken / "include/options.h").write_text((package / "include/options.h").read_text())
@@ -158,7 +164,8 @@ def main(root, iface, repository):
             select("tui-demo")
             wait(lambda s: "Handler configuration / TUI demo" in s, "open live module to disable")
             keys("Space", "a")
-            wait(lambda s: "Disabled TUI demo" in s, "disable module through TUI")
+            disabled = wait(lambda s: "Disabled TUI demo" in s, "disable module through TUI")
+            assert "observed available · program -" in disabled and "│ available · not loaded" in disabled, disabled
             assert not live.exists()
             assert handlers._pinned_u32_lookup(root / "proto_handlers", (47).to_bytes(4, sys.byteorder)) is None
             assert handlers._pinned_u32_lookup(root / "tc_proto_handlers", (47).to_bytes(4, sys.byteorder)) is None

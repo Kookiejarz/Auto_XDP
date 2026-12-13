@@ -15,9 +15,12 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
+import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, ContextManager, Iterator
 
 from auto_xdp import config as configuration
 from auto_xdp.admin import config_file, handlers, module_runtime, kernel_modules
@@ -26,6 +29,60 @@ from auto_xdp.admin import config_file, handlers, module_runtime, kernel_modules
 _IDENTIFIER = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$")
 _KINDS = ("slot", "tcp", "udp")
+_PROGRESS = threading.local()
+# How often a caller that may give up looks again for the handler lock.
+LOCK_RETRY_SECONDS = 0.2
+
+
+@contextmanager
+def progress_to(report: Callable[[str], None], cancelled: threading.Event | None = None) -> Iterator[None]:
+    """Tell report what configure/install on this thread is doing, step by step.
+
+    For an interactive caller only: what is done, locked, raised and returned
+    is the same with or without it. With `cancelled`, a change that has not
+    yet taken the handler lock, however long another loader holds it, ends
+    with HandlerBusy once that event is set; nothing has been saved or loaded
+    by then, and a change that has begun is never cut short.
+    """
+    _PROGRESS.report, _PROGRESS.cancelled = report, cancelled
+    try:
+        yield
+    finally:
+        del _PROGRESS.report, _PROGRESS.cancelled
+
+
+def _phase(text: str) -> None:
+    report = getattr(_PROGRESS, "report", None)
+    if report is not None:
+        try:
+            report(text)
+        except Exception:
+            pass  # A display fault must not turn into a failed or half-made change.
+
+
+def _change_lock(root: Path) -> ContextManager[None]:
+    """handlers._handler_lock itself, unless progress_to was given a `cancelled` event for the wait."""
+    cancelled = getattr(_PROGRESS, "cancelled", None)
+    if cancelled is None or handlers._NONBLOCKING_LOCKS.get():
+        lock: ContextManager[None] = handlers._handler_lock(root)
+        return lock
+    return _lock_unless_cancelled(root, cancelled)
+
+
+@contextmanager
+def _lock_unless_cancelled(root: Path, cancelled: threading.Event) -> Iterator[None]:
+    with ExitStack() as held:
+        while True:
+            if cancelled.is_set():
+                raise handlers.HandlerBusy("Cancelled before the handler change began; nothing was saved or loaded")
+            try:
+                # Only this attempt must not wait: the locks taken under it block as they always have.
+                with handlers.nonblocking_locks():
+                    held.enter_context(handlers._handler_lock(root))
+                break
+            except handlers.HandlerBusy:
+                cancelled.wait(LOCK_RETRY_SECONDS)
+        yield
 
 
 @dataclass(frozen=True)
@@ -583,6 +640,43 @@ def _controller_commands(context: Context) -> tuple[list[str], list[str]] | None
     return None
 
 
+# How long a restarted controller may take to choose its backend and reload the
+# modules; the bound `axdp enable` uses for the same wait.
+CONTROLLER_SETTLE_SECONDS = 90.0
+_SETTLE_POLL_SECONDS = 0.2
+
+
+def _controller_settled(context: Context, run_state_dir: Path, proc_root: Path = Path("/proc")) -> bool:
+    """True once the restarted controller has chosen its backend.
+
+    The launcher writes its PID here after selecting the backend, and becomes
+    the daemon in the same process. A file left by the controller that was
+    stopped names a process that is gone, or by now someone else's.
+    """
+    try:
+        pid = int((run_state_dir / "backend_settled").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    return pid > 1 and _daemon_matches(context, pid, proc_root)
+
+
+def _await_controller(context: Context, run_state_dir: Path) -> None:
+    """Return when the controller this change restarted is running the saved policy.
+
+    A service manager reports the start before the launcher has done its work:
+    it selects the backend and loads every module again, so program ids read
+    before that are about to be replaced. What the change reports afterwards
+    must be what stays.
+    """
+    deadline = time.monotonic() + CONTROLLER_SETTLE_SECONDS
+    while not _controller_settled(context, run_state_dir):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "The policy controller was restarted but did not finish starting within "
+                f"{CONTROLLER_SETTLE_SECONDS:.0f} seconds; check 'axdp status'")
+        time.sleep(_SETTLE_POLL_SECONDS)
+
+
 def _runtime_command(command: list[str], *, env: dict[str, str] | None = None) -> None:
     result = subprocess.run(command, capture_output=True, text=True, env=env, timeout=120)
     if result.returncode:
@@ -606,6 +700,7 @@ def _refresh_managed_runtime(context: Context) -> dict[str, str]:
     env = dict(os.environ, CONFIG_FILE=str(env_file), INSTALL_DIR=str(context.install_dir))
     controller = _controller_commands(context)
     if controller is None:
+        _phase("loading programs and syncing policy")
         _runtime_command(["bash", str(launcher), "--sync-once"], env=env)
     else:
         # BPF attachments stay active while the watcher is stopped. Run one
@@ -614,16 +709,36 @@ def _refresh_managed_runtime(context: Context) -> dict[str, str]:
         # during readback, or remove the just-loaded Minecraft profile.
         stop, start = controller
         try:
+            _phase("stopping the policy controller")
             _runtime_command(stop)
+            _phase("loading programs and syncing policy")
             _runtime_command(["bash", str(launcher), "--sync-once"], env=env)
         except BaseException as apply_error:
             try:
+                _phase("restarting the policy controller")
                 _runtime_command(start)
             except (OSError, RuntimeError, subprocess.SubprocessError) as start_error:
                 raise RuntimeError(f"{apply_error}\nController restart also failed: {start_error}") from apply_error
             raise
         else:
+            # The launcher's own run directory: its environment file may move it.
+            run_state_dir = Path(env_config.get("RUN_STATE_DIR") or context.run_state_dir)
+            # The mark of the controller that was stopped must not pass for the new one's.
+            try:
+                (run_state_dir / "backend_settled").unlink()
+            except OSError:
+                pass
+            _phase("starting the policy controller")
             _runtime_command(start)
+            # Outside enforce mode the launcher selects no backend and leaves no
+            # mark. It reads the mode without regard to case; so must this.
+            try:
+                mode = config_file.load_toml(context.config).get("policy", {}).get("mode", "audit")
+            except (OSError, ValueError):
+                mode = "audit"
+            if str(mode).lower() == "enforce":
+                _phase("waiting for the policy controller")
+                _await_controller(context, run_state_dir)
     return env_config
 
 
@@ -665,7 +780,9 @@ def configure(context: Context, module: Module, updates: dict[str, Any], *, appl
     if module.error:
         raise ValueError(module.error)
     context.handlers_dir.mkdir(parents=True, exist_ok=True)
-    with handlers._handler_lock(context.handlers_dir):
+    _phase("waiting for other handler changes")
+    with _change_lock(context.handlers_dir):
+        _phase("checking settings")
         document = config_file.read_snapshot(context.config)
         if expected_revision is not None and document.revision != expected_revision:
             raise config_file.ConfigConflictError("Configuration changed; reload the settings and retry (no changes saved)")
@@ -673,8 +790,10 @@ def configure(context: Context, module: Module, updates: dict[str, Any], *, appl
         values = validate(module, {**settings(module, data), **updates})
         obj = None
         if apply and values["enabled"] and module.kind not in {"minecraft", "syncookie", "icmp"}:
+            _phase(("building and checking " if module.path.endswith(".c") else "checking ") + Path(module.path).name)
             obj = _checked_object(context, module, values)
         try:
+            _phase("saving configuration")
             candidate = _effective_config(module, values, data, obj) if apply else copy.deepcopy(data)
             if not apply:
                 candidate.setdefault("modules", {}).setdefault(module.id, {})["draft"] = values
@@ -700,10 +819,13 @@ def configure(context: Context, module: Module, updates: dict[str, Any], *, appl
             if kind in {"minecraft", "syncookie", "icmp"}:
                 env = _refresh_managed_runtime(context)
                 mode = candidate.get("policy", {}).get("mode", "audit")
-                if mode != "enforce":
+                # As the launcher reads it: any letter case.
+                if str(mode).lower() != "enforce":
                     return f"Configuration saved; policy mode {mode} does not activate protection."
+                _phase("verifying what was loaded")
                 return _managed_result(context, module, values, env)
             target = values["target"]
+            _phase("loading into the kernel" if values["enabled"] else "removing from the kernel")
             if kind == "slot":
                 if values["enabled"]:
                     assert obj is not None
@@ -747,7 +869,9 @@ def install(context: Context, source: Path, *, name: str = "", kind: str = "cust
         raise ValueError("Choose a valid, non-reserved handler name")
     parent = context.handlers_dir / "catalog"
     parent.mkdir(parents=True, exist_ok=True)
-    with handlers._handler_lock(context.handlers_dir):
+    _phase("waiting for other handler changes")
+    with _change_lock(context.handlers_dir):
+        _phase("copying the package")
         destination = parent / identifier
         if destination.exists():
             raise ValueError(f"Handler {identifier} is already installed; choose a new name for another version")
@@ -783,6 +907,7 @@ def install(context: Context, source: Path, *, name: str = "", kind: str = "cust
             # Installation validates the package but does not require a target
             # binding; the user can choose that later in the configuration page.
             values = {item.name: item.parse(item.default) for item in fields_for(module)}
+            _phase(("building and checking " if source.suffix == ".c" else "checking ") + source.name)
             obj = _checked_object(context, module, values, source=source, manifest=manifest)
             if obj.resolve() != (stage / "validated.o").resolve():
                 shutil.copyfile(obj, stage / "validated.o")

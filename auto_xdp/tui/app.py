@@ -8,45 +8,49 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from auto_xdp.admin.detect import autodetect_iface, detect_backend, iface_xdp_state
 from auto_xdp.admin.formatting import format_rate, human_bytes
-from auto_xdp.admin.ports import collect_ports, lookup_port_procs, read_xdp_ports
-from auto_xdp.admin.stats import collect_stats_rows, read_xdp_map_id
+from auto_xdp.admin.ports import PortLists, collect_ports, lookup_port_procs, read_xdp_ports, xdp_ports_for_interfaces
+from auto_xdp.admin.stats import collect_stats_rows
 from auto_xdp.admin import approvals
 from auto_xdp.bpf.maps import (
     BpfGlobalRlMap, BpfPortPolicyMap, BpfSyncookieRuntimeMap, BpfRuntimeConfigMap, BpfUdpPortPolicyMap,
     XDP_CFG_FLAG_DROP_EVENTS_DISABLED,
 )
-from auto_xdp.config import parse_toml_config, load_toml_config, module_configs
+from auto_xdp.config import ConfigSnapshot, parse_toml_config, load_toml_config, module_configs
 from auto_xdp.discovery.listeners import get_listening_ports
 from auto_xdp.policy import resolve_desired_state
 from auto_xdp.telemetry.geoip import GeoIPResolver
 from auto_xdp.telemetry.relay_client import RelayClient
-from auto_xdp.telemetry.traffic import TrafficRow, _collect_top_traffic, _event_bytes
 from auto_xdp.tui.traffic import (
-    _clamp_event_top, _draw_cookie, _draw_drop_reasons, _draw_event_row,
-    _draw_events, _draw_top_traffic, _event_bottom_top, _event_window, _event_visible,
-    _resize_event_top, _event_capacity, _events_suppressed, _only_socket_events,
+    _clamp_event_top, _draw_cookie, _draw_drop_reasons,
+    _draw_events, _draw_top_traffic, _event_bottom_top, _event_page_size,
+    _resize_event_top, _events_suppressed,
 )
 from auto_xdp.tui.widgets import (
-    _add, _box, _clip, _color, _init_colors, _CP_GREEN, _CP_RED, _CP_YELLOW,
+    _add, _add_whole, _box, _clip, _color, _init_colors, _panel_footer, _CP_GREEN, _CP_RED, _CP_YELLOW,
     _CP_BLACK_ON_GREEN, _CP_BLACK_ON_YELLOW, _CP_WHITE_ON_RED,
-    _CP_CYAN, _CP_BLACK_ON_CYAN, _CP_MUTED, _CP_TEXT, _CP_SELECTED, POLL_DELAY_MS,
+    _CP_CYAN, _CP_BLACK_ON_CYAN, _CP_MUTED, _CP_TEXT, POLL_DELAY_MS,
+    ascii_glyphs_wanted, selected_attr, set_cursor, use_ascii_glyphs,
 )
-from auto_xdp.tui.metrics import HostMetrics, NetworkMetrics, ResourceSampler
+from auto_xdp.tui.metrics import NetworkMetrics, NetworkMonitor, graph_interval_seconds
 from auto_xdp.tui.maps import _draw_maps, _cells
 from auto_xdp.tui.layout import Column, table_columns, table_line
-from auto_xdp.tui.handlers import HandlerCache, HandlerInventory, collect_handlers, draw_handlers, handler_capacity
+from auto_xdp.tui.handlers import (
+    HandlerCache, HandlerInventory, HandlerRow, collect_handlers, draw_handlers, handler_capacity,
+)
 from auto_xdp.admin import handler_catalog
-from auto_xdp.tui.handler_editor import edit_handler
+from auto_xdp.tui.busy import Interrupted
+from auto_xdp.tui.handler_editor import edit_handler, install_handler
 from auto_xdp.tui.dashboard import (
-    _draw_network, _draw_system, _draw_header, _draw_footer, _number,
+    SCROLL_FRAME_MS, SCROLL_STEPS, TrafficScroll, _draw_network, _draw_header, _draw_footer, _number, health_issues,
 )
 from auto_xdp.tui.mouse import MouseAction, _enable_mouse, _disable_mouse, _mouse_action, _port_window_start
 
@@ -110,7 +114,7 @@ class TuiSnapshot:
     attach_targets: list[tuple[str, str]] = field(default_factory=list)
     collected_at: float = 0.0
     rates: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
-    host: HostMetrics = field(default_factory=HostMetrics)
+    hostname: str = field(default_factory=socket.gethostname)
     network: NetworkMetrics = field(default_factory=NetworkMetrics)
     stats: list[tuple[str, int, int, str]] = field(default_factory=list)
     maps: list[MapUsage] = field(default_factory=list)
@@ -151,14 +155,14 @@ def _ringbuf_cfg(path: str) -> dict[str, Any]:
     return cfg if isinstance(cfg, dict) else {}
 
 
-def _under_attack_enabled(path: str) -> bool:
-    cfg = _load_toml(path).get("under_attack", {})
+def _under_attack_enabled(settings: dict[str, Any]) -> bool:
+    cfg = settings.get("under_attack", {})
     return bool(cfg.get("enabled", False)) if isinstance(cfg, dict) else False
 
 
-def _excluded_counts(path: str) -> tuple[int, int]:
+def _excluded_counts(settings: dict[str, Any]) -> tuple[int, int]:
     """Return (excluded_ports, excluded_cidrs) from discovery config."""
-    discovery = _load_toml(path).get("discovery", {})
+    discovery = settings.get("discovery", {})
     if not isinstance(discovery, dict):
         return 0, 0
     ports = len(discovery.get("exclude_ports", []) or [])
@@ -257,6 +261,7 @@ def _collect_map_usage(
     high_churn_interval: float = HIGH_CHURN_MAP_COUNT_INTERVAL,
     map_info_interval: float = MAP_INFO_INTERVAL,
     sample_counts: bool = True,
+    global_ports: PortLists | None = None,
 ) -> list[MapUsage]:
     pin_dir = Path(bpf_pin_dir)
     if not pin_dir.exists():
@@ -265,7 +270,7 @@ def _collect_map_usage(
     cache = cache or MapUsageCache()
 
     try:
-        tcp_ports, udp_ports = read_xdp_ports(bpf_pin_dir)
+        tcp_ports, udp_ports = global_ports if global_ports is not None else read_xdp_ports(bpf_pin_dir)
     except Exception:
         tcp_ports, udp_ports = [], []
 
@@ -452,29 +457,29 @@ def _display_mode(mode: str) -> str:
 
 def _mode_attr(mode: str) -> int:
     if mode in {"xdp native", "xdp offload"}:
-        return curses.color_pair(_CP_GREEN)
+        return _color(_CP_GREEN)
     if mode == "xdp generic":
-        return curses.color_pair(_CP_YELLOW)
+        return _color(_CP_YELLOW)
     if mode.startswith("nftables fallback"):
-        return curses.color_pair(_CP_RED)
+        return _color(_CP_RED)
     if mode == "auto":
-        return curses.color_pair(_CP_CYAN)
+        return _color(_CP_CYAN)
     if mode in {"xdp off", "missing"}:
-        return curses.color_pair(_CP_RED)
+        return _color(_CP_RED)
     return curses.A_NORMAL
 
 
 def _mode_badge_attr(mode: str) -> int:
     if mode in {"xdp native", "xdp offload"}:
-        return curses.color_pair(_CP_BLACK_ON_GREEN) | curses.A_BOLD
+        return _color(_CP_BLACK_ON_GREEN) | curses.A_BOLD
     if mode == "xdp generic":
-        return curses.color_pair(_CP_BLACK_ON_YELLOW) | curses.A_BOLD
+        return _color(_CP_BLACK_ON_YELLOW) | curses.A_BOLD
     if mode.startswith("nftables fallback"):
-        return curses.color_pair(_CP_WHITE_ON_RED) | curses.A_BOLD
+        return _color(_CP_WHITE_ON_RED) | curses.A_BOLD
     if mode == "auto":
-        return curses.color_pair(_CP_BLACK_ON_CYAN) | curses.A_BOLD
+        return _color(_CP_BLACK_ON_CYAN) | curses.A_BOLD
     if mode in {"xdp off", "missing"}:
-        return curses.color_pair(_CP_WHITE_ON_RED) | curses.A_BOLD
+        return _color(_CP_WHITE_ON_RED) | curses.A_BOLD
     return curses.A_BOLD
 
 
@@ -509,8 +514,12 @@ def _collect_port_rows(
     *,
     include_processes: bool = True,
     interfaces: list[str] | None = None,
+    global_ports: PortLists | None = None,
 ) -> list[tuple[str, int, str, str, str]]:
-    tcp_ports, udp_ports = collect_ports(backend, bpf_pin_dir, nft_family, nft_table, interfaces=interfaces)
+    if backend == "xdp" and global_ports is not None:
+        tcp_ports, udp_ports = xdp_ports_for_interfaces(bpf_pin_dir, global_ports, interfaces)
+    else:
+        tcp_ports, udp_ports = collect_ports(backend, bpf_pin_dir, nft_family, nft_table, interfaces=interfaces)
     tcp_procs = lookup_port_procs("tcp", tcp_ports) if include_processes else {}
     udp_procs = lookup_port_procs("udp", udp_ports) if include_processes else {}
     tcp_policy = _read_policy(str(Path(bpf_pin_dir) / "tcp_port_policies"))
@@ -525,9 +534,11 @@ def _collect_port_rows(
     return rows
 
 
-def _collect_audit_rows(config_path: str) -> list[dict[str, Any]]:
-    snapshot = parse_toml_config(load_toml_config(config_path, strict=True))
-    desired = resolve_desired_state(get_listening_ports(config=snapshot), config=snapshot)
+def _collect_audit_rows(config: str | Path | ConfigSnapshot) -> list[dict[str, Any]]:
+    # Explicit approval actions pass the path to recheck the latest file.
+    if not isinstance(config, ConfigSnapshot):
+        config = parse_toml_config(load_toml_config(str(config), strict=True))
+    desired = resolve_desired_state(get_listening_ports(config=config), config=config)
     rows = []
     for decision in desired.exposure_decisions:
         endpoint = decision.endpoint
@@ -667,6 +678,18 @@ def _rows_to_prev(rows: list[tuple[str, int, int]]) -> dict[str, tuple[int, int]
     return {name: (packets, bytes_) for name, packets, bytes_ in rows}
 
 
+def _handler_inventory(
+    args: Any, backend: str, map_id: str, cache: HandlerCache, settings: dict[str, Any] | None = None,
+) -> HandlerInventory:
+    if settings is None:
+        settings = _load_toml(args.config)
+    inventory = collect_handlers(args.bpf_pin_dir, settings, cache, generation=map_id,
+                                 context=handler_catalog.Context.from_args(args))
+    if backend != "xdp" and "XDP backend inactive" not in inventory.status:
+        inventory.status = "XDP backend inactive · " + inventory.status
+    return inventory
+
+
 def _collect_snapshot(
     args: Any,
     prev_stats: dict[str, tuple[int, int]],
@@ -677,26 +700,30 @@ def _collect_snapshot(
     include_approvals: bool = False,
     include_handlers: bool = False,
     handler_cache: HandlerCache | None = None,
-    resource_sampler: ResourceSampler | None = None,
+    network_monitor: NetworkMonitor | None = None,
 ) -> tuple[TuiSnapshot, dict[str, tuple[int, int]], float]:
     ifaces = (args.iface or "").split() or []
     if not ifaces:
         ifaces = [autodetect_iface()]
     iface = ifaces[0]
-    config = parse_toml_config(load_toml_config(args.config, strict=True))
+    if network_monitor is not None:
+        network_monitor.configure(iface=iface)
+    settings = load_toml_config(args.config, strict=True)
+    config = parse_toml_config(settings)
+    under_attack = _under_attack_enabled(settings)
     inactive_mode = ""
     protection_error = ""
     try:
         backend = detect_backend(Path(args.bpf_pin_dir), Path(args.run_state_dir), ifaces, args.nft_family, args.nft_table)
     except RuntimeError as exc:
-        # Audit and observe intentionally have no data plane. Keep host metrics
+        # Audit and observe intentionally have no data plane. Keep interface metrics
         # and policy review available. An enforce-mode failure remains explicit
         # in the mode badge and footer; never infer audit from a missing backend.
         if config.POLICY_MODE not in {"audit", "observe"}:
             protection_error = f"Protection inactive: {exc}"
         backend = "inactive"
         inactive_mode = config.POLICY_MODE
-    map_id = read_xdp_map_id(args.bpf_pin_dir) if backend == "xdp" else "-"
+    map_id = "-"
     state_file = Path(args.run_state_dir) / "axdp_stats_tui.json"
     rows: list[tuple[str, int, int]] = []
     if backend != "inactive":
@@ -740,7 +767,7 @@ def _collect_snapshot(
     audit_rows: list[dict[str, Any]] = []
     audit_error = ""
     try:
-        audit_rows = _collect_audit_rows(args.config)
+        audit_rows = _collect_audit_rows(config)
     except Exception as exc:
         audit_error = f"audit: {exc}"
     approval_rows: list[dict[str, Any]] = []
@@ -752,17 +779,22 @@ def _collect_snapshot(
         except Exception as exc:
             audit_error = audit_error or f"approvals: {exc}"
 
-    cookie_cfg = module_configs(_load_toml(args.config)).get("syncookie", {})
+    cookie_cfg = module_configs(settings).get("syncookie", {})
     cookie_enabled = cookie_cfg.get("enabled") if isinstance(cookie_cfg, dict) else None
-    host, network = (resource_sampler.sample(iface, now) if resource_sampler is not None
-                     else (HostMetrics(), NetworkMetrics(iface=iface)))
     handler_inventory = handler_cache.inventory if handler_cache is not None else HandlerInventory()
     if include_handlers:
-        handler_inventory = collect_handlers(args.bpf_pin_dir, _load_toml(args.config),
-                                             handler_cache or HandlerCache(), generation=map_id,
-                                             context=handler_catalog.Context.from_args(args))
-        if backend != "xdp" and "XDP backend inactive" not in handler_inventory.status:
-            handler_inventory.status = "XDP backend inactive · " + handler_inventory.status
+        handler_inventory = _handler_inventory(args, backend, map_id, handler_cache or HandlerCache(), settings)
+    # Maps shows global occupancy. Ports applies per-interface allows and
+    # denies to those same arrays, with no cache carried to the next refresh.
+    global_ports = None
+    map_ports = None
+    if backend == "xdp":
+        try:
+            global_ports = read_xdp_ports(args.bpf_pin_dir)
+            map_ports = global_ports
+        except (OSError, RuntimeError):
+            # Maps is best effort. Ports must still retry and report errors.
+            map_ports = ([], [])
     snap = TuiSnapshot(
         backend=backend,
         policy_mode=config.POLICY_MODE,
@@ -774,14 +806,14 @@ def _collect_snapshot(
         attach_targets=attach_targets,
         collected_at=now,
         rates=rates,
-        host=host,
-        network=network,
+        network=network_monitor.latest() if network_monitor is not None else NetworkMetrics(iface=iface),
         stats=stats_rows,
         maps=_collect_map_usage(
             args.bpf_pin_dir,
-            under_attack=_under_attack_enabled(args.config),
+            under_attack=under_attack,
             cache=map_cache,
             sample_counts=not fast,
+            global_ports=map_ports,
         ),
         handlers=handler_inventory,
         ports=_collect_port_rows(
@@ -791,9 +823,10 @@ def _collect_snapshot(
             args.nft_table,
             include_processes=not fast,
             interfaces=ifaces,
+            global_ports=global_ports,
         ) if backend != "inactive" else _observed_port_rows(audit_rows),
-        excluded=_excluded_counts(args.config),
-        under_attack=_under_attack_enabled(args.config),
+        excluded=_excluded_counts(settings),
+        under_attack=under_attack,
         packet_events_enabled=_read_packet_events_enabled(str(Path(args.bpf_pin_dir) / "xdp_runtime_cfg")) if backend == "xdp" else None,
         cookie_configured=cookie_enabled if isinstance(cookie_enabled, bool) else None,
         cookie_runtime=_read_cookie_runtime(str(Path(args.bpf_pin_dir) / "sync_run_cfg")) if backend == "xdp" else None,
@@ -822,14 +855,19 @@ class SnapshotWorker:
         self._include_approvals = False
         self._include_handlers = False
         self._handler_cache = HandlerCache()
-        self._resources = ResourceSampler()
+        # Counts requests for a newer handler list than a collection already under way can give.
+        self._handler_epoch = 0
+        graph_interval = getattr(args, "graph_interval", None)
+        self.network = NetworkMonitor(self._interval if graph_interval is None else graph_interval)
 
     def start(self) -> None:
+        self.network.start()
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
         self._wakeup.set()
+        self.network.stop()
         self._thread.join(timeout=1.0)
 
     def wakeup(self) -> None:
@@ -848,14 +886,48 @@ class SnapshotWorker:
     def refresh_handlers(self) -> None:
         with self._lock:
             self._handler_cache.refreshed_at = None
+            self._handler_epoch += 1
         self.wakeup()
+
+    def observe_handlers(self) -> HandlerInventory:
+        """Read the handler list now and show it at once; for the thread that has just changed a handler.
+
+        The collector shows a change a cycle later at best, and a cycle
+        already under way may have read the kernel before the change.
+        """
+        with self._lock:
+            backend, map_id = self._snapshot.backend, self._snapshot.map_id
+            # Whether or not this reading succeeds, a cycle under way read before
+            # the change: it must not show its list, and the next one reads again.
+            self._handler_cache.refreshed_at = None
+            self._handler_epoch += 1
+        inventory = _handler_inventory(self._args, backend, map_id, HandlerCache())
+        with self._lock:
+            # Also what a cycle that leaves the list alone goes on showing.
+            self._handler_cache.inventory, self._handler_cache.refreshed_at = inventory, None
+            self._snapshot = replace(self._snapshot, handlers=inventory)
+        self.wakeup()
+        return inventory
 
     def get(self) -> tuple[TuiSnapshot, str]:
         with self._lock:
+            network = self.network.latest()
+            if network is not self._snapshot.network:
+                self._snapshot = replace(self._snapshot, network=network)
             return self._snapshot, self._error
 
-    def _set_result(self, snapshot: TuiSnapshot, error: str) -> None:
+    def handlers(self) -> HandlerInventory:
+        """The handler list now shown; the same object until a newer one is published."""
         with self._lock:
+            return self._snapshot.handlers
+
+    def _set_result(self, snapshot: TuiSnapshot, error: str, handler_epoch: int | None = None) -> None:
+        with self._lock:
+            if handler_epoch is not None and handler_epoch != self._handler_epoch:
+                # This collection began before a handler change was reported:
+                # keep what is shown and read the list again on the next cycle.
+                snapshot.handlers = self._snapshot.handlers
+                self._handler_cache.inventory, self._handler_cache.refreshed_at = snapshot.handlers, None
             self._snapshot = snapshot
             self._error = error
 
@@ -866,6 +938,7 @@ class SnapshotWorker:
                 with self._lock:
                     include_approvals = self._include_approvals
                     include_handlers = self._include_handlers
+                    handler_epoch = self._handler_epoch
                 snap, self._prev_stats, self._prev_ts = _collect_snapshot(
                     self._args,
                     self._prev_stats,
@@ -875,11 +948,11 @@ class SnapshotWorker:
                     include_approvals=include_approvals,
                     include_handlers=include_handlers,
                     handler_cache=self._handler_cache,
-                    resource_sampler=self._resources,
+                    network_monitor=self.network,
                 )
                 self._first_collect = False
                 snap.status = f"updated {_dt.datetime.now().strftime('%H:%M:%S')}"
-                self._set_result(snap, snap.protection_error)
+                self._set_result(snap, snap.protection_error, handler_epoch)
             except Exception as exc:
                 with self._lock:
                     self._error = str(exc)
@@ -905,30 +978,26 @@ class _WinSet:
     summary: Any
     ports: Any
     network: Any
-    system: Any
 
 
 def _make_win_set(stdscr: Any) -> _WinSet | None:
     h, w = stdscr.getmaxyx()
     if h < 20 or w < 80:
         return None
-    right_w = max(30, int(w * 0.34))
-    left_w = w - right_w - 1
     content_h = h - 3
-    network_h = max(6, content_h // 3)
-    ports_h = max(4, (content_h - network_h) // 2)
-    events_h = content_h - network_h - ports_h
-    summary_h = max(6, min(10, content_h // 3))
-    system_h = max(5, content_h // 3)
+    right_w = max(30, w * 34 // 100)
+    left_w = w - right_w - 1
+    top_h = max(7, content_h // 3)
+    middle_h = max(4, (content_h - top_h - 1) // 2)
+    bottom_h = content_h - top_h - middle_h
+    middle_y = 2 + top_h
     return _WinSet(
         h=h, w=w,
-        network=stdscr.derwin(network_h, left_w, 2, 0),
-        ports=stdscr.derwin(ports_h, left_w, 2 + network_h, 0),
-        events=stdscr.derwin(events_h, left_w, 2 + network_h + ports_h, 0),
-        summary=stdscr.derwin(summary_h, right_w, 2, left_w + 1),
-        system=stdscr.derwin(system_h, right_w, 2 + summary_h, left_w + 1),
-        maps=stdscr.derwin(content_h - summary_h - system_h, right_w,
-                         2 + summary_h + system_h, left_w + 1),
+        network=stdscr.derwin(top_h, left_w, 2, 0),
+        summary=stdscr.derwin(top_h, right_w, 2, left_w + 1),
+        ports=stdscr.derwin(middle_h, left_w, middle_y, 0),
+        maps=stdscr.derwin(middle_h, right_w, middle_y, left_w + 1),
+        events=stdscr.derwin(bottom_h, w, middle_y + middle_h, 0),
     )
 
 
@@ -943,19 +1012,18 @@ def _draw_summary(win: Any, snap: TuiSnapshot) -> None:
     h, w = win.getmaxyx()
     _box(win, "Protection", accent=_CP_GREEN)
     _add(win, 1, 2, _display_mode(snap.attach_mode), _mode_attr(snap.attach_mode) | curses.A_BOLD)
-    x = 2
-    targets = snap.attach_targets or [(snap.attach_target, snap.attach_mode)]
-    for idx, (target, mode) in enumerate(targets):
-        if idx:
-            _add(win, 2, x, " ")
-            x += 1
-        _add(win, 2, x, target, _mode_badge_attr(mode))
-        x += len(target)
+    if h >= 6:
+        x = 2
+        targets = snap.attach_targets or [(snap.attach_target, snap.attach_mode)]
+        for target, mode in targets:
+            _add(win, 2, x, target, _mode_badge_attr(mode))
+            x += len(target) + 1
     total = snap.rates.get("XDP_TOTAL", (None, None))[0]
     drop = snap.rates.get("XDP_DROP_TOTAL", (None, None))[0]
-    columns = table_columns(w - 4, (Column("label", 12, 2), Column("value", 10, 1, True)))
-    _add(win, 3, 2, table_line(columns, dict(label="Seen", value=f"{_number(total)} pps")), _color(_CP_CYAN))
-    _add(win, 4, 2, table_line(columns, dict(label="Drop", value=f"{_number(drop)} pps")), _color(_CP_RED) if drop else _color(_CP_MUTED))
+    columns = table_columns(w - 4, (Column("label", 10, 1), Column("value", 13, 1, True)))
+    rate_y = 3 if h >= 6 else 2
+    _add(win, rate_y, 2, table_line(columns, dict(label="Seen", value=f"{_number(total)} pps")), _color(_CP_CYAN))
+    _add(win, rate_y + 1, 2, table_line(columns, dict(label="Drop", value=f"{_number(drop)} pps")), _color(_CP_RED) if drop else _color(_CP_MUTED))
     if h >= 8:
         ratio = drop / total * 100 if drop is not None and total and 0 <= drop <= total else None
         text = "--" if ratio is None else f"{ratio:.1f}%"
@@ -966,10 +1034,10 @@ def _draw_summary(win: Any, snap: TuiSnapshot) -> None:
                                               value=f"{tcp} TCP / {udp} UDP")), _color(_CP_MUTED))
     if h >= 10:
         cookie = "unknown" if snap.cookie_runtime is None else "on" if snap.cookie_runtime[0] else "off"
-        _add(win, 7, 2, table_line(columns, dict(label="SYN cookie runtime", value=cookie)), _color(_CP_MUTED))
+        _add(win, 7, 2, table_line(columns, dict(label="SYN cookie" if w < 42 else "SYN cookie runtime", value=cookie)), _color(_CP_MUTED))
     suppressed = _events_suppressed(snap)
-    note = " packet records OFF " if suppressed else f" backend: {snap.backend} "
-    _add(win, h - 1, 2, note, _color(_CP_YELLOW) if suppressed else _color(_CP_MUTED))
+    note = "packet records OFF" if suppressed else f"backend: {snap.backend}"
+    _panel_footer(win, note, key="c", action="health", attr=_color(_CP_YELLOW if suppressed else _CP_MUTED))
 
 
 def _draw_audit_page(stdscr: Any, snap: TuiSnapshot, cursor: int, last_error: str) -> None:
@@ -990,9 +1058,9 @@ def _draw_audit_page(stdscr: Any, snap: TuiSnapshot, cursor: int, last_error: st
     scroll = _port_window_start(cursor, len(snap.audit_rows), visible)
     for idx, row in enumerate(snap.audit_rows[scroll:scroll + visible], start=2):
         action = str(row["action"]).upper()
-        attr = curses.color_pair(_CP_GREEN) if action == "ALLOW" else curses.color_pair(_CP_RED) | curses.A_BOLD
+        attr = _color(_CP_GREEN) if action == "ALLOW" else _color(_CP_RED) | curses.A_BOLD
         if scroll + idx - 2 == cursor:
-            attr = _color(_CP_SELECTED) | curses.A_BOLD
+            attr = selected_attr() | curses.A_BOLD
         endpoint = f"{row['bind_scope']}/{row['address']}:{row['port']}"
         line = table_line(columns, dict(action=action, protocol=str(row["protocol"]).upper(), endpoint=endpoint,
                                         zone=str(row["zone"]), subject=str(row["subject"]),
@@ -1004,7 +1072,7 @@ def _draw_audit_page(stdscr: Any, snap: TuiSnapshot, cursor: int, last_error: st
     _add(win, win.getmaxyx()[0] - 1, 2, footer, _color(_CP_MUTED))
     error = last_error or snap.audit_status
     if error:
-        _add(stdscr, stdscr.getmaxyx()[0] - 1, 0, _clip(error, stdscr.getmaxyx()[1]), curses.color_pair(_CP_RED) | curses.A_BOLD)
+        _add(stdscr, stdscr.getmaxyx()[0] - 1, 0, _clip(error, stdscr.getmaxyx()[1]), _color(_CP_RED) | curses.A_BOLD)
     stdscr.refresh()
 
 
@@ -1032,12 +1100,12 @@ def _draw_approvals_page(stdscr: Any, snap: TuiSnapshot, cursor: int, scroll: in
             scroll = cursor - visible + 1
     for idx, row in enumerate(rows[scroll:scroll + visible], start=2):
         status = str(row.get("status", "-"))
-        attr = curses.color_pair(_CP_YELLOW) if status == "pending" else curses.A_NORMAL
+        attr = _color(_CP_YELLOW) if status == "pending" else curses.A_NORMAL
         if status in {"rejected", "revoked"}:
-            attr = curses.color_pair(_CP_RED)
+            attr = _color(_CP_RED)
         row_idx = scroll + idx - 2
         if row_idx == cursor:
-            attr = (attr & ~curses.A_COLOR) | _color(_CP_SELECTED) | curses.A_BOLD
+            attr = (attr & ~curses.A_COLOR) | selected_attr() | curses.A_BOLD
         ports = ",".join(str(port) for port in row.get("ports", []))
         line = table_line(columns, dict(id=str(row["id"]), status=status, protocol=str(row["protocol"]).upper(),
                                         subject=str(row["subject"]), zone=str(row["zone"]), ports=ports, reason=str(row.get("reason", "-"))))
@@ -1047,14 +1115,14 @@ def _draw_approvals_page(stdscr: Any, snap: TuiSnapshot, cursor: int, scroll: in
         footer = "↑↓ select  root required for changes  a:audit  o:overview  q:quit"
     _add(win, win.getmaxyx()[0] - 1, 2, footer, _color(_CP_MUTED))
     if last_error:
-        _add(stdscr, stdscr.getmaxyx()[0] - 1, 0, _clip(last_error, stdscr.getmaxyx()[1]), curses.color_pair(_CP_RED) | curses.A_BOLD)
+        _add(stdscr, stdscr.getmaxyx()[0] - 1, 0, _clip(last_error, stdscr.getmaxyx()[1]), _color(_CP_RED) | curses.A_BOLD)
     stdscr.refresh()
 
 
 def _tui_prompt(stdscr: Any, label: str) -> str:
     stdscr.nodelay(False)
     curses.noecho()
-    curses.curs_set(1)
+    set_cursor(1)
     old_mouse_mask = 0
     try:
         _, old_mouse_mask = curses.mousemask(0)
@@ -1079,7 +1147,7 @@ def _tui_prompt(stdscr: Any, label: str) -> str:
                         break
                     occupied += cells
                     start -= 1
-                _add(stdscr, 3, 2, _clip(value[start:], available + 1), _color(_CP_SELECTED))
+                _add(stdscr, 3, 2, _clip(value[start:], available + 1), selected_attr())
                 _add(stdscr, h - 1, 2, " Enter confirm · Esc cancel · ←→ move · Ctrl-U clear ", _color(_CP_MUTED))
                 stdscr.move(3, min(w - 2, 2 + _cells(value[start:cursor])))
             stdscr.refresh()
@@ -1117,7 +1185,7 @@ def _tui_prompt(stdscr: Any, label: str) -> str:
                 cursor += len(key)
     finally:
         curses.noecho()
-        curses.curs_set(0)
+        set_cursor(0)
         stdscr.timeout(POLL_DELAY_MS)
         if old_mouse_mask:
             curses.mousemask(old_mouse_mask)
@@ -1157,13 +1225,14 @@ def _draw_ports(
     title = _port_filter_title(proto_filter, observed)
     _box(win, title, focused=focused)
     interior = max(0, w - 4)
-    with_limit = interior >= 64
+    with_limit = interior >= 44
+    gap = 1 if interior < 64 else 2
     specs = [Column("proto", 3, 0), Column("port", 5, 0, True), Column("service", 8, 2), Column("process", 10, 3)]
     if with_limit:
         specs.append(Column("limit", 14, 2))
-    columns = table_columns(interior, specs)
+    columns = table_columns(interior, specs, gap=gap)
     header = table_line(columns, dict(proto="P", port="PORT", service="SERVICE",
-                                     process="OWNER" if observed else "PROCESS", limit="LIMIT"))
+                                     process="OWNER" if observed else "PROCESS", limit="LIMIT"), gap=gap)
     _add(win, 1, 2, header, _color(_CP_MUTED))
     now = time.monotonic()
     display_rows = list(rows)
@@ -1186,14 +1255,14 @@ def _draw_ports(
         attr = curses.A_NORMAL
         if mark and mark[1] > now:
             if mark[0] == "added":
-                attr = curses.color_pair(_CP_YELLOW) | curses.A_BOLD
+                attr = _color(_CP_YELLOW) | curses.A_BOLD
             elif mark[0] == "removed":
-                attr = curses.color_pair(_CP_RED) | curses.A_BOLD
+                attr = _color(_CP_RED) | curses.A_BOLD
         if focused and start + idx - 2 == cursor:
-            attr = (attr & ~curses.A_COLOR) | _color(_CP_SELECTED) | curses.A_BOLD
+            attr = (attr & ~curses.A_COLOR) | selected_attr() | curses.A_BOLD
         if port == event_dport_filter:
             attr |= curses.A_BOLD
-        line = table_line(columns, dict(proto=proto, port=str(port), service=svc, process=proc, limit=limit))
+        line = table_line(columns, dict(proto=proto, port=str(port), service=svc, process=proc, limit=limit), gap=gap)
         _add(win, idx, 2, line, attr)
     excl_ports, excl_cidrs = excluded
     excl_parts = []
@@ -1201,17 +1270,16 @@ def _draw_ports(
         excl_parts.append(f"{excl_ports} port{'s' if excl_ports != 1 else ''}")
     if excl_cidrs:
         excl_parts.append(f"{excl_cidrs} src CIDR{'s' if excl_cidrs != 1 else ''}")
-    excl_hint = f"  excluded: {', '.join(excl_parts)}  (axdp exclude list)" if excl_parts else ""
-    footer = f" {start + bool(display_rows)}-{min(start + visible, len(display_rows))}/{len(display_rows)} · t TCP / u UDP "
+    footer = [f" {start + bool(display_rows)}-{min(start + visible, len(display_rows))}/{len(display_rows)} · t TCP / u UDP "]
     if observed:
-        footer += "· not filtering · a audit "
+        footer += ["· not filtering ", "· a audit "]
     if focused:
-        footer += "· enter events "
+        footer.append("· enter events ")
         if w >= 78:
-            footer += "· double-click details "
-    if w >= 100:
-        footer += excl_hint
-    _add(win, h - 1, 2, footer, _color(_CP_MUTED))
+            footer.append("· double-click details ")
+    if w >= 100 and excl_parts:
+        footer += [f"  excluded: {', '.join(excl_parts)}", "  (axdp exclude list)"]
+    _add_whole(win, h - 1, 2, footer, _color(_CP_MUTED))
 
 
 def _draw(
@@ -1237,6 +1305,9 @@ def _draw(
     handler_scroll: int = 0,
     map_bytes: bool = False,
     handler_cursor: int = -1,
+    event_detail: bool = False,
+    previous_network: NetworkMetrics | None = None,
+    chart_frame: int = SCROLL_STEPS,
 ) -> None:
     stdscr.erase()
     h, w = stdscr.getmaxyx()
@@ -1244,7 +1315,7 @@ def _draw(
         _add(stdscr, 0, 0, "Auto XDP · resize to at least 80x20")
         stdscr.refresh()
         return
-    _draw_header(stdscr, snap, page, _dt.datetime.now().strftime("%H:%M:%S"))
+    _draw_header(stdscr, snap, page, _dt.datetime.now().strftime("%H:%M:%S"), health_issues(snap, relay))
     _draw_footer(stdscr, snap, last_error, focus, page, mouse_enabled=mouse_enabled)
     maps_empty_reason = (f"{snap.policy_mode.upper()} mode: XDP inactive."
                          if snap.backend == "inactive" and snap.policy_mode in {"audit", "observe"} else "")
@@ -1268,7 +1339,8 @@ def _draw(
             _add(stdscr, 0, 0, "terminal too small; need at least 80x20")
         else:
             _draw_events(full_win, relay, snap, event_top, True,
-                         dport_filter=event_dport_filter, filter_scroll=event_filter_scroll)
+                         dport_filter=event_dport_filter, filter_scroll=event_filter_scroll,
+                         detail=event_detail, geoip=geoip)
         stdscr.refresh()
         return
     if page == "traffic":
@@ -1282,7 +1354,7 @@ def _draw(
         bot_h = fh - top_h
         top_win = full_win.derwin(top_h, fw, 0, 0)
         if last_error:
-            _add(stdscr, h - 1, 0, _clip(last_error, w), curses.color_pair(_CP_RED) | curses.A_BOLD)
+            _add(stdscr, h - 1, 0, _clip(last_error, w), _color(_CP_RED) | curses.A_BOLD)
         _draw_top_traffic(top_win, relay, geoip)
         if bot_h >= 4:
             bot_win = full_win.derwin(bot_h, fw, top_h, 0)
@@ -1291,7 +1363,7 @@ def _draw(
                 note = " packet events suppressed (under-attack config) "
                 bh, bw = bot_win.getmaxyx()
                 _add(bot_win, bh - 1, max(0, bw - len(note) - 2), note,
-                     curses.color_pair(_CP_WHITE_ON_RED) | curses.A_BOLD)
+                     _color(_CP_WHITE_ON_RED) | curses.A_BOLD)
         stdscr.refresh()
         return
     if page == "maps":
@@ -1311,23 +1383,19 @@ def _draw(
         _add(stdscr, 0, 0, "terminal too small; need at least 80x20")
         stdscr.refresh()
         return
-    _draw_network(wins.network, snap.network, snap)
-    _draw_system(wins.system, snap.host)
-    _draw_maps(wins.maps, snap.maps, map_scroll, focus == "maps", empty_reason=maps_empty_reason)
-    _draw_events(wins.events, relay, snap, event_top, focus == "events",
-                 dport_filter=event_dport_filter, filter_scroll=event_filter_scroll, compact=True)
+    _draw_network(wins.network, snap.network, snap, previous=previous_network, step=chart_frame)
     _draw_summary(wins.summary, snap)
-    _draw_ports(wins.ports, snap.ports, port_marks, port_filter,
-                cursor=port_cursor,
-                event_dport_filter=event_dport_filter,
-                focused=focus == "ports",
-                excluded=snap.excluded,
+    _draw_maps(wins.maps, snap.maps, map_scroll, focus == "maps", empty_reason=maps_empty_reason)
+    _draw_ports(wins.ports, snap.ports, port_marks, port_filter, cursor=port_cursor,
+                event_dport_filter=event_dport_filter, focused=focus == "ports", excluded=snap.excluded,
                 observed=snap.backend == "inactive", discovery_error=snap.audit_status)
+    _draw_events(wins.events, relay, snap, event_top, focus == "events",
+                 dport_filter=event_dport_filter, filter_scroll=event_filter_scroll, compact=True, geoip=geoip)
     stdscr.refresh()
 
 
 def _curses_main(stdscr: Any, args: Any) -> int:
-    curses.curs_set(0)
+    set_cursor(0)
     _init_colors()
     stdscr.bkgd(" ", _color(_CP_TEXT))
     stdscr.nodelay(True)
@@ -1350,6 +1418,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
     worker.start()
     map_scroll = 0
     map_bytes = False
+    event_detail = False
     handler_scroll = 0
     handler_cursor = 0
     handler_page_active = False
@@ -1367,18 +1436,23 @@ def _curses_main(stdscr: Any, args: Any) -> int:
     audit_cursor = 0
     approval_cursor = 0
     ui_error = geoip_error
+    # The complaint about a refused graph interval, and the message it replaced.
+    graph_error: tuple[str, str] | None = None
     wins: _WinSet | None = None
+    traffic_scroll = TrafficScroll()
+    last_chart_frame = SCROLL_STEPS
     last_draw_at = 0.0
     last_draw_state: tuple[Any, ...] | None = None
     last_reviewed_fingerprint = ""
 
     def _refresh_wins() -> bool:
-        nonlocal wins
+        nonlocal wins, traffic_scroll
         h, w = stdscr.getmaxyx()
         if wins is not None and wins.h == h and wins.w == w:
             return False
         stdscr.clear()
         wins = _make_win_set(stdscr)
+        traffic_scroll = TrafficScroll()
         return True
 
     _refresh_wins()
@@ -1487,6 +1561,9 @@ def _curses_main(stdscr: Any, args: Any) -> int:
             elif ch in (ord("b"), ord("B")) and page == "maps":
                 map_bytes = not map_bytes
                 ui_dirty = True
+            elif ch in (ord("d"), ord("D")) and page == "events":
+                event_detail = not event_detail
+                ui_dirty = True
             elif ch in (ord("v"), ord("V")):
                 page = "traffic" if page != "traffic" else "overview"
                 worker.show_approvals(False)
@@ -1495,6 +1572,22 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 handler_page_active = page == "handlers"
                 worker.show_handlers(handler_page_active)
             snap, worker_error = worker.get()
+            if page == "overview" and ch in (ord("g"), ord("G")):
+                answer = _tui_prompt(stdscr, f"Graph sample interval in seconds (currently {snap.network.interval:g}s)")
+                if answer:
+                    try:
+                        worker.network.configure(interval=graph_interval_seconds(answer))
+                    except ValueError as exc:
+                        covered = graph_error[1] if graph_error and ui_error == graph_error[0] else ui_error
+                        ui_error = str(exc)
+                        graph_error = (ui_error, covered)
+                    else:
+                        snap, worker_error = worker.get()
+                        # A valid interval withdraws that complaint only; any other message stays.
+                        if graph_error and ui_error == graph_error[0]:
+                            ui_error = graph_error[1]
+                        graph_error = None
+                ui_dirty = True
             if page == "audit" and snap.audit_fingerprint and not snap.audit_status \
                     and snap.audit_fingerprint != last_reviewed_fingerprint:
                 try:
@@ -1528,8 +1621,9 @@ def _curses_main(stdscr: Any, args: Any) -> int:
             if wins is not None:
                 map_visible = max(1, wins.h - 6) if page == "maps" else max(1, wins.maps.getmaxyx()[0] - 3)
                 event_height = wins.h - 3 if page == "events" else wins.events.getmaxyx()[0]
-                event_visible = max(1, _event_capacity(event_height, compact=page != "events",
-                    suppressed=_events_suppressed(snap), port_only=_only_socket_events(relay)))
+                event_visible = max(1, _event_page_size(event_height, relay, compact=page != "events",
+                    suppressed=_events_suppressed(snap), detail=event_detail, dport_filter=event_dport_filter,
+                    geoip=geoip))
                 if page in {"audit", "approvals"}:
                     event_visible = max(1, wins.h - 6)
             else:
@@ -1650,27 +1744,33 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 handler_scroll = max(0, min(limit, max(handler_cursor - visible + 1, min(handler_scroll, handler_cursor))))
                 if ch in (10, 13, curses.KEY_ENTER) and snap.handlers.rows:
                     try:
-                        ui_error = edit_handler(stdscr, snap.handlers.rows[handler_cursor], handler_catalog.Context.from_args(args), _tui_prompt)
+                        ui_error = edit_handler(stdscr, snap.handlers.rows[handler_cursor], handler_catalog.Context.from_args(args),
+                                                _tui_prompt, observe=worker.observe_handlers, shown=worker.handlers)
                     except (OSError, RuntimeError, ValueError) as exc:
                         ui_error = str(exc)
                     worker.refresh_handlers()
+                    # An Apply in the form has already published the list it read back.
+                    snap, worker_error = worker.get()
+                    last_error = ui_error or worker_error
                     ui_dirty = True
                 elif ch in (ord("i"), ord("I")):
                     try:
                         path = _tui_prompt(stdscr, "Install local .c/.o or package directory: ")
                         if path:
                             name = _tui_prompt(stdscr, "Module name (blank uses package/file name): ")
-                            _add(stdscr, stdscr.getmaxyx()[0] - 1, 0, "Installing and checking handler…", _color(_CP_SELECTED))
-                            stdscr.refresh()
                             context = handler_catalog.Context.from_args(args)
-                            module = handler_catalog.install(context, Path(path), name=name)
-                            from auto_xdp.tui.handlers import HandlerRow
+                            module = install_handler(stdscr, context, Path(path), name, worker.observe_handlers)
                             row = HandlerRow("AVAILABLE", module.target, None, module.name, "available", source=module.path, module=module)
-                            ui_error = edit_handler(stdscr, row, context, _tui_prompt) or f"Installed {module.id}."
+                            ui_error = edit_handler(stdscr, row, context, _tui_prompt, observe=worker.observe_handlers,
+                                                    shown=worker.handlers,
+                                                    message=f"Installed {module.id}; it is not loaded until you choose Apply.",
+                                                    ) or f"Installed {module.id}."
                     except (OSError, RuntimeError, ValueError) as exc:
                         ui_error = str(exc)
                     stdscr.clearok(True)
                     worker.refresh_handlers()
+                    snap, worker_error = worker.get()
+                    last_error = ui_error or worker_error
                     ui_dirty = True
                 elif ch in (ord("r"), ord("R")):
                     worker.refresh_handlers()
@@ -1725,6 +1825,12 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                     port_cursor = min(len(display_port_rows) - 1, port_cursor + scroll_step)
                     ui_dirty = True
             else:
+                event_step = event_visible
+                if (page == "events" and event_detail and event_dport_filter is None and wins is not None
+                        and ch in (curses.KEY_PPAGE, curses.KEY_NPAGE)):
+                    event_step = max(1, _event_page_size(wins.h - 3, relay, suppressed=_events_suppressed(snap),
+                        detail=True, edge=event_top - relay.events_offset, backward=ch == curses.KEY_PPAGE,
+                        geoip=geoip))
                 if ch == curses.KEY_UP:
                     if focus == "events":
                         if event_dport_filter is not None:
@@ -1748,7 +1854,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                         if event_dport_filter is not None:
                             event_filter_scroll = max(0, event_filter_scroll - event_visible)
                         else:
-                            event_top = max(relay.events_offset, event_top - event_visible)
+                            event_top = max(relay.events_offset, event_top - event_step)
                     else:
                         map_scroll = max(0, map_scroll - map_visible)
                     ui_dirty = True
@@ -1757,7 +1863,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                         if event_dport_filter is not None:
                             event_filter_scroll += event_visible
                         else:
-                            event_top = min(_event_bottom_top(relay, event_visible), event_top + event_visible)
+                            event_top = min(_event_bottom_top(relay, event_visible), event_top + event_step)
                     else:
                         map_scroll = min(map_scroll_max, map_scroll + map_visible)
                     ui_dirty = True
@@ -1766,6 +1872,10 @@ def _curses_main(stdscr: Any, args: Any) -> int:
             relay.poll()
             if (relay.events_offset, relay.events_end, relay.status) != relay_state_before:
                 ui_dirty = True
+                if page == "events" and event_detail and event_dport_filter is None and wins is not None:
+                    event_visible = max(1, _event_page_size(wins.h - 3, relay, detail=True,
+                                                           suppressed=_events_suppressed(snap), geoip=geoip))
+                    previous_event_visible = event_visible
             if relay.ports_dirty:
                 relay.ports_dirty = False
                 worker.wakeup()
@@ -1784,6 +1894,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 relay.status,
                 map_scroll,
                 map_bytes,
+                event_detail,
                 handler_scroll,
                 handler_cursor,
                 event_top,
@@ -1802,14 +1913,28 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 wins.w if wins is not None else 0,
             )
             now = time.monotonic()
+            live_chart = page == "overview" and wins is not None and not copy_mode
+            new_reading = live_chart and snap.network is not traffic_scroll.current
+            chart_frame = traffic_scroll.frame(snap.network if live_chart else None, now)
+            poll_ms = POLL_DELAY_MS
+            if live_chart:
+                poll_ms = round(1000 * min(poll_ms / 1000, snap.network.interval))
+                if chart_frame < SCROLL_STEPS:
+                    poll_ms = min(poll_ms, SCROLL_FRAME_MS)
+            stdscr.timeout(poll_ms)
             if ui_dirty or draw_state != last_draw_state or now - last_draw_at >= TUI_IDLE_REDRAW_INTERVAL:
                 _draw(stdscr, snap, relay, last_error, map_scroll, event_top, focus, port_marks, wins, port_filter, page, reasons_scroll, port_cursor, event_dport_filter, event_filter_scroll, audit_cursor, approval_cursor, geoip, mouse_enabled,
-                      handler_scroll=handler_scroll, map_bytes=map_bytes, handler_cursor=handler_cursor)
+                      handler_scroll=handler_scroll, map_bytes=map_bytes, handler_cursor=handler_cursor,
+                      event_detail=event_detail, previous_network=traffic_scroll.previous, chart_frame=chart_frame)
                 if copy_mode:
                     _draw_footer(stdscr, snap, "", focus, page, copy_mode=True)
                     stdscr.refresh()
                 last_draw_at = now
                 last_draw_state = draw_state
+            elif live_chart and wins is not None and (new_reading or chart_frame != last_chart_frame):
+                _draw_network(wins.network, snap.network, snap, previous=traffic_scroll.previous, step=chart_frame)
+                wins.network.refresh()
+            last_chart_frame = chart_frame
     finally:
         _disable_mouse()
         worker.stop()
@@ -1817,9 +1942,32 @@ def _curses_main(stdscr: Any, args: Any) -> int:
         geoip.close()
 
 
+def _check_terminal() -> None:
+    """Refuse a terminal curses cannot drive, saying what to change.
+
+    Left to curses these end as a bare error, or as an unreadable stream on a
+    terminal that cannot move its cursor.
+    """
+    # Only the output: curses takes keys from a pipe as well as from a terminal.
+    if not os.isatty(1):
+        raise RuntimeError("TUI requires an interactive terminal: stdout is not a terminal")
+    term = os.environ.get("TERM", "")
+    hint = "set TERM to your terminal's type (TERM=vt100 suits most serial consoles)"
+    try:
+        curses.setupterm(term=term or "unknown", fd=1)
+    except curses.error as exc:
+        raise RuntimeError(f"TUI cannot start: curses has no usable description of TERM={term or '(unset)'}; {hint}") from exc
+    if curses.tigetstr("cup") is None:
+        raise RuntimeError(f"TUI cannot start: TERM={term} cannot position the cursor; {hint}")
+
+
 def run_tui(args: Any) -> int:
+    if getattr(args, "graph_interval", None) is not None:
+        args.graph_interval = graph_interval_seconds(args.graph_interval)
     if os.name != "posix":
         raise RuntimeError("TUI requires a POSIX terminal")
+    _check_terminal()
+    use_ascii_glyphs(ascii_glyphs_wanted())
     rb_cfg = _ringbuf_cfg(args.config)
     if not args.socket:
         args.socket = str(rb_cfg.get("socket_path", DEFAULT_SOCKET))
@@ -1829,5 +1977,12 @@ def run_tui(args: Any) -> int:
     )
     try:
         return curses.wrapper(_curses_main, args)
+    except Interrupted as exc:
+        # Ctrl-C came while a handler change ran and the screen that showed it
+        # is gone: say how the change ended. The caller then ends the session
+        # as it does for Ctrl-C at any other moment (`axdp tui` exits 130).
+        if exc.ending:
+            print(f"Interrupted. {exc.ending}", file=sys.stderr)
+        raise
     except curses.error as exc:
-        raise RuntimeError("TUI requires an interactive terminal") from exc
+        raise RuntimeError(f"TUI stopped on a terminal error: {exc}") from exc

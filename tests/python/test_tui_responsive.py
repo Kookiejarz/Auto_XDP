@@ -71,9 +71,9 @@ def test_socket_only_event_history_also_uses_terminal_width(width):
 
 def test_overview_panels_grow_with_both_dimensions():
     wins = app._make_win_set(Canvas(90, 320))
-    assert wins.system.getmaxyx()[1] > 56
+    assert wins.maps.getmaxyx()[1] > 56
     assert wins.network.getmaxyx()[0] > 13
-    assert wins.system.getmaxyx()[0] > 13
+    assert wins.maps.getmaxyx()[0] > 13
 
 
 @pytest.mark.parametrize("width", [80, 140, 280, 360])

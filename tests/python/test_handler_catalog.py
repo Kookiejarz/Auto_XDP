@@ -596,3 +596,456 @@ def test_catalog_binding_attaches_configuration_to_both_runtime_entries(context)
         result = collect_handlers(str(context.bpf_pin_dir), data, HandlerCache(), context=context)
     gre = [row for row in result.rows if row.module and row.module.id == "gre"]
     assert {(row.kind, row.program_id) for row in gre} == {("SLOT", 11), ("TC_SLOT", 12)}
+
+
+# -- progress for an interactive caller ---------------------------------------
+
+def test_progress_names_each_step_of_a_custom_install_save_and_apply(context, compiler):
+    source = context.config.parent / "custom.c"
+    source.write_text("int x = PACKET_LIMIT;")
+    write_manifest(source.with_suffix(".handler.json"))
+    steps = []
+    with catalog.progress_to(steps.append):
+        module = catalog.install(context, source)
+    assert steps == ["waiting for other handler changes", "copying the package", "building and checking custom.c"]
+    with mock.patch.object(handlers, "handler_shared_maps", return_value=[]), \
+            mock.patch.object(handlers, "load_handler_object"), \
+            mock.patch.object(handlers, "cleanup_existing_port_handler"):
+        del steps[:]
+        with catalog.progress_to(steps.append):
+            assert catalog.configure(context, module, {}) == "Configuration saved; select Apply to activate it."
+        assert steps == ["waiting for other handler changes", "checking settings", "saving configuration"]
+        del steps[:]
+        with catalog.progress_to(steps.append):
+            assert catalog.configure(context, module, {}, apply=True) == "Applied custom at udp/30120."
+        assert steps == ["waiting for other handler changes", "checking settings", "building and checking main.c"
+                         if Path(module.path).name == "main.c" else "building and checking custom.c",
+                         "saving configuration", "loading into the kernel"]
+        del steps[:]
+        with catalog.progress_to(steps.append):
+            assert catalog.configure(context, module, {"enabled": False}, apply=True) == "Disabled custom at udp/30120."
+        assert steps[-2:] == ["saving configuration", "removing from the kernel"]
+        # Nothing is reported once the caller has stopped listening.
+        del steps[:]
+        catalog.configure(context, module, {"enabled": True}, apply=True)
+        assert steps == []
+
+
+@pytest.mark.parametrize("failure", [None, "apply"])
+def test_progress_follows_the_controller_through_a_managed_apply(context, failure):
+    (context.install_dir / "auto_xdp_start.sh").touch()
+    (context.config.parent / "auto_xdp.env").write_text(f'TOML_CONFIG="{context.config}"\nBPF_PIN_DIR="{context.bpf_pin_dir}"\n')
+    steps = []
+
+    def run(command, **kwargs):
+        steps.append(command[1] if command[0] == "systemctl" else "sync-once")
+        return subprocess.CompletedProcess(command, int(failure == "apply" and command[0] == "bash"), "", "")
+    with mock.patch.object(catalog, "_controller_commands", return_value=(["systemctl", "stop", "xdp-port-sync"], ["systemctl", "start", "xdp-port-sync"])), \
+            mock.patch.object(catalog.subprocess, "run", side_effect=run), catalog.progress_to(steps.append):
+        if failure:
+            with pytest.raises(RuntimeError, match="Runtime command failed"):
+                catalog._refresh_managed_runtime(context)
+        else:
+            catalog._refresh_managed_runtime(context)
+    assert steps == ["stopping the policy controller", "stop", "loading programs and syncing policy", "sync-once",
+                     "restarting the policy controller" if failure else "starting the policy controller", "start"]
+    # Without an installed controller the launcher still runs, and is still named.
+    del steps[:]
+    with mock.patch.object(catalog, "_controller_commands", return_value=None), \
+            mock.patch.object(catalog.subprocess, "run", side_effect=run), catalog.progress_to(steps.append):
+        if failure:
+            with pytest.raises(RuntimeError, match="Runtime command failed"):
+                catalog._refresh_managed_runtime(context)
+        else:
+            catalog._refresh_managed_runtime(context)
+    assert steps == ["loading programs and syncing policy", "sync-once"]
+
+
+@pytest.mark.parametrize("name,apply,mode,steps", [
+    ("icmp", True, "enforce", ["saving configuration", "the launcher", "verifying what was loaded"]),
+    ("syncookie", True, "enforce", ["saving configuration", "the launcher", "verifying what was loaded"]),
+    ("icmp", True, "audit", ["saving configuration", "the launcher"]),      # nothing is loaded, so nothing is verified
+    ("icmp", False, "enforce", ["saving configuration"]),
+])
+def test_progress_names_the_steps_of_a_built_in_module(context, monkeypatch, name, apply, mode, steps):
+    context.config.write_text(f'[policy]\nmode="{mode}"\n')
+    module = next(item for item in catalog.discover(context) if item.id == name)
+    heard = []
+    monkeypatch.setattr(catalog, "_refresh_managed_runtime", lambda context: heard.append("the launcher") or {})
+    monkeypatch.setattr(catalog, "_managed_result", lambda *args: "applied")
+    with catalog.progress_to(heard.append):
+        catalog.configure(context, module, {"enabled": True}, apply=apply)
+    assert heard == ["waiting for other handler changes", "checking settings", *steps]
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_a_faulty_or_absent_progress_listener_changes_nothing(context, monkeypatch, apply):
+    context.config.write_text('[policy]\nmode="enforce"\n')
+    module = next(item for item in catalog.discover(context) if item.id == "icmp")
+    refresh = mock.Mock(return_value={})
+    monkeypatch.setattr(catalog, "_refresh_managed_runtime", refresh)
+    monkeypatch.setattr(catalog.module_runtime, "verify_icmp", lambda *args, **kwargs: 42)
+    plain = catalog.configure(context, module, {"enabled": True}, apply=apply)
+    saved = context.config.read_text()
+    with catalog.progress_to(mock.Mock(side_effect=RuntimeError("the screen is gone"))) as nothing:
+        assert catalog.configure(context, module, {"enabled": True}, apply=apply) == plain
+    assert nothing is None and context.config.read_text() == saved
+    assert refresh.call_args_list == [mock.call(context)] * (2 * apply)      # same call, same arguments
+    # A conflict is still raised as itself, and nothing is listening afterwards.
+    with catalog.progress_to(lambda text: None):
+        with pytest.raises(config_file.ConfigConflictError):
+            catalog.configure(context, module, {"enabled": True}, apply=apply, expected_revision="stale")
+    assert not hasattr(catalog._PROGRESS, "report")
+
+
+def test_progress_is_heard_only_on_the_thread_that_asked(context):
+    import threading
+    heard, other = [], []
+    with catalog.progress_to(heard.append):
+        thread = threading.Thread(target=lambda: (catalog._phase("from another thread"),
+                                                  other.append(hasattr(catalog._PROGRESS, "report"))))
+        thread.start()
+        thread.join()
+        catalog._phase("from this thread")
+    assert heard == ["from this thread"] and other == [False]
+
+
+# -- a wait an interactive caller may give up ---------------------------------
+
+@pytest.fixture
+def another_change(context):
+    """The handler lock as another axdp holds it in the middle of a change; call the result to let go."""
+    context.handlers_dir.mkdir(parents=True)
+    import fcntl
+    import threading
+    fd = os.open(context.handlers_dir, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    released = []
+
+    def release():
+        if not released:
+            released.append(os.close(fd))
+    # A wait that is wrongly never given up then fails its test instead of hanging the suite.
+    safety = threading.Timer(10, release)
+    safety.start()
+    yield release
+    safety.cancel()
+    release()
+
+
+@pytest.fixture
+def icmp(context, monkeypatch):
+    context.config.write_text('[policy]\nmode="enforce"\n')
+    monkeypatch.setattr(catalog, "LOCK_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr(catalog, "_refresh_managed_runtime", mock.Mock(return_value={}))
+    # What configure returns says whether the locks taken under the handler lock would wait.
+    monkeypatch.setattr(catalog, "_managed_result", lambda *args: f"waits for inner locks: {not handlers._NONBLOCKING_LOCKS.get()}")
+    return next(item for item in catalog.discover(context) if item.id == "icmp")
+
+
+def _lock_attempts(monkeypatch, then=lambda attempts: None):
+    attempts, lock = [], handlers._handler_lock
+
+    def spy(root):
+        attempts.append(handlers._NONBLOCKING_LOCKS.get())
+        then(attempts)
+        return lock(root)
+    monkeypatch.setattr(handlers, "_handler_lock", spy)
+    return attempts
+
+
+def test_a_cancelled_wait_for_the_handler_lock_ends_with_nothing_saved_or_loaded(context, icmp, another_change, monkeypatch):
+    import threading
+    cancelled = threading.Event()
+    # Cancel only once the lock has been found taken and looked for again.
+    attempts = _lock_attempts(monkeypatch, lambda attempts: len(attempts) == 3 and cancelled.set())
+    saved, steps = context.config.read_text(), []
+    with catalog.progress_to(steps.append, cancelled):
+        with pytest.raises(handlers.HandlerBusy, match="Cancelled before the handler change began; nothing was saved or loaded"):
+            catalog.configure(context, icmp, {"enabled": True}, apply=True)
+    assert attempts == [True, True, True] and steps == ["waiting for other handler changes"]
+    assert context.config.read_text() == saved and not catalog._refresh_managed_runtime.called
+    assert not hasattr(catalog._PROGRESS, "cancelled")              # a later change on this thread waits as before
+    # Cancelled before it had even looked: the same, with a lock that is free.
+    another_change()
+    source = context.config.parent / "demo.c"
+    source.write_text("int x;")
+    with catalog.progress_to(steps.append, cancelled):
+        with pytest.raises(handlers.HandlerBusy, match="Cancelled before the handler change began"):
+            catalog.configure(context, icmp, {"enabled": True}, apply=True)
+        with pytest.raises(handlers.HandlerBusy, match="Cancelled before the handler change began"):
+            catalog.install(context, source, name="demo")
+    assert attempts == [True, True, True] and context.config.read_text() == saved
+    assert not (context.handlers_dir / "catalog/demo").exists()
+
+
+def test_a_wait_that_may_be_cancelled_still_takes_the_lock_when_it_comes_free(context, icmp, another_change, monkeypatch):
+    import threading
+    attempts = _lock_attempts(monkeypatch, lambda attempts: len(attempts) == 3 and another_change())
+    with catalog.progress_to(lambda text: None, threading.Event()):
+        # Only the wait is given up; what runs under the lock blocks on its own locks as always.
+        assert catalog.configure(context, icmp, {"enabled": True}, apply=True) == "waits for inner locks: True"
+    assert attempts == [True, True, True]
+    assert config_file.load_toml(context.config)["modules"]["icmp"]["enabled"] is True
+    # A change cancelled after it has taken the lock is seen through, with the lock held to its end.
+    import fcntl
+    cancelled = threading.Event()
+    excluded = []
+
+    def activate(context):
+        cancelled.set()
+        fd = os.open(context.handlers_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            excluded.append(True)
+        finally:
+            os.close(fd)
+        return {}
+    catalog._refresh_managed_runtime.side_effect = activate
+    with catalog.progress_to(lambda text: None, cancelled):
+        assert catalog.configure(context, icmp, {"enabled": False}, apply=True) == "waits for inner locks: True"
+    assert config_file.load_toml(context.config)["modules"]["icmp"]["enabled"] is False
+    assert excluded == [True]
+
+
+@pytest.mark.parametrize("listening", [False, True])
+def test_without_a_cancel_event_the_handler_lock_is_taken_exactly_as_before(context, icmp, another_change, monkeypatch, listening):
+    import contextlib
+    import threading
+    reached = threading.Event()
+    attempts = _lock_attempts(monkeypatch, lambda attempts: len(attempts) == 3 and reached.set())
+    listener = catalog.progress_to(lambda text: None) if listening else contextlib.nullcontext()
+    # A caller that never waits for locks is refused at once, in the loader's own words.
+    with listener, handlers.nonblocking_locks(), pytest.raises(handlers.HandlerBusy, match="Another loader holds the handler lock"):
+        catalog.configure(context, icmp, {"enabled": True}, apply=True)
+    assert attempts == [True]
+    with catalog.progress_to(lambda text: None, threading.Event()), handlers.nonblocking_locks(), \
+            pytest.raises(handlers.HandlerBusy, match="Another loader holds the handler lock"):
+        catalog.configure(context, icmp, {"enabled": True}, apply=True)
+    assert attempts == [True, True]
+    # Any other caller waits in the kernel for the other change to end: one blocking attempt, no polling.
+    done = []
+    listener = catalog.progress_to(lambda text: None) if listening else contextlib.nullcontext()
+
+    def change():
+        with listener:
+            done.append(catalog.configure(context, icmp, {"enabled": True}, apply=True))
+    thread = threading.Thread(target=change)
+    thread.start()
+    assert reached.wait(20)
+    thread.join(0.05)
+    assert thread.is_alive() and attempts == [True, True, False]
+    another_change()
+    thread.join(20)
+    assert done == ["waits for inner locks: True"] and attempts == [True, True, False]
+
+
+def _restartable(context, mode):
+    (context.install_dir / "auto_xdp_start.sh").touch()
+    (context.config.parent / "auto_xdp.env").write_text(
+        f'TOML_CONFIG="{context.config}"\nBPF_PIN_DIR="{context.bpf_pin_dir}"\n')
+    context.config.write_text(f'[policy]\nmode = "{mode}"\n')
+    context.run_state_dir.mkdir(exist_ok=True)
+    return mock.patch.object(catalog, "_controller_commands", return_value=(
+        ["systemctl", "stop", "xdp-port-sync"], ["systemctl", "start", "xdp-port-sync"]))
+
+
+def test_managed_apply_returns_only_when_the_restarted_controller_has_settled(context, monkeypatch):
+    # What Apply reports must be what stays: the restarted controller loads
+    # every module again, and ids read before that are replaced within seconds.
+    marker = context.run_state_dir / "backend_settled"
+    steps, polls = [], []
+
+    def run(command, **kwargs):
+        steps.append(command[1] if command[0] == "systemctl" else "sync-once")
+        if command[:2] == ["systemctl", "start"]:
+            # A mark the stopped controller left must be gone before the new one starts.
+            steps.append("stale mark present" if marker.exists() else "stale mark cleared")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    clock = [1000.0]
+
+    def sleep(seconds):
+        polls.append(seconds)
+        clock[0] += seconds
+        if steps[-1] == "waiting for the policy controller":
+            steps.append("poll")  # the phase is shown before the wait begins
+        if len(polls) == 3:
+            marker.write_text("222\n")  # the new launcher has selected its backend
+        assert len(polls) < 1000, "the wait does not end"
+
+    monkeypatch.setattr(catalog, "_daemon_matches", lambda context, pid, proc_root=None: True)
+    monkeypatch.setattr(catalog.time, "sleep", sleep)
+    monkeypatch.setattr(catalog.time, "monotonic", lambda: clock[0])
+    with _restartable(context, "enforce"), mock.patch.object(catalog.subprocess, "run", side_effect=run), \
+            catalog.progress_to(steps.append):
+        marker.write_text("111\n")  # left by the controller this change stops
+        catalog._refresh_managed_runtime(context)
+    assert steps == ["stopping the policy controller", "stop", "loading programs and syncing policy", "sync-once",
+                     "starting the policy controller", "start", "stale mark cleared",
+                     "waiting for the policy controller", "poll"]
+    assert polls == [catalog._SETTLE_POLL_SECONDS] * 3
+
+
+@pytest.mark.parametrize("mode", ["audit", "observe", None, PermissionError("denied"), ValueError("not TOML")])
+def test_managed_apply_does_not_wait_for_a_controller_that_selects_no_backend(context, monkeypatch, mode):
+    # Outside enforce mode the launcher leaves no mark; waiting would always
+    # time out. A configuration without a mode, or one that cannot be read, is
+    # not enforce to the launcher either.
+    monkeypatch.setattr(catalog, "_await_controller", mock.Mock(side_effect=AssertionError("waited")))
+    steps = []
+    with _restartable(context, mode if isinstance(mode, str) else "audit"), mock.patch.object(
+            catalog.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+            catalog.progress_to(steps.append):
+        if mode is None:
+            context.config.write_text("[daemon]\npreferred_backend = \"auto\"\n")
+        elif not isinstance(mode, str):
+            monkeypatch.setattr(catalog.config_file, "load_toml", mock.Mock(side_effect=mode))
+        catalog._refresh_managed_runtime(context)
+    assert steps[-1] == "starting the policy controller"
+
+
+def test_managed_apply_does_not_wait_after_a_failed_sync(context, monkeypatch):
+    monkeypatch.setattr(catalog, "_await_controller", mock.Mock(side_effect=AssertionError("waited")))
+
+    def run(command, **kwargs):
+        return subprocess.CompletedProcess(command, int(command[0] == "bash"), "", "sync failed")
+    with _restartable(context, "enforce"), mock.patch.object(catalog.subprocess, "run", side_effect=run):
+        with pytest.raises(RuntimeError, match="sync failed"):
+            catalog._refresh_managed_runtime(context)
+
+
+def test_a_controller_that_never_settles_fails_the_apply_after_the_bound(context, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(catalog.time, "monotonic", lambda: clock[0])
+
+    def sleep(seconds):
+        clock[0] += seconds
+        assert seconds > 0 and clock[0] - 1000.0 < 2 * catalog.CONTROLLER_SETTLE_SECONDS, "the wait has no bound"
+
+    monkeypatch.setattr(catalog.time, "sleep", sleep)
+    assert catalog.CONTROLLER_SETTLE_SECONDS == 90.0  # the bound `axdp enable` uses
+    with _restartable(context, "enforce"), mock.patch.object(
+            catalog.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+        with pytest.raises(RuntimeError, match="did not finish starting within 90 seconds") as failure:
+            catalog._refresh_managed_runtime(context)
+    assert "axdp status" in str(failure.value)
+    assert 90.0 <= clock[0] - 1000.0 < 90.0 + 2 * catalog._SETTLE_POLL_SECONDS
+
+
+def test_controller_settled_requires_a_live_controller_behind_the_mark(context, tmp_path):
+    marker = context.run_state_dir / "backend_settled"
+    context.run_state_dir.mkdir(exist_ok=True)
+    proc = tmp_path / "proc"
+    script = context.install_dir / "xdp_port_sync.py"
+    script.touch()
+    context.config.touch()
+    daemon = b"\x00".join(part.encode() for part in (
+        "python3", str(script), "--config", str(context.config), "--watch")) + b"\x00"
+    assert not catalog._controller_settled(context, context.run_state_dir, proc)  # no mark yet
+    for pid in ("0", "1"):  # never a controller, whatever /proc says about them
+        (proc / pid).mkdir(parents=True)
+        (proc / pid / "cmdline").write_bytes(daemon)
+    for text in ("", "not a pid\n", "0\n", "1\n"):
+        marker.write_text(text)
+        assert not catalog._controller_settled(context, context.run_state_dir, proc), text
+    marker.write_text("4242\n")
+    assert not catalog._controller_settled(context, context.run_state_dir, proc)  # the process is gone
+    (proc / "4242").mkdir(parents=True)
+    (proc / "4242/cmdline").write_bytes(b"sleep\x00600\x00")
+    assert not catalog._controller_settled(context, context.run_state_dir, proc)  # the pid now belongs to something else
+    (proc / "4242/cmdline").write_bytes(daemon)
+    assert catalog._controller_settled(context, context.run_state_dir, proc)
+
+
+def test_apply_reports_a_controller_that_did_not_settle_as_a_failed_activation(context, monkeypatch):
+    module = next(item for item in catalog.discover(context) if item.kind == "icmp")
+    monkeypatch.setattr(catalog, "_refresh_managed_runtime", mock.Mock(side_effect=RuntimeError(
+        "The policy controller was restarted but did not finish starting within 90 seconds; check 'axdp status'")))
+    with pytest.raises(catalog.ActivationError, match="did not finish starting"):
+        catalog.configure(context, module, {"enabled": True}, apply=True)
+
+
+def test_managed_apply_waits_whatever_the_case_of_the_mode_and_in_the_launchers_run_directory(context, monkeypatch, tmp_path):
+    # The launcher lowercases the mode and takes RUN_STATE_DIR from its
+    # environment file; a wait keyed differently is skipped or never ends.
+    elsewhere = tmp_path / "moved-run"
+    elsewhere.mkdir()
+    waited = []
+    monkeypatch.setattr(catalog, "_await_controller", lambda context, run_state_dir: waited.append(run_state_dir))
+    with _restartable(context, "Enforce"), mock.patch.object(
+            catalog.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+        env = context.config.parent / "auto_xdp.env"
+        env.write_text(env.read_text() + f'RUN_STATE_DIR="{elsewhere}"\n')
+        (elsewhere / "backend_settled").write_text("111\n")
+        catalog._refresh_managed_runtime(context)
+        assert waited == [elsewhere] and not (elsewhere / "backend_settled").exists()
+        env.write_text(f'TOML_CONFIG="{context.config}"\nBPF_PIN_DIR="{context.bpf_pin_dir}"\n')
+        catalog._refresh_managed_runtime(context)
+    assert waited == [elsewhere, context.run_state_dir]
+
+
+def test_managed_apply_without_a_supervised_controller_never_waits(context, monkeypatch):
+    # Nobody writes the mark on a host whose controller this install does not manage.
+    monkeypatch.setattr(catalog, "_await_controller", mock.Mock(side_effect=AssertionError("waited")))
+    with _restartable(context, "enforce"), mock.patch.object(catalog, "_controller_commands", return_value=None), \
+            mock.patch.object(catalog.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+        catalog._refresh_managed_runtime(context)
+
+
+def test_a_mark_that_cannot_be_cleared_does_not_pass_for_the_new_controller(context, monkeypatch):
+    # Only the process behind the mark makes it count: here the stopped
+    # controller's mark stays, and names a process that is gone.
+    marker = context.run_state_dir / "backend_settled"
+    clock = [1000.0]
+    real_unlink = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self == marker:
+            raise PermissionError("immutable")
+        return real_unlink(self, *args, **kwargs)
+
+    def sleep(seconds):
+        clock[0] += seconds
+        assert clock[0] - 1000.0 < 2 * catalog.CONTROLLER_SETTLE_SECONDS, "the wait has no bound"
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(catalog.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(catalog.time, "sleep", sleep)
+    with _restartable(context, "enforce"), mock.patch.object(
+            catalog.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+        marker.write_text("4194000\n")  # no such process
+        with pytest.raises(RuntimeError, match="did not finish starting"):
+            catalog._refresh_managed_runtime(context)
+
+
+def test_apply_reports_the_program_the_restarted_controller_loaded(context, monkeypatch):
+    # End to end: the launcher run loads program A, the restarted controller
+    # replaces it with B while Apply waits, and Apply names B. Written with a
+    # capital to show the mode is read as the launcher reads it.
+    module = next(item for item in catalog.discover(context) if item.kind == "icmp")
+    marker = context.run_state_dir / "backend_settled"
+    program = ["none"]
+    steps = []
+
+    def run(command, **kwargs):
+        if command[0] == "bash":
+            program[0] = "A"
+        steps.append(command[1] if command[0] == "systemctl" else "sync-once")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def sleep(seconds):
+        steps.append("poll")
+        program[0] = "B"
+        marker.write_text("222\n")
+
+    monkeypatch.setattr(catalog, "_daemon_matches", lambda context, pid, proc_root=None: True)
+    monkeypatch.setattr(catalog.time, "sleep", sleep)
+    monkeypatch.setattr(catalog.module_runtime, "verify_icmp", lambda root, enabled: program[0])
+    with _restartable(context, "Enforce"), mock.patch.object(catalog.subprocess, "run", side_effect=run), \
+            catalog.progress_to(steps.append):
+        result = catalog.configure(context, module, {"enabled": True}, apply=True)
+    assert result == "ICMP applied; program B protects IPv4 and IPv6 Echo Replies."
+    assert steps[-5:] == ["starting the policy controller", "start", "waiting for the policy controller",
+                          "poll", "verifying what was loaded"]

@@ -7,7 +7,7 @@ from typing import Any, TYPE_CHECKING
 
 from auto_xdp.admin.formatting import human_bytes
 from auto_xdp.tui.widgets import (
-    _add, _box, _clip, _color, _meter, _CP_MUTED, _CP_RED, _CP_YELLOW, _CP_GRAPH_RX,
+    _add, _add_whole, _box, _clip, _color, _meter, _CP_MUTED, _CP_RED, _CP_YELLOW, _CP_GRAPH_RX,
 )
 
 if TYPE_CHECKING:
@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 
 _FIXED = {"array", "percpu_array", "prog_array"}
 _SAMPLED = {"sampled", "cached", "attack cached"}
-_TITLES = {"name": "map", "type": "type", "id": "id", "used": "used",
-           "max": "max", "usage": "usage", "memory": "memory", "source": "count source"}
+_TITLES = {"name": "MAP", "type": "TYPE", "id": "ID", "used": "USED",
+           "max": "MAX", "usage": "USAGE", "memory": "MEMORY", "source": "COUNT SOURCE"}
 _RIGHT = {"id", "used", "max", "memory"}
 
 
@@ -123,9 +123,9 @@ def _draw_maps(win: Any, rows: list[MapUsage], scroll: int, focused: bool, *, ex
         header = (" " * gap).join(_field(_TITLES[key], width, key in _RIGHT) for key, width in columns)
     else:
         name_width = max(1, available - (30 if compact_memory else 17))
-        header = f"{_field('map', name_width)} {'entries':>10} {'%':>5}"
+        header = f"{_field('MAP', name_width)} {'ENTRIES':>10} {'USE':>5}"
         if compact_memory:
-            header += f" {'memory':>12}"
+            header += f" {'MEMORY':>12}"
     _add(win, 1, 2, header, _color(_CP_MUTED))
     visible = max(0, h - 3)
     scroll = max(0, min(scroll, max(0, len(rows) - visible)))
@@ -155,7 +155,10 @@ def _draw_maps(win: Any, rows: list[MapUsage], scroll: int, focused: bool, *, ex
                 capacity = f"skip/{_short_count(row.maximum)}"
             if row.note in _SAMPLED:
                 capacity = "~" + capacity
-            usage = "fixed" if fixed else "--" if row.pct is None else f"{row.pct:.1f}"
+            # A small panel has no room for a meter: whole percents, and "<1%"
+            # for a table that is in use but nowhere near its capacity.
+            usage = ("fixed" if fixed else "--" if row.pct is None else "0%" if row.pct <= 0
+                     else "<1%" if row.pct < 1 else f"{row.pct:.0f}%")
             text = f"{_field(row.name, name_width)} {_field(capacity, 10, True)} {_field(usage, 5, True)}"
             if compact_memory:
                 text += " " + _field(value["memory"], 12, True)
@@ -177,15 +180,15 @@ def _draw_maps(win: Any, rows: list[MapUsage], scroll: int, focused: bool, *, ex
     if not known:
         total = "--"
     action = "m back" if expanded else "m expand"
-    footer = f" {scroll + bool(rows)}-{min(scroll + visible, len(rows))}/{len(rows)} · {action}"
+    footer = [f" {scroll + bool(rows)}-{min(scroll + visible, len(rows))}/{len(rows)} · {action}"]
     if expanded:
-        footer += f" · b {'units' if exact_bytes else 'bytes'} · reported {total}"
+        footer += [f" · b {'units' if exact_bytes else 'bytes'}", f" · reported {total}"]
         if known:
-            footer += f" ({total_mem:,} B)"
+            footer.append(f" ({total_mem:,} B)")
         if unknown:
-            footer += f" + {unknown} unknown"
+            footer.append(f" + {unknown} unknown")
     else:
-        footer += f" · {total}"
+        footer.append(f" · {total}")
     if wide and w >= 140:
-        footer += " · pinned maps only; inner/unpinned maps excluded"
-    _add(win, h - 1, 2, footer, _color(_CP_MUTED))
+        footer.append(" · pinned maps only; inner/unpinned maps excluded")
+    _add_whole(win, h - 1, 2, footer, _color(_CP_MUTED))

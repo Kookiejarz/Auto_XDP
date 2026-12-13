@@ -67,7 +67,12 @@ class GeoIPResolver:
         try:
             maxminddb = importlib.import_module("maxminddb")
         except (ImportError, OSError) as exc:
-            resolver._errors["reader"] = f"optional maxminddb unavailable: {_text(str(exc))}"
+            # The installer provides the reader once [geoip] is enabled. A
+            # package that is simply absent needs no more said; one that is
+            # there and does not load does.
+            absent = isinstance(exc, ModuleNotFoundError) and exc.name == "maxminddb"
+            resolver._errors["reader"] = "maxminddb unavailable; rerun setup_xdp.sh for it" + (
+                "" if absent else f" ({_text(str(exc))})")
             return resolver
         for kind, path in paths.items():
             reader = None
@@ -89,6 +94,11 @@ class GeoIPResolver:
                     except Exception:
                         pass
         return resolver
+
+    @property
+    def databases(self) -> tuple[str, ...]:
+        """Kinds of database ("country", "asn") lookups can use; none while disabled, unusable or closed."""
+        return tuple(self._readers)
 
     @property
     def status(self) -> str:

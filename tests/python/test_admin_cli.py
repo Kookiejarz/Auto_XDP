@@ -39,6 +39,23 @@ def test_monitor_interface_selection(command, configured, override, expected):
     assert admin_cli.build_parser().parse_args(argv).iface == expected
 
 
+def test_tui_interrupt_exits_quietly(tmp_path, capsys):
+    with mock.patch("auto_xdp.tui.app.run_tui", side_effect=KeyboardInterrupt):
+        assert admin_cli.main(["--config", str(tmp_path / "config.toml"), "tui"]) == 130
+    assert capsys.readouterr().err == ""
+
+
+def test_tui_graph_interval_is_independent_of_inventory():
+    args = admin_cli.build_parser().parse_args(["--config", "/unused", "tui", "--interval", "5", "--graph-interval", "0.5"])
+    assert (args.interval, args.graph_interval) == (5, 0.5)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "0.05", "nan", "inf"])
+def test_invalid_tui_graph_interval_reports_error_before_opening_terminal(value, capsys):
+    assert admin_cli.main(["--config", "/unused", "tui", "--graph-interval", value]) == 1
+    assert "at least 0.1 seconds" in capsys.readouterr().err
+
+
 class AdminCliTests(unittest.TestCase):
     def test_shared_management_clients_work_without_importing_cli(self):
         # A fresh interpreter catches both direct and delayed imports of the CLI.
@@ -182,6 +199,10 @@ with tempfile.TemporaryDirectory() as directory:
             pin_dir.mkdir(parents=True)
             run_dir.mkdir()
             (pin_dir / "prog").write_text("")
+            staged = [pin_dir.with_name(f"xdp_fw{suffix}") for suffix in ("_next", "_rollback", "_verifier")]
+            for directory in staged:
+                directory.mkdir()
+                (directory / "prog").write_text("")
             env_config.write_text(f'IFACES="eth0"\nRUNTIME_STATE="{root / "runtime.json"}"\n')
             attached = {"eth0": 77}
 
@@ -200,6 +221,7 @@ with tempfile.TemporaryDirectory() as directory:
                 messages = admin_runtime.deactivate_runtime(context)
 
             self.assertFalse(pin_dir.exists())
+            self.assertEqual([directory for directory in staged if directory.exists()], [])
             self.assertIn("detached Auto XDP from eth0", messages)
 
     def test_deactivate_runtime_refuses_unknown_or_multiple_modes(self):
@@ -289,7 +311,7 @@ with tempfile.TemporaryDirectory() as directory:
             pin_dir = root / "sys" / "fs" / "bpf" / "xdp_fw"
             pin_dir.mkdir(parents=True)
             (pin_dir / "prog").write_text("")
-            env_config.write_text('IFACES="eth0"\n')
+            env_config.write_text(f'IFACES="eth0"\nRUNTIME_STATE="{root / "runtime.json"}"\n')
             context = admin_runtime.RuntimeContext(env_config, pin_dir, root / "run", "inet", "auto_xdp")
 
             with mock.patch.object(admin_runtime, "_pinned_xdp_program_id", return_value=77), \
@@ -309,13 +331,17 @@ with tempfile.TemporaryDirectory() as directory:
             config_path.write_text('[policy]\nmode = "audit"\n')
             env_config.write_text(
                 f'IFACES="eth0"\nTOML_CONFIG="{config_path}"\nINSTALL_DIR="{install_dir}"\n'
+                f'RUNTIME_STATE="{root / "runtime.json"}"\nMACHINE_STATE="{root / "machine.json"}"\n'
+                f'INSTALL_TRANSACTION_FILE="{root / "install-transaction.json"}"\n'
             )
             context = admin_runtime.RuntimeContext(
                 env_config, root / "bpf", root / "run", "inet", "auto_xdp"
             )
 
+            # The machine's own interfaces must not decide the report.
             with mock.patch.object(admin_runtime, "detect_backend", side_effect=RuntimeError("none")), \
-                 mock.patch.object(admin_runtime, "_iface_xdp_state", return_value="off"):
+                 mock.patch.object(admin_runtime, "_iface_xdp_state", return_value="off"), \
+                 mock.patch.object(admin_runtime, "read_system_links", return_value=[]):
                 report = admin_runtime.collect_backend_report(context)
 
             self.assertEqual(report.backend, "inactive")
@@ -330,7 +356,8 @@ with tempfile.TemporaryDirectory() as directory:
             env = root / "env"
             config = root / "config.toml"
             config.write_text('[policy]\nmode="enforce"\n')
-            env.write_text(f'IFACES="eth0"\nMACHINE_STATE="{machine}"\nRUNTIME_STATE="{runtime}"\nTOML_CONFIG="{config}"\nINSTALL_DIR="{root}"\n')
+            env.write_text(f'IFACES="eth0"\nMACHINE_STATE="{machine}"\nRUNTIME_STATE="{runtime}"\nTOML_CONFIG="{config}"\nINSTALL_DIR="{root}"\n'
+                           f'INSTALL_TRANSACTION_FILE="{root / "install-transaction.json"}"\n')
             runtime.write_text(json.dumps({"healthy": True, "interfaces": {"eth0": {"program_id": 10}}}))
             context = admin_runtime.RuntimeContext(env, root / "bpf", root / "run", "inet", "auto_xdp")
             links = [{"ifname": name, "flags": ["UP"], "link_type": "ether"}
@@ -361,13 +388,108 @@ with tempfile.TemporaryDirectory() as directory:
                 elif isinstance(inventory, ValueError):
                     self.assertEqual(report.interface_discovery_error, "query failed")
 
+    def test_backend_report_explains_an_nftables_fallback_and_how_to_retry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            runtime, env, config = (root / name for name in ("runtime.json", "env", "config.toml"))
+            env.write_text(f'IFACES="eth0"\nRUNTIME_STATE="{runtime}"\nTOML_CONFIG="{config}"\nINSTALL_DIR="{root}"\n'
+                           f'MACHINE_STATE="{root / "machine.json"}"\n'
+                           f'INSTALL_TRANSACTION_FILE="{root / "install-transaction.json"}"\n')
+            context = admin_runtime.RuntimeContext(env, root / "bpf", root / "run", "inet", "auto_xdp")
+            reason = "XDP activation failed: XDP attach failed on eth0: native [unsupported, exit 2]: no driver support"
+            cases = (
+                # label, preferred, backend, recorded state, expected origin, retry text
+                ("automatic", "auto", "nftables",
+                 {"requested_backend": "auto", "fallback_reason": reason, "fallback_origin": "runtime"},
+                 "runtime", "automatic fallback; 'axdp restart' or a reboot tries XDP again"
+                 ' (daemon.preferred_backend = "nftables" stops the attempts)'),
+                ("installer", "auto", "nftables",
+                 {"requested_backend": "auto", "fallback_reason": "compiled XDP object not found",
+                  "fallback_origin": "installer"},
+                 "installer", "selected by the installer; run the installer again"),
+                ("schema 1 installer", "auto", "nftables",
+                 {"requested_backend": "auto", "fallback_reason": "BPF object compilation failed"},
+                 "installer", "selected by the installer"),
+                ("explicit nftables", "nftables", "nftables",
+                 {"requested_backend": "nftables", "fallback_origin": "installer",
+                  "fallback_reason": "explicitly selected by daemon.preferred_backend"}, "installer", None),
+                # Recorded for preferred_backend = "nftables"; the launcher no longer keeps it.
+                ("other request", "auto", "nftables",
+                 {"requested_backend": "nftables", "fallback_origin": "installer",
+                  "fallback_reason": "explicitly selected by daemon.preferred_backend"}, None, None),
+                ("data plane off", "auto", "inactive",
+                 {"requested_backend": "auto", "fallback_reason": reason, "fallback_origin": "runtime"},
+                 "runtime", None),
+                ("no fallback", "auto", "nftables", {"requested_backend": "auto"}, None, None),
+                ("unknown origin", "auto", "nftables",
+                 {"requested_backend": "auto", "fallback_reason": reason, "fallback_origin": "operator"},
+                 None, None),
+                ("origin without reason", "auto", "nftables",
+                 {"requested_backend": "auto", "fallback_origin": "runtime"}, None, None),
+                # nftables covers an attempt that may still be running: the
+                # usual hint would have the operator restart into it.
+                ("attempt unfinished", "auto", "nftables",
+                 {"requested_backend": "auto", "fallback_origin": "runtime",
+                  "fallback_reason": "XDP activation is in progress or was interrupted"},
+                 "runtime", "a start is attempting XDP now, or was interrupted while doing so;"
+                 " if no start is running, 'axdp restart' or a reboot tries XDP again"),
+            )
+            for label, preferred, backend, state, origin, retry in cases:
+                config.write_text(f'[policy]\nmode="enforce"\n[daemon]\npreferred_backend="{preferred}"\n')
+                runtime.write_text(json.dumps({"healthy": True, "active_backend": "nftables", **state}))
+                detect = {"return_value": backend} if backend != "inactive" else {"side_effect": RuntimeError("none")}
+                if backend == "inactive":
+                    config.write_text(f'[policy]\nmode="audit"\n[daemon]\npreferred_backend="{preferred}"\n')
+                with self.subTest(case=label), \
+                     mock.patch.object(admin_runtime, "read_system_links", return_value=[]), \
+                     mock.patch.object(admin_runtime, "detect_backend", **detect), \
+                     mock.patch.object(admin_runtime, "_nft_policy_schema", return_value="policy_schema_v2"), \
+                     mock.patch.object(admin_runtime, "_iface_xdp_state", return_value="off"):
+                    report = admin_runtime.collect_backend_report(context)
+                    text = admin_runtime.render_backend_text(report)
+                    payload = json.loads(admin_runtime.render_backend_json(report))
+                    self.assertTrue(report.healthy)
+                    self.assertEqual(report.fallback_origin, origin)
+                    self.assertEqual(payload["fallback_origin"], origin)
+                    self.assertEqual(payload["fallback_reason"], state.get("fallback_reason"))
+                    if state.get("fallback_reason"):
+                        self.assertIn(f"Fallback  : {state['fallback_reason']}", text)
+                    else:
+                        self.assertNotIn("Fallback", text)
+                    if retry:
+                        self.assertIn(f"Retry XDP : {retry}", text)
+                        self.assertEqual(text.count("Retry XDP"), 1)
+                    else:
+                        self.assertNotIn("Retry XDP", text)
+
+    def test_deactivate_runtime_forgets_the_held_fallback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env_config = root / "auto_xdp.env"
+            run_dir = root / "run"
+            run_dir.mkdir()
+            env_config.write_text(f'IFACES="eth0"\nRUNTIME_STATE="{root / "runtime.json"}"\n')
+            for name in ("backend", "xdp_mode", "xdp_fallback", "unrelated"):
+                (run_dir / name).write_text("x\n")
+            context = admin_runtime.RuntimeContext(
+                env_config, root / "sys" / "fs" / "bpf" / "xdp_fw", run_dir, "inet", "auto_xdp"
+            )
+            with mock.patch.object(admin_runtime, "_pinned_xdp_program_id", return_value=None), \
+                 mock.patch.object(admin_runtime, "_iface_xdp_program_id", return_value=None), \
+                 mock.patch.object(admin_runtime, "_all_interface_names", return_value=[]), \
+                 mock.patch.object(admin_runtime, "_command_exists", return_value=False):
+                admin_runtime.deactivate_runtime(context)
+            # The next enforced start must attempt XDP again.
+            self.assertEqual(sorted(path.name for path in run_dir.iterdir()), ["unrelated"])
+
     def test_backend_report_preserves_exclusions_when_interfaces_appear_later(self):
         from auto_xdp import install_state
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             machine, runtime, env, config = (root / name for name in ("machine.json", "runtime.json", "env", "config.toml"))
-            env.write_text(f'IFACES="eth0"\nMACHINE_STATE="{machine}"\nRUNTIME_STATE="{runtime}"\nTOML_CONFIG="{config}"\nINSTALL_DIR="{root}"\n')
+            env.write_text(f'IFACES="eth0"\nMACHINE_STATE="{machine}"\nRUNTIME_STATE="{runtime}"\nTOML_CONFIG="{config}"\nINSTALL_DIR="{root}"\n'
+                           f'INSTALL_TRANSACTION_FILE="{root / "install-transaction.json"}"\n')
             runtime.write_text(json.dumps({"healthy": True, "interfaces": {"eth0": {"program_id": 10}}}))
             context = admin_runtime.RuntimeContext(env, root / "bpf", root / "run", "inet", "auto_xdp")
             links = [{"ifname": name, "flags": ["UP"], "link_type": "ether"}
@@ -707,12 +829,14 @@ with tempfile.TemporaryDirectory() as directory:
                 bpf_pin_dir / "pkt_counters",
                 bpf_pin_dir / "byte_counters",
                 bpf_pin_dir / "pkt_ringbuf",
+                bpf_pin_dir / "evt_budget",
                 bpf_pin_dir / "xdp_runtime_cfg",
             ):
                 path.touch()
             (handlers_dir / "sctp_handler.o").touch()
 
-            names = ("slot_ctx_map", "sctp_whitelist", "pkt_counters", "byte_counters", "pkt_ringbuf", "xdp_runtime_cfg")
+            names = ("slot_ctx_map", "sctp_whitelist", "pkt_counters", "byte_counters", "pkt_ringbuf",
+                     "evt_budget", "xdp_runtime_cfg")
             abi = handlers.HandlerMapAbi(2, 4, 4, 1, 0)
             with mock.patch.object(handlers, "handler_object_maps", return_value={name: abi for name in names}), \
                  mock.patch.object(handlers, "pinned_handler_map_abi", return_value=abi), \
@@ -754,13 +878,15 @@ with tempfile.TemporaryDirectory() as directory:
                 "pkt_counters",
                 "byte_counters",
                 "pkt_ringbuf",
+                "evt_budget",
                 "xdp_runtime_cfg",
             ):
                 (bpf_pin_dir / name).touch()
             handler = root / "minecraft_handler.o"
             handler.touch()
 
-            public = ["slot_ctx_map", "profile_ctx_map", "pkt_counters", "byte_counters", "pkt_ringbuf", "xdp_runtime_cfg"]
+            public = ["slot_ctx_map", "profile_ctx_map", "pkt_counters", "byte_counters", "pkt_ringbuf",
+                      "evt_budget", "xdp_runtime_cfg"]
             abi = handlers.HandlerMapAbi(6, 4, 44, 1, 0)
             with mock.patch.object(handlers, "handler_object_programs", return_value=("handler", None)), \
                  mock.patch.object(handlers, "handler_object_maps", return_value={name: abi for name in [*public, "mc_l7_pending", "mc_verified"]}), \
@@ -784,7 +910,7 @@ with tempfile.TemporaryDirectory() as directory:
             command = run.call_args.args[0]
             for name in (
                 "slot_ctx_map", "profile_ctx_map",
-                "pkt_counters", "byte_counters", "pkt_ringbuf", "xdp_runtime_cfg",
+                "pkt_counters", "byte_counters", "pkt_ringbuf", "evt_budget", "xdp_runtime_cfg",
             ):
                 self.assertIn(name, command)
             self.assertNotIn("mc_l7_pending", command)
@@ -844,6 +970,8 @@ with tempfile.TemporaryDirectory() as directory:
                         str(bpf_pin_dir),
                         "--handlers-dir",
                         str(handlers_dir),
+                        "--install-dir",
+                        str(root / "install"),
                         "slot",
                         "list",
                     ]
@@ -924,6 +1052,8 @@ with tempfile.TemporaryDirectory() as directory:
             env_config.write_text(
                 'IFACES="eth9"\nPREFERRED_BACKEND="auto"\n'
                 f'RUNTIME_STATE="{runtime_state}"\nMACHINE_STATE="{machine_state}"\n'
+                f'TOML_CONFIG="{root / "config.toml"}"\nINSTALL_DIR="{root / "install"}"\n'
+                f'INSTALL_TRANSACTION_FILE="{root / "install-transaction.json"}"\n'
             )
             runtime_state.write_text(
                 '{"generation":"verified","healthy":true,"xdp_mode":"native",'

@@ -5,13 +5,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from auto_xdp.telemetry.traffic import _collect_top_traffic
 from auto_xdp.tui.app import (
     MapUsageCache,
     RelayClient,
     TuiSnapshot,
     _collect_map_usage,
     _collect_port_rows,
-    _collect_top_traffic,
     _draw_events,
     _draw_ports,
     _draw_summary,
@@ -22,7 +22,6 @@ from auto_xdp.tui.app import (
     _clip,
     _dump_count,
     _event_bottom_top,
-    _event_window,
     _filter_port_rows,
     _actionable_approval_rows,
     _approve_tui_request,
@@ -30,6 +29,7 @@ from auto_xdp.tui.app import (
     _audit_needs_review,
     _mark_audit_reviewed,
 )
+from auto_xdp.tui.traffic import _event_window
 
 
 class DumpCountTests(unittest.TestCase):
@@ -191,7 +191,7 @@ class TuiEventScrollTests(unittest.TestCase):
         with mock.patch("auto_xdp.tui.app.curses.color_pair", return_value=0):
             _draw_events(win, relay, TuiSnapshot(), top=0, focused=False)
 
-        self.assertIn("protocol", win.lines[1])
+        self.assertIn("PROTO", win.lines[1])
         self.assertIn("TCP", win.lines[2])
         self.assertIn("198.51.100.10/44321", win.lines[2])
 
@@ -228,27 +228,32 @@ class TuiTopTrafficTests(unittest.TestCase):
         self.assertEqual(rows[0].bytes_, 500)
         self.assertEqual(rows[1].bytes_, 200)
 
-    def test_draw_top_traffic_renders_protocol_and_port(self):
-        relay = RelayClient("/tmp/missing.sock", max_events=5)
-        relay.status = "relay: test"
-        relay._append({
-            "src": "198.51.100.10",
-            "proto": "TCP",
-            "dport": 443,
-            "bytes": 1500,
-            "seen_at": 1_700_000_000.0,
-            "verdict": "ALLOW",
-        })
-        win = FakeWindow(height=8, width=120)
-
-        with mock.patch("auto_xdp.tui.app.curses.color_pair", return_value=0):
-            _draw_top_traffic(win, relay)
-
-        rendered = "\n".join(win.lines.values())
-        self.assertIn("source ip", rendered)
-        self.assertIn("TCP", rendered)
-        self.assertIn("443", rendered)
-        self.assertIn("198.51.100.10", rendered)
+    def test_sources_keeps_metrics_grouped_at_the_right_edge(self):
+        relay = RelayClient("/unused")
+        ipv6 = "2001:db8:85a3::8a2e:370:7334"
+        for _ in range(16):
+            relay._append(dict(src="198.51.100.10", proto="TCP", dport=65535, pkt_len=65535, verdict="DROP"))
+        relay._append(dict(src=ipv6, proto="ICMPv6", verdict="ALLOW"))
+        expected = [
+            ("198.51.100.10", "TCP", ("65535", "16", "0/16", "1023.98 KiB")),
+            (ipv6, "ICMPv6", ("-", "1", "1/0", "unknown")),
+        ]
+        for width in (80, 156, 220):
+            with self.subTest(width=width):
+                win = FakeWindow(height=8, width=width)
+                _draw_top_traffic(win, relay)
+                header = win.lines[1].upper()
+                start = header.index("PROTO")
+                self.assertEqual(header.index("SOURCE IP"), 2)
+                self.assertEqual(header.index("BYTES*") + len("BYTES*"), width - 2)
+                self.assertLessEqual(width - 2 - start, 40)
+                for i, (ip, proto, values) in enumerate(expected):
+                    line = win.lines[2 + 2 * i]
+                    self.assertTrue(line.startswith(ip, 2))
+                    self.assertTrue(line.startswith(proto, start))
+                    for label, value in zip(("PORT", "EVENTS", "A/D", "BYTES*"), values):
+                        end = header.index(label) + len(label)
+                        self.assertEqual(line[end - len(value):end], value)
 
 
 class TuiMapUsageTests(unittest.TestCase):
@@ -444,12 +449,19 @@ class TuiObservationTests(unittest.TestCase):
         win = FakeWindow(height=19, width=80)
         relay = RelayClient("unused")
         relay.telemetry_status = dict(queue_dropped=7, invalid_records=3)
-        snapshot = TuiSnapshot(cookie_configured=True, stats=[("EVENT_SUPPRESSED", 8, -1, "-")])
+        snapshot = TuiSnapshot(cookie_configured=True, stats=[("EVENT_SUPPRESSED", 8, -1, "-"),
+                                                              ("EVENT_RATE_LIMITED", 5, -1, "-")])
+        _draw_cookie(win, snapshot, relay)
+        # Half of the pair says nothing about how many events were not written.
+        self.assertIn("rate-limited=unknown", "\n".join(win.lines.values()))
+        snapshot.stats.append(("EVENT_ALLOW_RATE_LIMITED", 4, -1, "-"))
+        win = FakeWindow(height=19, width=80)
         _draw_cookie(win, snapshot, relay)
         rendered = "\n".join(win.lines.values())
         self.assertIn("runtime=unknown; configured=enabled", rendered)
         self.assertIn("VALID != application accept", rendered)
         self.assertIn("suppressed=8", rendered)
+        self.assertIn("rate-limited=9", rendered)
         self.assertIn("queue loss=7", rendered)
         self.assertIn("unknown", rendered)
         for y, x, text, _ in win.calls:
@@ -481,7 +493,7 @@ class TuiObservationTests(unittest.TestCase):
         relay = RelayClient("unused")
         for index in range(20):
             relay._append(dict(src=f"2001:4860::{index}", verdict="DROP", proto="TCP", dport=443, pkt_len=60))
-        geo = SimpleNamespace(status="ready", lookup=mock.Mock(return_value=dict(
+        geo = SimpleNamespace(status="ready", databases=("country", "asn"), lookup=mock.Mock(return_value=dict(
             country_code="US", asn=15169, as_org="Organization " * 100, db_updated_at="2026-09-01")))
         win = FakeWindow(height=30, width=80)
         with mock.patch("auto_xdp.tui.app.curses.color_pair", return_value=0):
@@ -495,6 +507,22 @@ class TuiObservationTests(unittest.TestCase):
         self.assertIn("unverified source", rendered)
         self.assertTrue(all(x + len(text) < 80 for _, x, text, _ in win.calls))
 
+    def test_sources_page_has_no_location_placeholders_while_geoip_has_no_database(self):
+        from auto_xdp.telemetry.geoip import GeoIPResolver
+        relay = RelayClient("unused")
+        relay._append(dict(src="8.8.8.8", verdict="DROP", proto="TCP", dport=443, pkt_len=60, seen_at=0))
+        for geo in (None, GeoIPResolver.from_config({}), GeoIPResolver.from_config({"geoip": {"enabled": True}})):
+            with self.subTest(geoip=getattr(geo, "status", None)):
+                win = FakeWindow(height=12, width=80)
+                _draw_top_traffic(win, relay, geo)
+                self.assertEqual(win.lines[3].strip(), "- | len 1/1 | unverified source")
+                self.assertEqual(win.lines[11].strip(), "GeoIP: " + getattr(geo, "status", "unavailable"))
+        located = SimpleNamespace(status="ready: asn", databases=("asn",), lookup=mock.Mock(return_value=dict(asn=15169)))
+        win = FakeWindow(height=12, width=80)
+        _draw_top_traffic(win, relay, located)
+        self.assertEqual(win.lines[3].strip(), "unknown AS15169 | - | len 1/1 | unverified source | GeoIP unavailable")
+        self.assertEqual(win.lines[11].strip(), "GeoIP: ready: asn; DB updated: unknown")
+
     def test_event_metadata_and_unknown_old_metadata_are_visible(self):
         relay = RelayClient("unused")
         relay._append(dict(verdict="DROP", src="1.1.1.1", reason="SYN_RATE_DROP", ifindex=3, pkt_len=60))
@@ -502,7 +530,19 @@ class TuiObservationTests(unittest.TestCase):
         win = FakeWindow(height=8, width=120)
         with mock.patch("auto_xdp.tui.app.curses.color_pair", return_value=0):
             _draw_events(win, relay, TuiSnapshot(), top=0, focused=False)
+        # One line per packet by default: both events fit, without the metadata line.
         rendered = "\n".join(win.lines.values())
+        self.assertNotIn("if=3", rendered)
+        self.assertIn("SYN_RATE_DROP", rendered)
+        self.assertIn("TCP_DROP", rendered)
+        self.assertIn("d details", rendered)
+        # Details take four lines a packet while no GeoIP database names the source network.
+        win = FakeWindow(height=11, width=120)
+        with mock.patch("auto_xdp.tui.app.curses.color_pair", return_value=0):
+            _draw_events(win, relay, TuiSnapshot(), top=0, focused=False, detail=True)
+        rendered = "\n".join(win.lines.values())
+        self.assertNotIn("Source network", rendered)
+        self.assertIn("d one line", rendered)
         self.assertIn("if=3 len=60", rendered)
         self.assertIn("SYN_RATE_DROP", rendered)
         self.assertIn("if=? len=?", rendered)
