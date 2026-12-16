@@ -1464,23 +1464,21 @@ syncookie_sysctl_state_path() {
 }
 
 syncookie_sysctl_acquire() {
-    local state_path
+    local state_path python_root="${PYTHON_LIB_DIR:-${AUTO_XDP_RUNTIME_COMMON_DIR}/..}"
     state_path=$(syncookie_sysctl_state_path)
-    "${PYTHON3_BIN:-python3}" - "$state_path" <<'PY'
+    PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON3_BIN:-python3}" - "$state_path" <<'PY'
 import sys; sys.path[:] = [p for p in sys.path if p]
-import sys
 from auto_xdp.bpf.syncookie import acquire_sysctl
 acquire_sysctl(sys.argv[1])
 PY
 }
 
 syncookie_sysctl_release() {
-    local state_path
+    local state_path python_root="${PYTHON_LIB_DIR:-${AUTO_XDP_RUNTIME_COMMON_DIR}/..}"
     state_path=$(syncookie_sysctl_state_path)
     [[ -f "$state_path" ]] || return 0
-    "${PYTHON3_BIN:-python3}" - "$state_path" <<'PY'
+    PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON3_BIN:-python3}" - "$state_path" <<'PY'
 import sys; sys.path[:] = [p for p in sys.path if p]
-import sys
 from auto_xdp.bpf.syncookie import release_sysctl
 raise SystemExit(0 if release_sysctl(sys.argv[1]) else 1)
 PY
@@ -1535,7 +1533,9 @@ PY
 
 # Prints three lines: capability level, reason, handoff environment readiness.
 _auto_xdp_syncookie_capability() {
-    "${PYTHON3_BIN:-python3}" - <<'PY'
+    # The installer sets PYTHON_LIB_DIR before the service exports PYTHONPATH.
+    local python_root="${PYTHON_LIB_DIR:-${AUTO_XDP_RUNTIME_COMMON_DIR}/..}"
+    PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON3_BIN:-python3}" - <<'PY'
 import sys; sys.path[:] = [p for p in sys.path if p]
 from auto_xdp.bpf.syncookie import probe_syncookie_capability
 cap = probe_syncookie_capability()

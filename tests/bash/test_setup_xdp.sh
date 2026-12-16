@@ -3392,6 +3392,42 @@ test_syncookie_load_failure_closes_preseeded_endpoints() (
     [[ ! -s "$tmpdir/preseed.log" ]]
 )
 
+test_syncookie_installer_helpers_use_the_release_without_exported_pythonpath() (
+    source "$REPO_ROOT/setup_xdp.sh"
+    use_test_install_paths
+    local tmpdir result
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' EXIT
+    PYTHON_LIB_DIR="$tmpdir/test release/python"
+    SYNCOOKIE_SYSCTL_STATE="$tmpdir/state"
+    mkdir -p "$PYTHON_LIB_DIR/auto_xdp/bpf" "$tmpdir/work/auto_xdp"
+    touch "$PYTHON_LIB_DIR/auto_xdp/__init__.py" "$PYTHON_LIB_DIR/auto_xdp/bpf/__init__.py"
+    printf 'raise AssertionError("imported checkout")\n' > "$tmpdir/work/auto_xdp/__init__.py"
+    cat > "$PYTHON_LIB_DIR/auto_xdp/bpf/syncookie.py" <<'PY'
+from pathlib import Path
+from types import SimpleNamespace
+
+def probe_syncookie_capability():
+    return SimpleNamespace(level=2, reason="from release", handoff_environment_ready=True)
+
+def acquire_sysctl(path):
+    Path(path).write_text("acquired")
+
+def release_sysctl(path):
+    Path(path).write_text("released")
+    return True
+PY
+    cd "$tmpdir/work" || return 1
+    unset PYTHONPATH
+    result=$(_auto_xdp_syncookie_capability) || return 1
+    assert_eq "$result" $'2\nfrom release\n1' || return 1
+    syncookie_sysctl_acquire || return 1
+    assert_eq "$(cat "$SYNCOOKIE_SYSCTL_STATE")" acquired || return 1
+    syncookie_sysctl_release || return 1
+    assert_eq "$(cat "$SYNCOOKIE_SYSCTL_STATE")" released || return 1
+    [[ -z ${PYTHONPATH+x} ]]
+)
+
 test_syncookie_load_reuses_the_preseed_capability_probe() (
     source "$REPO_ROOT/setup_xdp.sh"
     use_test_install_paths
