@@ -41,6 +41,7 @@ from auto_xdp.bpf.maps import (
     BpfRateOuterMap,
     BpfRuntimeConfigMap,
     BpfSyncookieRuntimeMap,
+    BpfTcpCacheMap,
     BpfSit4EndpointsMap,
     BpfSynRatePortsMap,
     BpfTrustedMaps,
@@ -53,6 +54,9 @@ from auto_xdp.bpf.maps import (
     XDP_CFG_FLAG_ICMP_REPLY,
     XDP_CFG_FLAG_TRACKED_FRAGMENTS,
     XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE,
+    XDP_CFG_FLAG_TCP_CACHE_DISABLED,
+    XDP_CFG_FLAG_TCP_CACHE_NO_HINTS,
+    XDP_CFG_TCP_CACHE_ORDER_SHIFT,
 )
 from auto_xdp.policy import derived_syncookie_port_rate, rate_map_entries_v6
 from auto_xdp.discovery import links
@@ -107,6 +111,14 @@ def _compute_cfg_flags(desired: BackendProjection) -> int:
         flags |= XDP_CFG_FLAG_TRACKED_FRAGMENTS
     if desired.config.SYNCOOKIE_ENABLED and desired.config.SYNCOOKIE_ADAPTIVE:
         flags |= XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE
+    if not desired.config.XDP_TCP_CACHE_ENABLED:
+        flags |= XDP_CFG_FLAG_TCP_CACHE_DISABLED
+    else:
+        if not desired.config.XDP_TCP_CACHE_REPLY_HINTS:
+            flags |= XDP_CFG_FLAG_TCP_CACHE_NO_HINTS
+        # TOML validation permits only 256 << order, where order is 0..4.
+        order = cfg.TCP_CACHE_SIZES.index(desired.config.XDP_TCP_CACHE_SLOTS_PER_CPU)
+        flags |= order << XDP_CFG_TCP_CACHE_ORDER_SHIFT
     return flags
 
 
@@ -343,6 +355,7 @@ class XdpBackend(PortBackend):
             epoch_path=str(Path(self.config.BPF_PIN_DIR) / "tcp_scope_epoch"),
             port_hints_path=str(Path(self.config.BPF_PIN_DIR) / "tcp_fast_ports"),
         )
+        self.tcp_cache_map = BpfTcpCacheMap(str(Path(self.config.BPF_PIN_DIR) / "tcp_fast"))
         self._endpoint_cache: dict[EndpointKey, EndpointPolicy] = {}
         self._apply_result: ApplyResult | None = None
         self.tcp_map = BpfArrayMap(self.config.TCP_MAP_PATH, _TCP_ENDPOINT_VALUE_FORMAT)
@@ -1063,6 +1076,8 @@ class XdpBackend(PortBackend):
             self._risk_maps = None
         if hasattr(self, "endpoint_map"):
             self.endpoint_map.close()
+        if hasattr(self, "tcp_cache_map"):
+            self.tcp_cache_map.close()
         self.tcp_map.close()
         self.udp_map.close()
         if hasattr(self, "tcp_profile_map"):
@@ -2012,12 +2027,37 @@ class XdpBackend(PortBackend):
                 scope_map.publish_tcp_epoch()
             self._endpoint_cache = dict(desired_state.endpoint_policies)
             result.applied.endpoint_policies = dict(self._endpoint_cache)
+            self._sync_tcp_cache(desired_state, result)
         if result.failures and not dry_run:
             log.warning("%d XDP operation(s) failed this reconcile; kernel state may lag desired state.",
                         len(result.failures))
         self.last_apply_result = result
         self._apply_result = None
         return result
+
+    def _sync_tcp_cache(self, desired: BackendProjection, result: ApplyResult) -> None:
+        """Resize only after admission is confirmed. Allocation failures must
+        not revoke a service or be mistaken for a successful configuration."""
+        cache = getattr(self, "tcp_cache_map", None)
+        if cache is None:
+            return
+        assert result.applied is not None
+        slots = (desired.config.XDP_TCP_CACHE_SLOTS_PER_CPU
+                 if desired.endpoint_policy_enabled and desired.config.XDP_TCP_CACHE_ENABLED else 0)
+        try:
+            current = cache.capacity()
+            if current != slots:
+                if not cache.resize(slots):
+                    result.unconfirmed["tcp_fast"] = cache.last_error
+                    return
+                current = cache.capacity()
+            if current != slots:
+                result.unconfirmed["tcp_fast"] = f"TCP cache has {current} slots per CPU, expected {slots}"
+                return
+        except OSError as exc:
+            result.unconfirmed["tcp_fast"] = str(exc)
+            return
+        result.applied.evidence["tcp_fast"] = "confirmed"
 
     def _confirm_applied(
         self, desired_state: BackendProjection, result: ApplyResult, dry_run: bool,

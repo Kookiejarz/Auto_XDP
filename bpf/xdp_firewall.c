@@ -54,15 +54,26 @@ static __always_inline bool flow_source_trusted(const struct flow_key *key)
         : is_trusted_v6((const struct in6_addr *)key->saddr);
 }
 
+static __always_inline bool tcp_cache_active(__u32 flags)
+{
+    return (flags & (XDP_CFG_FLAG_ENDPOINT_POLICY | XDP_CFG_FLAG_TCP_CACHE_DISABLED)) ==
+           XDP_CFG_FLAG_ENDPOINT_POLICY;
+}
+
 static __always_inline int check_tcp_policy(
     struct xdp_md *ctx, struct flow_key *key, __u8 tcp_flags,
     bool pure_ack, __u32 dest_port, __u16 l3_off, __u16 inner_off,
-    __u32 bogon_filter)
+    __u32 cfg_flags)
 {
     struct tcp_endpoint_policy endpoint_policy = {};
+    __u32 bogon_filter = ~cfg_flags & XDP_CFG_FLAG_BOGON_DISABLED;
     bool cacheable = (tcp_flags & TCP_CONTROL_FLAGS) == TCP_FLAG_ACK;
-    if (cacheable && tcp_fast_possible(dest_port) &&
-        tcp_fast_hit(ctx, key, pure_ack) && !tcp_private_source(key, bogon_filter)) {
+    /* Keep unmarked client replies on the direct path to conntrack. Check
+     * the active policy before either probing the cache or filling a slot. */
+    if (__builtin_expect(cacheable && ((cfg_flags & XDP_CFG_FLAG_TCP_CACHE_NO_HINTS) ||
+                                       tcp_fast_possible(dest_port)), 0) &&
+        tcp_cache_active(cfg_flags) &&
+        tcp_fast_hit(ctx, key, pure_ack, cfg_flags) && !tcp_private_source(key, bogon_filter)) {
         count(CNT_TCP_PASS);
         return XDP_PASS;
     }
@@ -77,7 +88,8 @@ static __always_inline int check_tcp_policy(
     if (bogon_source && !flow_source_trusted(key))
         return drop_bogon_source(ctx, key, IPPROTO_TCP);
 
-    __u64 scope_epoch = cacheable && established && !bogon_source ? tcp_scope_generation() : 0;
+    __u64 scope_epoch = cacheable && established && !bogon_source && tcp_cache_active(cfg_flags)
+        ? tcp_scope_generation() : 0;
     if (!endpoint_scope_allowed(ctx, key->family, IPPROTO_TCP, key->daddr, dest_port) ||
         !tcp_endpoint_policy_lookup(ctx, dest_port, &endpoint_policy)) {
         count(CNT_PORT_NOT_AUTHORIZED);
@@ -141,7 +153,7 @@ static __always_inline int check_tcp_policy(
             ctx, key, l3_off, inner_off, &endpoint_policy);
     try_tcp_port_dispatch(ctx, key, l3_off, inner_off, dest_port, endpoint_policy.policy_generation);
     if (scope_epoch)
-        tcp_fast_store(ctx, key, scope_epoch);
+        tcp_fast_store(ctx, key, scope_epoch, cfg_flags);
     count(CNT_TCP_PASS);
     return XDP_PASS;
 
@@ -156,7 +168,7 @@ drop:
 static __always_inline int check_tcp_ipv4(
     struct xdp_md *ctx,
     struct iphdr *ip, void *trans_data, void *data_end,
-    __u16 l3_off, __u16 inner_off, __u32 l4_len, __u32 bogon_filter)
+    __u16 l3_off, __u16 inner_off, __u32 l4_len, __u32 cfg_flags)
 {
     struct tcphdr *tcp = trans_data;
     struct flow_key key;
@@ -181,13 +193,13 @@ static __always_inline int check_tcp_ipv4(
     fill_flow_key_v4(&key, ip->saddr, ip->daddr, tcp->source, tcp->dest);
 
     return check_tcp_policy(ctx, &key, tcp_flags, pure_ack,
-                            dest_port, l3_off, inner_off, bogon_filter);
+                            dest_port, l3_off, inner_off, cfg_flags);
 }
 
 static __always_inline int check_tcp_ipv6(
     struct xdp_md *ctx,
     struct ipv6hdr *ipv6, void *trans_data, void *data_end,
-    __u16 l3_off, __u16 inner_off, __u32 l4_len, __u32 bogon_filter)
+    __u16 l3_off, __u16 inner_off, __u32 l4_len, __u32 cfg_flags)
 {
     struct tcphdr *tcp = trans_data;
     struct flow_key key;
@@ -213,7 +225,7 @@ static __always_inline int check_tcp_ipv6(
     fill_flow_key_v6(&key, &ipv6->saddr, &ipv6->daddr, tcp->source, tcp->dest);
 
     return check_tcp_policy(ctx, &key, tcp_flags, pure_ack,
-                            dest_port, l3_off, inner_off, bogon_filter);
+                            dest_port, l3_off, inner_off, cfg_flags);
 }
 
 static __always_inline int check_udp_policy(
@@ -449,14 +461,15 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
          * Both classes stay unknown 0/1 scalars (see trust_acl.h) and TCP and
          * UDP leave before the private-source test, so the verifier walks
          * each handler once rather than once per bogon outcome. */
-        __u32 bogon_filter = bogon_filter_bit();
+        __u32 cfg_flags = runtime_flags();
+        __u32 bogon_filter = ~cfg_flags & XDP_CFG_FLAG_BOGON_DISABLED;
         __u32 martian_source = bogon_filter & martian_bit_v4(ip->saddr);
 
         __u16 l3_off    = (__u16)((void *)ip - data);
         __u16 inner_off = (__u16)(trans_data - data);
 
         if (!martian_source && ip->protocol == IPPROTO_TCP)
-            return check_tcp_ipv4(ctx, ip, trans_data, data_end, l3_off, inner_off, l4_len, bogon_filter);
+            return check_tcp_ipv4(ctx, ip, trans_data, data_end, l3_off, inner_off, l4_len, cfg_flags);
         __u32 bogon_source = bogon_filter & private_bogon_bit_v4(ip->saddr);
         if (!martian_source && ip->protocol == IPPROTO_UDP)
             return check_udp_ipv4(ctx, ip, trans_data, data_end, l3_off, inner_off, l4_len, bogon_source);
@@ -577,7 +590,8 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
          * private ones are exempt, and TCP and UDP decide after their reply
          * check. Keep the martian classification above the NDP test to
          * avoid duplicating its verifier work across the NDP branches. */
-        __u32 bogon_filter = bogon_filter_bit();
+        __u32 cfg_flags = runtime_flags();
+        __u32 bogon_filter = ~cfg_flags & XDP_CFG_FLAG_BOGON_DISABLED;
         __u32 martian_source = bogon_filter & martian_bit_v6(&ipv6->saddr);
         barrier_var(martian_source);
 
@@ -593,7 +607,7 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
          * must be admitted before the public-source bogon policy. */
         if (!ndp_control) {
             if (!martian_source && nexthdr == IPPROTO_TCP)
-                return check_tcp_ipv6(ctx, ipv6, trans_data, data_end, l3_off, inner_off, l4_len, bogon_filter);
+                return check_tcp_ipv6(ctx, ipv6, trans_data, data_end, l3_off, inner_off, l4_len, cfg_flags);
             __u32 bogon_source = bogon_filter & private_bogon_bit_v6(&ipv6->saddr);
             barrier_var(bogon_source);
             if (!martian_source && nexthdr == IPPROTO_UDP)

@@ -46,6 +46,7 @@ class Generation:
         self.map(self.blocklist).max_entries = 1 << 20
         self.pin("endpoint_scopes", 24, 4)
         self.pin("tcp_scope_epoch", 4, 8, {u32(0): bytes(8)})
+        self.pin("tcp_fast", 4, 4)
         self.pin("tcp_fast_ports", 4, 65536, {u32(0): bytes(65536)})
         self.pin("tcp_whitelist", 4, 24)
         self.pin("udp_whitelist", 4, 4)
@@ -75,6 +76,7 @@ def kernel(monkeypatch, tmp_path):
     monkeypatch.setenv("RUN_STATE_DIR", str(tmp_path / "run"))
     kernel = install(monkeypatch, tmp_path)
     monkeypatch.setattr(abuseipdb, "map_max_entries", kernel.max_entries)
+    monkeypatch.setattr(maps_mod, "map_shape", lambda fd: (sc.BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, 16))
     return kernel
 
 

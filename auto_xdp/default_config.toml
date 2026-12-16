@@ -362,6 +362,17 @@ refresh_seconds = 3600
 # Requires daemon restart to take effect.
 bpf_pin_dir = "/sys/fs/bpf/xdp_fw"
 
+[xdp.tcp_cache]
+# Reuse address and interface checks for established inbound TCP flows.
+# Reload with SIGHUP. Disabling releases the per-CPU cache pages.
+enabled = true
+# Choose 256, 512, 1024, 2048 or 4096 slots per CPU.
+# At 56 bytes per slot the payload ranges from 14 to 224 KiB per CPU.
+slots_per_cpu = 256
+# Skip unlikely cache probes on client ports. Conntrack still verifies replies.
+# Set false to probe every eligible packet. The shared 64 KiB hint map remains.
+reply_hints = true
+
 [xdp.runtime]
 # Maximum number of ICMP echo requests queued in the token bucket before
 # rate limiting kicks in (burst allowance).

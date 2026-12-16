@@ -1,5 +1,6 @@
 """Established TCP scope cache tests in the integration suite's private netns."""
 from contextlib import closing
+import ctypes
 import os
 from pathlib import Path
 import socket
@@ -7,13 +8,14 @@ import struct
 import subprocess
 import sys
 
+from auto_xdp import config as cfg
 from auto_xdp.admin.handlers import _set_handler_marker
+from auto_xdp.backends.xdp import _compute_cfg_flags
 from auto_xdp.bpf.conntrack import configure
-from auto_xdp.bpf.maps import (
-    BpfEndpointScopeMap, BpfRuntimeConfigMap, XDP_CFG_FLAG_ENDPOINT_POLICY,
-)
-from auto_xdp.bpf.syscall import map_max_entries
-from kernel_flood_paths import Map, Program, XDP_DROP, XDP_PASS, pin_to
+from auto_xdp.bpf.maps import BpfEndpointScopeMap, BpfRuntimeConfigMap, BpfTcpCacheMap
+from auto_xdp.bpf.syscall import BPF_MAP_LOOKUP_ELEM, bpf, map_get_fd_by_id
+from auto_xdp.state import BackendProjection
+from kernel_flood_paths import Map, Program, XDP_DROP, XDP_PASS, pin_to, possible_cpus
 from kernel_handler_dispatch import connection, update
 from kernel_packet_lengths import ethernet
 from kernel_packet_telemetry import checksum, counter
@@ -32,6 +34,28 @@ def ack(family, src, dst, sport, dport):
     return ethernet(header + tcp, 4 if family == socket.AF_INET else 6, padding=60)
 
 
+def cache_index(slots, src, dst, sport, dport):
+    # Match the data path's multiplicative hash. A size change must update
+    # both the actual allocation and the number of hash bits in use.
+    h = (socket.htons(sport) << 16) ^ socket.htons(dport)
+    for word, in struct.iter_unpack("=I", src + dst):
+        h ^= word
+    return ((h * 2654435761) & 0xffffffff) >> (32 - (slots.bit_length() - 1))
+
+
+def cached_epoch(cache_id, cpu, slot):
+    key = ctypes.c_uint32(slot)
+    value = ctypes.create_string_buffer(56 * possible_cpus())
+    attr = ctypes.create_string_buffer(32)
+    fd = map_get_fd_by_id(cache_id)
+    try:
+        struct.pack_into("=i4xQQ", attr, 0, fd, ctypes.addressof(key), ctypes.addressof(value))
+        bpf(BPF_MAP_LOOKUP_ELEM, attr)
+        return value.raw[cpu*56:cpu*56+8]
+    finally:
+        os.close(fd)
+
+
 def check(pin, ns, iface, local4, other4, local6, other6):
     configure()
     cpu = min(os.sched_getaffinity(0))
@@ -39,7 +63,8 @@ def check(pin, ns, iface, local4, other4, local6, other6):
     ifindex = socket.if_nametoindex(iface)
     program = Program(pin, ifindex)
     wrong_interface = Program(pin, socket.if_nametoindex("lo"))
-    cache = Map(pin / "tcp_fast", 56, per_cpu=True)
+    cache = BpfTcpCacheMap(str(pin / "tcp_fast"))
+    outer = Map(pin / "tcp_fast", 4)
     hints = Map(pin / "tcp_fast_ports", 65536)
     epoch = Map(pin / "tcp_scope_epoch", 8)
     try:
@@ -47,7 +72,15 @@ def check(pin, ns, iface, local4, other4, local6, other6):
              closing(BpfEndpointScopeMap(str(pin / "endpoint_scopes"),
                                           epoch_path=str(pin / "tcp_scope_epoch"),
                                           port_hints_path=str(pin / "tcp_fast_ports"))) as scope:
-            assert runtime.set(runtime.get(), runtime.get_cfg_flags() | XDP_CFG_FLAG_ENDPOINT_POLICY)
+            def settings(slots, enabled=True, reply_hints=True):
+                config = cfg.parse_toml_config({"xdp": {"tcp_cache": {
+                    "enabled": enabled, "slots_per_cpu": slots, "reply_hints": reply_hints,
+                }}})
+                flags = _compute_cfg_flags(BackendProjection(config=config, endpoint_policy_enabled=True))
+                assert runtime.set(runtime.get(), flags)
+                return flags
+
+            settings(256)
             for family, local, other in ((socket.AF_INET, local4, other4), (socket.AF_INET6, local6, other6)):
                 port = 43100 + family
                 key = struct.pack("=I", port)
@@ -60,7 +93,11 @@ def check(pin, ns, iface, local4, other4, local6, other6):
                 scope.publish_tcp_epoch()
                 first = epoch.read()
                 assert first != bytes(8)
-                with connection(ns, family, socket.SOCK_STREAM, local, other, port) as (reply, _, conn):
+                # Select a real connection whose hash lands on the last page
+                # at every supported capacity, including page 15 at 4096.
+                source = next(p for p in range(49000, 59000)
+                              if cache_index(4096, src, dst, p, port) >= 3840)
+                with connection(ns, family, socket.SOCK_STREAM, local, other, port, source) as (reply, _, conn):
                     reply()
                     sport = conn.getpeername()[1]
                     frame = ack(family, src, dst, sport, port)
@@ -70,10 +107,36 @@ def check(pin, ns, iface, local4, other4, local6, other6):
                     hints.write(bytes(65536))
                     assert program.run(reverse) == XDP_PASS
                     assert hints.read()[sport] == 0
-                    assert program.run(frame, 3) == XDP_PASS
-                    assert hints.read()[port] == 1
-                    assert any(cache.read(slot)[cpu*56:cpu*56+8] == first
-                               for slot in range(map_max_entries(cache.fd)))
+                    for slots in (256, 512, 1024, 2048, 4096, 256):
+                        settings(slots)
+                        # The new flags can reach the kernel ahead of the
+                        # allocation. Traffic must still pass the ordinary checks.
+                        assert program.run(frame) == XDP_PASS
+                        assert cache.resize(slots) and cache.capacity() == slots
+                        hints.write(bytes(65536))
+                        assert program.run(frame, 3) == XDP_PASS
+                        page, offset = divmod(cache_index(slots, src, dst, sport, port), 256)
+                        assert page == slots // 256 - 1
+                        cache_id, = struct.unpack("=I", outer.read(page))
+                        stored = cached_epoch(cache_id, cpu, offset)
+                        assert stored == first and hints.read()[port] == 1, (
+                            local, slots, sport, cache_id, runtime.get_cfg_flags(), stored, first, hints.read()[port])
+                        assert cache.resize(slots) and outer.read(page) == struct.pack("=I", cache_id)
+                        assert program.run(reverse) == XDP_PASS
+                    settings(256, enabled=False)
+                    hints.write(bytes(65536))
+                    assert program.run(frame) == XDP_PASS and hints.read()[port] == 0
+                    assert cache.resize(0) and cache.capacity() == 0
+                    assert program.run(frame) == XDP_PASS and program.run(reverse) == XDP_PASS
+                    settings(1024, reply_hints=False)
+                    assert cache.resize(1024)
+                    assert program.run(frame, 3) == XDP_PASS and hints.read()[port] == 0
+                    page, offset = divmod(cache_index(1024, src, dst, sport, port), 256)
+                    cache_id, = struct.unpack("=I", outer.read(page))
+                    assert cached_epoch(cache_id, cpu, offset) == first
+                    settings(1024)
+                    assert program.run(frame) == XDP_PASS and hints.read()[port] == 1
+                    print(f"{local}: live 256/512/1024/2048/4096, shrink, disable and hints passed")
                     # A port that used to serve inbound traffic can later be a
                     # local client port. It still needs an actual CT reply.
                     marked = bytearray(hints.read())
@@ -126,7 +189,8 @@ def check(pin, ns, iface, local4, other4, local6, other6):
                     assert program.run(frame) == XDP_DROP
                 print(f"{local}: established cache, interface, port, profile, handler and scope changes passed")
     finally:
-        for resource in (program, wrong_interface, cache, hints, epoch):
+        cache.close()
+        for resource in (program, wrong_interface, outer, hints, epoch):
             os.close(resource.fd)
         configure(remove=True)
 

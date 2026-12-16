@@ -20,7 +20,9 @@ from auto_xdp.bpf.syscall import (
     BPF_MAP_GET_NEXT_KEY,
     BPF_MAP_LOOKUP_BATCH,
     BPF_MAP_LOOKUP_ELEM,
+    BPF_MAP_TYPE_ARRAY_OF_MAPS,
     BPF_MAP_TYPE_LRU_HASH,
+    BPF_MAP_TYPE_PERCPU_ARRAY,
     BPF_MAP_UPDATE_ELEM,
     bpf,
     map_create,
@@ -28,6 +30,7 @@ from auto_xdp.bpf.syscall import (
     map_id as _map_id,
     map_is_mmapable_array,
     map_max_entries,
+    map_shape,
     map_value_size,
     obj_get,
 )
@@ -429,6 +432,85 @@ class BpfZonePortMap(CacheVerifyMixin, BpfFdMap):
             return False
 
 
+class BpfTcpCacheMap(BpfFdMap):
+    """A contiguous prefix of fixed-size per-CPU pages holds the TCP scope cache."""
+
+    _PAGE_SLOTS = 256
+    _PAGES = 16
+    _INNER = (BPF_MAP_TYPE_PERCPU_ARRAY, 4, 56, _PAGE_SLOTS)
+    last_error = ""
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path)
+        try:
+            # The previous pin was itself a per-CPU array. Reading it into
+            # a four-byte map ID buffer would overrun that buffer.
+            if map_shape(self.fd) != (BPF_MAP_TYPE_ARRAY_OF_MAPS, 4, 4, self._PAGES):
+                raise OSError(errno.EINVAL, f"Unexpected TCP cache map ABI at {path}")
+        except BaseException:
+            self.close()
+            raise
+
+    def _slot(self, command: int, page: int, inner_fd: int = 0) -> int:
+        key = ctypes.c_uint32(page)
+        value = ctypes.c_uint32(inner_fd)
+        attr = ctypes.create_string_buffer(32)
+        value_ptr = 0 if command == BPF_MAP_DELETE_ELEM else ctypes.addressof(value)
+        struct.pack_into("=i4xQQQ", attr, 0, self.fd, ctypes.addressof(key), value_ptr, 0)
+        bpf(command, attr)
+        return value.value
+
+    def _pages(self) -> set[int]:
+        pages: set[int] = set()
+        for page in range(self._PAGES):
+            try:
+                inner_id = self._slot(BPF_MAP_LOOKUP_ELEM, page)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    continue
+                raise
+            # An inner ID that vanished after lookup is a readback race.
+            fd = map_get_fd_by_id(inner_id)
+            try:
+                if map_shape(fd) != self._INNER:
+                    raise OSError(errno.EINVAL, f"Unexpected TCP cache page ABI at {self.path}[{page}]")
+            finally:
+                os.close(fd)
+            pages.add(page)
+        return pages
+
+    def capacity(self) -> int:
+        """Return zero for an empty cache and -1 for a sparse page set."""
+        pages = self._pages()
+        return len(pages) * self._PAGE_SLOTS if pages == set(range(len(pages))) else -1
+
+    def resize(self, slots: int, dry_run: bool = False) -> bool:
+        self.last_error = ""
+        if type(slots) is not int or (slots != 0 and slots not in cfg.TCP_CACHE_SIZES):
+            self.last_error = f"Invalid TCP cache capacity: {slots!r}"
+            return False
+        try:
+            if dry_run:
+                return True
+            current = self._pages()
+            wanted = set(range(slots // self._PAGE_SLOTS))
+            # Fill holes first and trim from the high end. A retry resumes
+            # from actual kernel state, preserving all reusable pages.
+            for page in sorted(wanted - current):
+                fd = map_create(*self._INNER, name=b"tcp_fast_inner")
+                try:
+                    self._slot(BPF_MAP_UPDATE_ELEM, page, fd)
+                finally:
+                    os.close(fd)
+            for page in sorted(current - wanted, reverse=True):
+                self._slot(BPF_MAP_DELETE_ELEM, page)
+            return True
+        except OSError as exc:
+            self.last_error = str(exc)
+            log.warning("TCP cache resize failed path=%s slots=%d: %s", self.path, slots, exc)
+            return False
+
+
 class BpfEndpointScopeMap(CacheVerifyMixin, BpfFdMap):
     """Canonical address/family admission; raw keys follow endpoint_scope_key."""
 
@@ -603,6 +685,9 @@ XDP_CFG_FLAG_ECN_REFUSED          = 1 << 5  # listener netns has net.ipv4.tcp_ec
 XDP_CFG_FLAG_ICMP_REPLY           = 1 << 6  # managed ICMP reply handler required
 XDP_CFG_FLAG_TRACKED_FRAGMENTS    = 1 << 7  # opt in to ordered IP fragments
 XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE   = 1 << 8  # adapt the auto-mode challenge threshold
+XDP_CFG_FLAG_TCP_CACHE_DISABLED   = 1 << 9
+XDP_CFG_FLAG_TCP_CACHE_NO_HINTS   = 1 << 10
+XDP_CFG_TCP_CACHE_ORDER_SHIFT     = 11      # log2(slots per CPU) - 8
 
 
 class BpfRuntimeConfigMap(BpfFdMap):

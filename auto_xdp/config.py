@@ -114,6 +114,9 @@ DISCOVERY_EXCLUDE_LOOPBACK = True
 DISCOVERY_EXCLUDE_BIND_CIDRS: list[str] = []
 DISCOVERY_EXCLUDE_PORTS: set[int] = set()
 PREFERRED_BACKEND = BACKEND_AUTO
+XDP_TCP_CACHE_ENABLED = True
+XDP_TCP_CACHE_SLOTS_PER_CPU = 256
+XDP_TCP_CACHE_REPLY_HINTS = True
 XDP_ICMP_BURST_PACKETS = 100
 XDP_ICMP_RATE_PPS = 100.0
 ICMP_REPLY_ENABLED = False
@@ -831,7 +834,23 @@ def _normalize_config(cfg: dict) -> dict[str, Any]:
         settings["UNKNOWN_SUBJECTS"][str(zone_name)] = "deny"
 
     xdp = cfg.get("xdp", {})
+    if not isinstance(xdp, dict):
+        raise ValueError("xdp must be a table")
     settings.update(_bpf_pin_paths(str(xdp.get("bpf_pin_dir", settings["_BPF_PIN_DIR"])).rstrip("/"), settings["REQUIRED_XDP_MAP_NAMES"]))
+
+    tcp_cache = xdp.get("tcp_cache", {})
+    if not isinstance(tcp_cache, dict):
+        raise ValueError("xdp.tcp_cache must be a table")
+    for option in ("enabled", "reply_hints"):
+        name = f"XDP_TCP_CACHE_{option.upper()}"
+        value = tcp_cache.get(option, settings[name])
+        if type(value) is not bool:
+            raise ValueError(f"xdp.tcp_cache.{option} must be true or false")
+        settings[name] = value
+    slots = tcp_cache.get("slots_per_cpu", settings["XDP_TCP_CACHE_SLOTS_PER_CPU"])
+    if type(slots) is not int or slots not in TCP_CACHE_SIZES:
+        raise ValueError("xdp.tcp_cache.slots_per_cpu must be 256, 512, 1024, 2048 or 4096 (integer)")
+    settings["XDP_TCP_CACHE_SLOTS_PER_CPU"] = slots
 
     nftables = cfg.get("nftables", {})
     settings["NFT_FAMILY"] = str(nftables.get("family", settings["_NFT_FAMILY"]))
@@ -940,3 +959,7 @@ def apply_toml_config(raw: dict) -> ConfigSnapshot:
 
 _SETTING_NAMES = tuple(name for name in globals() if name.isupper() and name != "_CONFIG_LOCK")
 _DEFAULT_SETTINGS = copy.deepcopy({name: globals()[name] for name in _SETTING_NAMES})
+
+# Keep ABI constants outside the mutable settings snapshot. Position encodes
+# log2(number of 256-slot pages) in the XDP runtime flags.
+TCP_CACHE_SIZES = (256, 512, 1024, 2048, 4096)

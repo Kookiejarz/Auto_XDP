@@ -673,7 +673,7 @@ PY
     _assert_map_abi evt_budget percpu_array 4 24 1 || return 1
     _assert_map_abi frag_cache lru_hash 60 24 16384 || return 1
     _assert_map_abi tcp_scope_epoch array 4 8 1 || return 1
-    _assert_map_abi tcp_fast percpu_array 4 56 256 || return 1
+    _assert_map_abi tcp_fast array_of_maps 4 4 16 || return 1
     _assert_map_abi tcp_fast_ports array 4 65536 1 || return 1
     _assert_map_abi frag_handlers hash 8 4 131072 || return 1
     _assert_map_abi sync_feedback array 4 48 65536 || return 1

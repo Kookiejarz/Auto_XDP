@@ -280,14 +280,25 @@ after removing the program. Use the managed loader when installing custom
 handlers. Required TCP profiles are dispatched separately and still fail
 closed if unavailable.
 
-The `tcp_fast` cache holds 256 entries of 56 bytes per CPU. Only a confirmed
-ESTABLISHED flow in the original direction can populate a slot after scope
-authorization. The key includes ingress interface, address family, both
+The `[xdp.tcp_cache]` section controls the established TCP cache. The default
+`slots_per_cpu = 256` uses 14 KiB per possible CPU for entries. The other
+choices are 512, 1024, 2048 and 4096 (up to 224 KiB per CPU), plus map
+overhead. The `tcp_fast` outer array points to up to 16 pages of 256
+per-CPU entries, each 56 bytes. On SIGHUP the controller adjusts the page
+count and hash width. Setting `enabled = false` releases all pages.
+Missing pages during a resize fall back to ordinary checks. The controller
+reads back the allocation and retries incomplete changes.
+
+Only a confirmed ESTABLISHED flow in the original direction can populate a
+slot after scope authorization. The key includes ingress interface, address family, both
 addresses and both ports. A collision or CPU change can cause a miss and
 the regular lookup path runs. The cache carries no conntrack reply privilege.
 
 The shared `tcp_fast_ports` array uses one byte per TCP port (64 KiB total).
-A successful fill marks the destination port. Until then, packets skip the
+Setting `reply_hints = false` bypasses hint reads and writes on the packet
+path and probes every eligible flow while caching is enabled. The shared
+array stays allocated even when caching is disabled. With the defaults,
+a successful fill marks the destination port. Until then, packets skip the
 per-CPU probe and go directly to conntrack, including replies arriving on
 client ports. This works for services on high ports and zone-only bindings.
 The controller clears all marks once before publishing a fresh scope
@@ -313,7 +324,7 @@ epoch at zero. A raw scope write alone cannot invalidate cached decisions.
 
 Upgrade the program, controller and maps together. The loader requires
 `tcp_fast`, `tcp_fast_ports`, `tcp_scope_epoch` and `tcp_port_cfg` and rebuilds generations
-that still have separate SYN-cookie policy arrays.
+that use the old flat cache or separate SYN-cookie policy arrays.
 
 ### SYN-cookie limits and recovery
 

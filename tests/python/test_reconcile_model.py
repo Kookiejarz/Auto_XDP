@@ -1488,6 +1488,89 @@ def test_runtime_flags_mirror_host_ecn_refusal(tmp_path, content, refused):
     assert bool(flags & XDP_CFG_FLAG_ECN_REFUSED) is refused
 
 
+class TcpCacheMap:
+    def __init__(self):
+        self.slots = 0
+        self.resizes = []
+        self.last_error = ""
+
+    def capacity(self):
+        return self.slots
+
+    def resize(self, slots):
+        self.resizes.append(slots)
+        if self.last_error:
+            return False
+        self.slots = slots
+        return True
+
+
+def test_tcp_cache_config_only_reload_resizes_without_reopening_services():
+    backend = xdp_backend()
+    cache = backend.tcp_cache_map = TcpCacheMap()
+    runtime = backend.runtime_config_map
+
+    def apply(**settings):
+        desired = target(**settings)
+        result = backend.reconcile(desired, False)
+        assert result.successful and result.applied.evidence["tcp_fast"] == "confirmed"
+        assert result.applied.endpoint_policies == desired.endpoint_policies
+        return runtime.get_cfg_flags()
+
+    baseline = apply()
+    assert cache.resizes == [256]
+    assert not baseline & (bpf_maps.XDP_CFG_FLAG_TCP_CACHE_DISABLED | bpf_maps.XDP_CFG_FLAG_TCP_CACHE_NO_HINTS)
+    backend.endpoint_map.writes.clear()
+    admission = list(backend.tcp_map.ops)
+    order = bpf_maps.XDP_CFG_TCP_CACHE_ORDER_SHIFT
+    for exponent in (1, 2, 3, 4, 0):
+        slots = 256 << exponent
+        assert apply(XDP_TCP_CACHE_SLOTS_PER_CPU=slots) == baseline | (exponent << order)
+        assert cache.capacity() == slots
+    no_hints = apply(XDP_TCP_CACHE_REPLY_HINTS=False)
+    assert no_hints == baseline | bpf_maps.XDP_CFG_FLAG_TCP_CACHE_NO_HINTS
+    writes = len(runtime.ops)
+    assert apply(XDP_TCP_CACHE_REPLY_HINTS=False) == no_hints
+    assert len(runtime.ops) == writes
+    assert cache.resizes == [256, 512, 1024, 2048, 4096, 256]
+    assert apply(XDP_TCP_CACHE_ENABLED=False) == baseline | bpf_maps.XDP_CFG_FLAG_TCP_CACHE_DISABLED
+    assert cache.capacity() == 0
+    assert apply() == baseline and cache.capacity() == 256
+    assert not backend.endpoint_map.writes and backend.tcp_map.ops == admission
+
+
+def test_tcp_cache_dry_run_never_resizes_or_claims_confirmation():
+    backend = xdp_backend()
+    cache = backend.tcp_cache_map = TcpCacheMap()
+    assert backend.reconcile(target(), False).successful
+    result = backend.reconcile(target(XDP_TCP_CACHE_SLOTS_PER_CPU=4096), True)
+    assert result.dry_run and not result.successful
+    assert "tcp_fast" not in result.applied.evidence
+    assert cache.capacity() == 256 and cache.resizes == [256]
+    assert backend.runtime_config_map.ops[-1][-1] is True
+
+
+def test_tcp_cache_resize_failure_preserves_admission_and_retries():
+    backend = xdp_backend()
+    cache = backend.tcp_cache_map = TcpCacheMap()
+    assert backend.reconcile(target(), False).successful
+    backend.endpoint_map.writes.clear()
+    admission = list(backend.tcp_map.ops)
+    desired = target(XDP_TCP_CACHE_SLOTS_PER_CPU=4096)
+    cache.last_error = "injected allocation failure"
+    result = backend.reconcile(desired, False)
+    assert not result.successful and result.unconfirmed["tcp_fast"] == cache.last_error
+    assert "tcp_fast" not in result.applied.evidence
+    assert not result.blocked_endpoints and not result.closed_endpoints
+    assert result.applied.endpoint_policies == desired.endpoint_policies
+    assert cache.capacity() == 256 and KEY[2] in backend.tcp_map.active_ports()
+    cache.last_error = ""
+    retried = backend.reconcile(desired, False)
+    assert retried.successful and retried.applied.evidence["tcp_fast"] == "confirmed"
+    assert cache.resizes == [256, 4096, 4096] and cache.capacity() == 4096
+    assert not backend.endpoint_map.writes and backend.tcp_map.ops == admission
+
+
 def test_tcp_scope_epoch_is_published_only_after_full_readback(tmp_path, monkeypatch):
     from test_bpf_closed_maps import install, u32
 

@@ -29,9 +29,9 @@ def metrics(path):
     return struct.unpack("=QQQ6I", bytes(int(v, 0) for v in data["value"]))
 
 
-def peer(family, kind, local, destination, port):
+def peer(family, kind, local, destination, port, source_port):
     with socket.socket(family, kind) as sock:
-        sock.bind((local, 0))
+        sock.bind((local, source_port))
         sock.settimeout(4)
         sock.connect((destination, port))
         sock.send(b"request")
@@ -59,14 +59,14 @@ def send_request(proc, conn):
 
 
 @contextmanager
-def connection(ns, family, kind, local, other, port):
+def connection(ns, family, kind, local, other, port, source_port=0):
     with socket.socket(family, kind) as listener:
         listener.settimeout(5)
         listener.bind((local, port))
         if kind == socket.SOCK_STREAM:
             listener.listen(1)
         proc = subprocess.Popen(["ip", "netns", "exec", ns, sys.executable, __file__, "--peer",
-                                 str(family), str(kind), other, local, str(port)],
+                                 str(family), str(kind), other, local, str(port), str(source_port)],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         conn = listener
         try:
@@ -284,7 +284,7 @@ def main(root, ns, iface, local4, other4, local6, other6, obj, replacement, disp
 
 if __name__ == "__main__":
     if sys.argv[1] == "--peer":
-        peer(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], int(sys.argv[6]))
+        peer(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], int(sys.argv[6]), int(sys.argv[7]))
     else:
         root, ns, iface, local4, other4, local6, other6, obj, replacement, dispatcher, chain = sys.argv[1:]
         main(Path(root), ns, iface, local4, other4, local6, other6, Path(obj), Path(replacement), Path(dispatcher), Path(chain))

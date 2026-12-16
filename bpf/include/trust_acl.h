@@ -11,11 +11,15 @@
 
 /* 1 unless the operator turned the bogon filter off; a missing runtime
  * configuration leaves it on. XDP_CFG_FLAG_BOGON_DISABLED is bit 0. */
+static __always_inline __u32 runtime_flags(void)
+{
+    const struct xdp_runtime_cfg *cfg = runtime_cfg();
+    return cfg ? cfg->cfg_flags : 0;
+}
+
 static __always_inline __u32 bogon_filter_bit(void)
 {
-    struct xdp_runtime_cfg *cfg = runtime_cfg();
-    __u32 flags = cfg ? cfg->cfg_flags : 0;
-    return ~flags & XDP_CFG_FLAG_BOGON_DISABLED;
+    return ~runtime_flags() & XDP_CFG_FLAG_BOGON_DISABLED;
 }
 
 _Static_assert(XDP_CFG_FLAG_BOGON_DISABLED == 1U, "bogon_filter_bit reads bit 0");

@@ -28,6 +28,7 @@ BPF_F_LOCK = 4
 BPF_F_MMAPABLE = 1 << 10
 
 BPF_MAP_TYPE_ARRAY = 2
+BPF_MAP_TYPE_PERCPU_ARRAY = 6
 BPF_MAP_TYPE_LRU_HASH = 9
 BPF_MAP_TYPE_ARRAY_OF_MAPS = 12
 
@@ -61,13 +62,22 @@ def obj_get(path: str) -> int:
     return bpf(BPF_OBJ_GET, attr)
 
 
-def _map_info_u32(fd: int, offset: int) -> int:
+def _map_info(fd: int) -> ctypes.Array[ctypes.c_char]:
     info = ctypes.create_string_buffer(128)
     attr = ctypes.create_string_buffer(16)
     info_ptr = ctypes.addressof(info)
     struct.pack_into("=IIQ", attr, 0, fd, len(info), info_ptr)
     bpf(BPF_OBJ_GET_INFO_BY_FD, attr)
-    return struct.unpack_from("=I", info, offset)[0]
+    return info
+
+
+def _map_info_u32(fd: int, offset: int) -> int:
+    return struct.unpack_from("=I", _map_info(fd), offset)[0]
+
+
+def map_shape(fd: int) -> tuple[int, int, int, int]:
+    """Read type, key size, value size and max entries in one syscall."""
+    return struct.unpack_from("=I4xIII", _map_info(fd))
 
 
 def map_max_entries(fd: int) -> int:
