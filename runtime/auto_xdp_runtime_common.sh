@@ -706,6 +706,9 @@ xdp_required_map_names() {
 	trusted_ipv6
 	tcp_whitelist
 	endpoint_scopes
+	tcp_scope_epoch
+	tcp_fast
+	tcp_fast_ports
 	udp_whitelist
 	tcp_zone_whitelist
 	udp_zone_whitelist
@@ -716,12 +719,10 @@ xdp_required_map_names() {
 	udp_percpu_acc
 	frag_cache
 	frag_handlers
-	tcp_port_policies
-	tcp_synck_policy
+	tcp_port_cfg
 	sync_run_cfg
 	sync_port_rate
 	sync_port_state
-	sync_port_limit
 	sync_feedback
 	sync_handoff4
 	sync_handoff6

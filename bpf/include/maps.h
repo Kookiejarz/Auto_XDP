@@ -89,24 +89,16 @@ struct {
     __type(value, struct udp_percpu_local);
 } udp_percpu_acc SEC(".maps");
 
-// Per-port TCP policy config, populated at runtime by xdp_port_sync.
-// Key: dest port (host byte order). Value: stateless SYN protection controls.
+/* Publish source rates and cookie settings in a single hash replacement.
+ * Allow every port to use cookies even without a source limit. Only active
+ * entries need values. A distinct pin prevents reuse by split-map daemons. */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(max_entries, 65536);
     __type(key, __u32);  // dest port (host byte order)
     __type(value, struct tcp_port_policy_cfg);
-} tcp_port_policies SEC(".maps");
-
-/* Optional per-port SYN-cookie policy. Helper-bearing code lives in a
- * separately loaded tail-call object so older kernels can load the firewall. */
-struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 65536);
-    __type(key, __u32);
-    __type(value, __u32); /* 0=off, 1=auto, 2=always */
-    AXDP_PORT_ARRAY_FLAGS
-} tcp_synck_policy SEC(".maps");
+} tcp_port_cfg SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -128,14 +120,6 @@ struct {
     __type(key, __u32);
     __type(value, struct syncookie_port_state);
 } sync_port_state SEC(".maps");
-
-struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 65536);
-    __type(key, __u32);
-    __type(value, __u32);
-    AXDP_PORT_ARRAY_FLAGS
-} sync_port_limit SEC(".maps");
 
 /* Per-port rate-limit isolation: outer array indexed directly by dport.
  * Each occupied slot holds a per-port LRU created by userspace with metadata

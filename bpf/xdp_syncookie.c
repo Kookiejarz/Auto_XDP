@@ -194,14 +194,6 @@ syncookie_write_synack_opts(struct tcphdr *tcp,
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 65536);
-    __type(key, __u32);
-    __type(value, __u32);
-    AXDP_PORT_ARRAY_FLAGS
-} tcp_synck_policy SEC(".maps");
-
-struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
     __type(key, __u32);
     __type(value, struct syncookie_runtime_cfg);

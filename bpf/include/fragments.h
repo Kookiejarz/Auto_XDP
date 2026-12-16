@@ -55,7 +55,7 @@ static __always_inline __u8 fragment_policy(
     const struct in6_addr *src6 = (const struct in6_addr *)flow->saddr;
     if (filter & (v4 ? martian_bit_v4(flow->saddr[0]) : martian_bit_v6(src6)))
         return CNT_BOGON_DROP;
-    enum linux_ct_class ct = linux_ct_classify(ctx, flow, proto, proto == IPPROTO_TCP);
+    enum linux_ct_class ct = linux_ct_classify(ctx, flow, proto, proto == IPPROTO_TCP, NULL);
     if (ct == LINUX_CT_REPLY)
         return 0;
     if ((filter & (v4 ? private_bogon_bit_v4(flow->saddr[0]) : private_bogon_bit_v6(src6))) &&
@@ -74,8 +74,7 @@ static __always_inline __u8 fragment_policy(
     if (!endpoint_scope_allowed(ctx, flow->family, IPPROTO_TCP, flow->daddr, port) ||
         !tcp_endpoint_policy_lookup(ctx, port, &endpoint))
         return CNT_PORT_NOT_AUTHORIZED;
-    struct handler_route_key route = { .kind = HANDLER_ROUTE_TCP, .target = port };
-    if (endpoint.profile_id || bpf_map_lookup_elem(&frag_handlers, &route))
+    if (endpoint.profile_id || port_handler_present(HANDLER_ROUTE_TCP, port))
         return CNT_FRAG_PROTECTED;
     return 0;
 }

@@ -107,7 +107,7 @@ def _snapshot():
             tx_history=tuple([0, 10**5, 10**6, 10**7] * 40),
         ),
         ports=[("TCP", port, "https", "server", "syn 100/s") for port in range(443, 460)],
-        maps=[MapUsage("tcp_port_policies", "hash", 10, 100, 10.0, map_id=4, memlock=4096)],
+        maps=[MapUsage("tcp_port_cfg", "hash", 10, 100, 10.0, map_id=4, memlock=4096)],
     )
 
 

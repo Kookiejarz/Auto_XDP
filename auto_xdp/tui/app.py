@@ -522,7 +522,7 @@ def _collect_port_rows(
         tcp_ports, udp_ports = collect_ports(backend, bpf_pin_dir, nft_family, nft_table, interfaces=interfaces)
     tcp_procs = lookup_port_procs("tcp", tcp_ports) if include_processes else {}
     udp_procs = lookup_port_procs("udp", udp_ports) if include_processes else {}
-    tcp_policy = _read_policy(str(Path(bpf_pin_dir) / "tcp_port_policies"))
+    tcp_policy = _read_policy(str(Path(bpf_pin_dir) / "tcp_port_cfg"))
     udp_policy = _read_policy(str(Path(bpf_pin_dir) / "udp_port_policies"), BpfUdpPortPolicyMap)
     global_udp = _read_global_udp_rate(str(Path(bpf_pin_dir) / "udp_global_rl"))
 

@@ -257,15 +257,11 @@ static __always_inline __u32 syncookie_activation(
  * with an older timestamp must not roll the window backwards. */
 static __always_inline void syncookie_roll_window(
     struct syncookie_port_rate_val *rate, __u32 port, __u64 now, __u64 window,
-    bool adaptive, __u32 base, __u32 nominal)
+    bool adaptive, __u32 base, __u32 nominal, __u32 backlog_until)
 {
     struct syncookie_feedback *feedback = bpf_map_lookup_elem(&sync_feedback, &port);
-    bool busy = false;
-    if (adaptive) {
-        struct tcp_port_policy_cfg *policy = bpf_map_lookup_elem(&tcp_port_policies, &port);
-        __u32 until = policy ? policy->backlog_until : 0;
-        busy = until && (__s32)(until - (__u32)(now / NS_PER_SEC)) > 0;
-    }
+    bool busy = adaptive && backlog_until &&
+                (__s32)(backlog_until - (__u32)(now / NS_PER_SEC)) > 0;
 
     bpf_spin_lock(&rate->lock);
     __u64 start = rate->window_start_ns;
@@ -286,24 +282,22 @@ static __always_inline void syncookie_roll_window(
 }
 
 static __attribute__((noinline)) enum syncookie_guard_verdict
-syncookie_guard_check(__u64 now, __u32 dest_port,
-                      struct xdp_runtime_cfg *cfg)
+syncookie_guard_check(__u64 now, __u32 dest_port, struct xdp_runtime_cfg *cfg,
+                      const struct tcp_port_policy_cfg *policy)
 {
+    if (!policy || !policy->cookie_mode)
+        return SYN_GUARD_ALLOW;
     __u32 zero = 0;
     struct syncookie_runtime_cfg *runtime =
         bpf_map_lookup_elem(&sync_run_cfg, &zero);
     if (!runtime || !runtime->enabled)
         return SYN_GUARD_ALLOW;
-    __u32 *mode = bpf_map_lookup_elem(&tcp_synck_policy, &dest_port);
-    if (!mode || !*mode)
-        return SYN_GUARD_ALLOW;
     /* A zero override disables the whole-port triggers. */
-    __u32 *configured = bpf_map_lookup_elem(&sync_port_limit, &dest_port);
-    __u32 base = configured ? *configured : 0;
+    __u32 base = policy->cookie_limit;
+    bool always = policy->cookie_mode == 2;
     if (!base)
-        return *mode == 2 ? SYN_GUARD_COOKIE : SYN_GUARD_ALLOW;
+        return always ? SYN_GUARD_COOKIE : SYN_GUARD_ALLOW;
 
-    bool always = *mode == 2;
     bool adaptive = !always && cfg && (cfg->cfg_flags & XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE);
     __u64 hard = always ? base : ((__u64)base * runtime->auto_max_percent) / 100;
     __u32 activation = ((__u64)base * runtime->activation_percent) / 100;
@@ -315,7 +309,8 @@ syncookie_guard_check(__u64 now, __u32 dest_port,
     __u64 window = cfg_rate_window_ns(cfg);
     __u64 start = rate->window_start_ns;
     if (!start || (now >= start && now - start >= window))
-        syncookie_roll_window(rate, dest_port, now, window, adaptive, base, activation);
+        syncookie_roll_window(rate, dest_port, now, window, adaptive, base, activation,
+                               policy->backlog_until);
 
     /* One atomic increment per eligible SYN across all CPUs. Stop writing
      * once exhausted. In-flight increments can cross the cap together, but
@@ -364,22 +359,24 @@ syncookie_guard_check(__u64 now, __u32 dest_port,
  * cooldown_until_ns is refreshed while CHALLENGE or SHED holds, and cookies are
  * only issued up to it, so the window stays open through SHED and for a full
  * cookie lifetime after the last challenge, then closes without a write. */
-static __always_inline bool syncookie_ack_enabled(__u32 dest_port, __u64 now)
+static __always_inline bool syncookie_ack_enabled(__u32 dest_port)
 {
     __u32 zero = 0;
     struct syncookie_runtime_cfg *runtime =
         bpf_map_lookup_elem(&sync_run_cfg, &zero);
-    __u32 *mode = bpf_map_lookup_elem(&tcp_synck_policy, &dest_port);
-    if (!runtime || !runtime->enabled || !mode || !*mode)
+    if (!runtime || !runtime->enabled)
         return false;
-    if (*mode == 2)
+    const struct tcp_port_policy_cfg *policy = bpf_map_lookup_elem(&tcp_port_cfg, &dest_port);
+    if (!policy || !policy->cookie_mode)
+        return false;
+    if (policy->cookie_mode == 2)
         return true;
     struct syncookie_port_state *state =
         bpf_map_lookup_elem(&sync_port_state, &dest_port);
     if (!state)
         return false;
     __u64 until = *(volatile __u64 *)&state->cooldown_until_ns;
-    return until && now < until + SYNCOOKIE_ACK_GRACE_NS;
+    return until && bpf_ktime_get_ns() < until + SYNCOOKIE_ACK_GRACE_NS;
 }
 
 static __always_inline int udp_rate_check(struct flow_key *key, __u64 now,
@@ -434,32 +431,30 @@ static __always_inline int udp_agg_rate_check(struct flow_key *key, __u64 now,
     return XDP_PASS;
 }
 
-static __always_inline int precheck_new_tcp_syn(struct xdp_md *ctx, struct flow_key *key, __u32 dest_port,
-                                                bool bypass_rate, __u64 now,
-                                                struct xdp_runtime_cfg *cfg)
+static __always_inline int precheck_new_tcp_syn(
+    struct xdp_md *ctx, struct flow_key *key, __u32 dest_port, __u64 now,
+    struct xdp_runtime_cfg *cfg, const struct tcp_port_policy_cfg *policy)
 {
-    struct tcp_port_policy_cfg *policy = bpf_map_lookup_elem(&tcp_port_policies, &dest_port);
-    __u32 syn_rate_max = policy ? policy->syn_rate_max : 0;
-    __u32 syn_agg_rate_max = policy ? policy->syn_agg_rate_max : 0;
-    __u32 source_prefix_v4 = policy ? policy->source_prefix_v4 : 32;
-    __u32 source_prefix_v6 = policy ? policy->source_prefix_v6 : 128;
+    if (!policy)
+        return XDP_PASS;
+    __u32 syn_rate_max = policy->syn_rate_max;
+    __u32 syn_agg_rate_max = policy->syn_agg_rate_max;
+    __u32 source_prefix_v4 = policy->source_prefix_v4;
+    __u32 source_prefix_v6 = policy->source_prefix_v6;
+    if (syn_rate_check(key, now, dest_port, syn_rate_max, source_prefix_v4, source_prefix_v6, cfg) == XDP_DROP) {
+        count(CNT_SYN_RATE_DROP);
+        count(CNT_TCP_DROP);
+        emit_drop(ctx, IPPROTO_TCP, key->family, key->saddr, key->daddr,
+                  key->sport, key->dport, (__u8)CNT_SYN_RATE_DROP, now);
+        return XDP_DROP;
+    }
 
-    if (!bypass_rate) {
-        if (syn_rate_check(key, now, dest_port, syn_rate_max, source_prefix_v4, source_prefix_v6, cfg) == XDP_DROP) {
-            count(CNT_SYN_RATE_DROP);
-            count(CNT_TCP_DROP);
-            emit_drop(ctx, IPPROTO_TCP, key->family, key->saddr, key->daddr,
-                      key->sport, key->dport, (__u8)CNT_SYN_RATE_DROP, now);
-            return XDP_DROP;
-        }
-
-        if (syn_agg_rate_check(key, now, dest_port, syn_agg_rate_max, source_prefix_v4, source_prefix_v6, cfg) == XDP_DROP) {
-            count(CNT_SYN_AGG_RATE_DROP);
-            count(CNT_TCP_DROP);
-            emit_drop(ctx, IPPROTO_TCP, key->family, key->saddr, key->daddr,
-                      key->sport, key->dport, (__u8)CNT_SYN_AGG_RATE_DROP, now);
-            return XDP_DROP;
-        }
+    if (syn_agg_rate_check(key, now, dest_port, syn_agg_rate_max, source_prefix_v4, source_prefix_v6, cfg) == XDP_DROP) {
+        count(CNT_SYN_AGG_RATE_DROP);
+        count(CNT_TCP_DROP);
+        emit_drop(ctx, IPPROTO_TCP, key->family, key->saddr, key->daddr,
+                  key->sport, key->dport, (__u8)CNT_SYN_AGG_RATE_DROP, now);
+        return XDP_DROP;
     }
 
     return XDP_PASS;

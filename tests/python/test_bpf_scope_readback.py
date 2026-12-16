@@ -75,3 +75,106 @@ def test_bad_scope_page_keeps_the_previous_cache(scopes, monkeypatch, problem):
         scopes.verify()
     assert error.value.errno == errno.EIO
     assert scopes.active() == {scope_key(22): 1}
+
+
+def test_tcp_scope_publication_invalidates_before_set_delete_and_drift(tmp_path, monkeypatch):
+    kernel = install(monkeypatch, tmp_path)
+    epoch = kernel.pin("tcp_scope_epoch", 4, 8, {u32(0): bytes(8)})
+    path = kernel.pin("endpoint_scopes", 24, 4)
+    table = maps.BpfEndpointScopeMap(path, epoch_path=epoch)
+
+    def generation():
+        return kernel.by_path[epoch].store[u32(0)]
+
+    def check_before_write(resource, operation):
+        if resource.name == "endpoint_scopes" and operation in (maps.BPF_MAP_UPDATE_ELEM, maps.BPF_MAP_DELETE_ELEM):
+            assert generation() == bytes(8)
+
+    kernel.before_request = check_before_write
+    try:
+        table.publish_tcp_epoch()
+        first = generation()
+        assert first != bytes(8)
+        table.publish_tcp_epoch()
+        assert table.set(scope_key(443), 1, dry_run=True)
+        assert generation() == first
+        assert table.set(scope_key(443), 1)
+        assert generation() == bytes(8)
+        table.publish_tcp_epoch()
+        second = generation()
+        assert second not in (bytes(8), first)
+        assert table.delete(scope_key(443))
+        assert generation() == bytes(8)
+        table.publish_tcp_epoch()
+        assert generation() != bytes(8)
+        kernel.by_path[path].store[scope_key(22)] = u32(1)
+        assert table.verify() == 1
+        assert generation() == bytes(8)
+    finally:
+        table.close()
+
+
+def test_port_hints_reset_only_on_new_generation(tmp_path, monkeypatch):
+    kernel = install(monkeypatch, tmp_path)
+    epoch = kernel.pin("tcp_scope_epoch", 4, 8, {u32(0): bytes(8)})
+    path = kernel.pin("endpoint_scopes", 24, 4)
+    old = bytes([1]) * 65536
+    hints = kernel.pin("tcp_fast_ports", 4, 65536, {u32(0): old})
+    kernel.by_path[hints].max_entries = 1
+    store = kernel.by_path[hints].store
+    table = maps.BpfEndpointScopeMap(path, epoch_path=epoch, port_hints_path=hints)
+    try:
+        table.publish_tcp_epoch()
+        assert store[u32(0)] == bytes(65536)
+        store[u32(0)] = old
+        table.publish_tcp_epoch()
+        assert table.set(scope_key(443), 1, dry_run=True)
+        assert store[u32(0)] == old
+        assert table.set(scope_key(443), 1) and table.set(scope_key(8443), 1)
+        assert store[u32(0)] == old
+        table.publish_tcp_epoch()
+        assert store[u32(0)] == bytes(65536)
+        updates = [cmd for name, cmd in kernel.requests
+                   if name == "tcp_fast_ports" and cmd == maps.BPF_MAP_UPDATE_ELEM]
+        assert len(updates) == 2
+    finally:
+        table.close()
+
+
+def test_epoch_invalidation_failure_stops_scope_change(tmp_path, monkeypatch):
+    kernel = install(monkeypatch, tmp_path)
+    epoch = kernel.pin("tcp_scope_epoch", 4, 8, {u32(0): u32(9, 0)})
+    path = kernel.pin("endpoint_scopes", 24, 4, {scope_key(22): u32(1)})
+    table = maps.BpfEndpointScopeMap(path, epoch_path=epoch)
+
+    def fail_epoch(resource, operation):
+        if resource.name == "tcp_scope_epoch" and operation == maps.BPF_MAP_UPDATE_ELEM:
+            raise OSError(errno.EPERM, "read only")
+
+    kernel.before_request = fail_epoch
+    try:
+        with pytest.raises(OSError, match="invalidate"):
+            table.set(scope_key(22), 0)
+        with pytest.raises(OSError, match="invalidate"):
+            table.delete(scope_key(22))
+        assert kernel.by_path[path].store == {scope_key(22): u32(1)}
+    finally:
+        table.close()
+
+
+def test_drift_remains_visible_until_epoch_can_be_invalidated(tmp_path, monkeypatch):
+    kernel = install(monkeypatch, tmp_path)
+    epoch = kernel.pin("tcp_scope_epoch", 4, 8, {u32(0): u32(9, 0)})
+    path = kernel.pin("endpoint_scopes", 24, 4, {scope_key(22): u32(1)})
+    table = maps.BpfEndpointScopeMap(path, epoch_path=epoch)
+    try:
+        kernel.by_path[path].store[scope_key(22)] = u32(0)
+        with monkeypatch.context() as patch:
+            patch.setattr(table._epoch, "set", lambda *_: False)
+            with pytest.raises(OSError, match="invalidate"):
+                table.verify()
+        assert table.verify() == 1
+        assert kernel.by_path[epoch].store[u32(0)] == bytes(8)
+        assert table.verify() == 0
+    finally:
+        table.close()

@@ -6,6 +6,7 @@ import ipaddress
 import logging
 import mmap
 import os
+import secrets
 import socket
 import struct
 import subprocess
@@ -243,7 +244,9 @@ class BpfArrayMap(CacheVerifyMixin, BpfFdMap):
         # value is never active: runs of them are skipped undecoded.
         result: dict[int, tuple[int, ...]] = {}
         decode = struct.Struct(self._value_format).unpack_from
-        blank = bytes(self._READ_RUN * stride)
+        # Single-entry arrays can have wide values (the port hints use
+        # 64 KiB). Never allocate a full 256-slot run for a shorter map.
+        blank = bytes(min(count, self._READ_RUN) * stride)
         for start in range(0, count, self._READ_RUN):
             stop = min(start + self._READ_RUN, count)
             # Take one bounded copy so the zero check and decode see the
@@ -429,9 +432,63 @@ class BpfZonePortMap(CacheVerifyMixin, BpfFdMap):
 class BpfEndpointScopeMap(CacheVerifyMixin, BpfFdMap):
     """Canonical address/family admission; raw keys follow endpoint_scope_key."""
 
-    def __init__(self, path: str) -> None:
+    _epoch: BpfArrayMap | None = None
+    _port_hints: BpfArrayMap | None = None
+    _published = False
+
+    def __init__(self, path: str, *, epoch_path: str | None = None,
+                 port_hints_path: str | None = None) -> None:
         super().__init__(path)
+        if epoch_path is not None:
+            self._epoch = BpfArrayMap(epoch_path, "=Q")
+        if port_hints_path is not None:
+            # Reset only. Packing a zero byte plus zero padding clears every
+            # port in one update. These kernel-owned hints are never verified
+            # as controller policy.
+            self._port_hints = BpfArrayMap(port_hints_path, "=B65535x")
         self._cache: dict[bytes, int] = self._read_kernel()
+
+    def close(self) -> None:
+        if self._port_hints is not None:
+            self._port_hints.close()
+        if self._epoch is not None:
+            self._epoch.close()
+        super().close()
+
+    def _invalidate_tcp(self) -> None:
+        # Deny shadows and wildcard changes can affect many cached flows at
+        # once. Invalidate before the kernel write, even on a later failure.
+        self._published = False
+        if self._epoch is not None and not self._epoch.set(0, 0):
+            raise OSError(errno.EIO, "Cannot invalidate the TCP scope cache")
+
+    def publish_tcp_epoch(self) -> None:
+        """Re-enable caching only after the complete policy was confirmed."""
+        if self._epoch is None or self._published:
+            return
+        # Old entries cannot match a fresh generation. Drop their port hints
+        # once per publication, not once per endpoint. A missed reset merely
+        # costs an extra probe and cannot change an admission decision.
+        if self._port_hints is not None:
+            self._port_hints.set(0, 0)
+        # Never restart the generation counter at one on daemon restart:
+        # the per-CPU slots can outlive the userspace process.
+        self._published = self._epoch.set(0, secrets.randbits(64) or 1)
+        if not self._published:
+            log.warning("TCP scope cache publication failed, using full lookups")
+
+    def verify(self) -> int:
+        previous = self._cache
+        drift = super().verify()
+        if drift:
+            try:
+                self._invalidate_tcp()
+            except OSError:
+                # Retry the invalidation even if the next read sees the same
+                # kernel contents. Do not acknowledge an unhandled change.
+                self._cache = previous
+                raise
+        return drift
 
     def _read_kernel(self) -> dict[bytes, int]:
         # Hash batches may end with data and ENOENT in the same call. Keep
@@ -504,6 +561,8 @@ class BpfEndpointScopeMap(CacheVerifyMixin, BpfFdMap):
     def set(self, raw_key: bytes, value: int, dry_run: bool = False) -> bool:
         if dry_run:
             return True
+        if raw_key[6] == socket.IPPROTO_TCP:
+            self._invalidate_tcp()
         key = ctypes.create_string_buffer(raw_key, 24)
         val = ctypes.create_string_buffer(struct.pack("=I", value), 4)
         attr = ctypes.create_string_buffer(128)
@@ -520,6 +579,8 @@ class BpfEndpointScopeMap(CacheVerifyMixin, BpfFdMap):
     def delete(self, raw_key: bytes, dry_run: bool = False) -> bool:
         if dry_run:
             return True
+        if raw_key[6] == socket.IPPROTO_TCP:
+            self._invalidate_tcp()
         key = ctypes.create_string_buffer(raw_key, 24)
         attr = ctypes.create_string_buffer(128)
         struct.pack_into("=i4xQ", attr, 0, self.fd, ctypes.addressof(key))
@@ -1244,12 +1305,12 @@ class BpfRateOuterMap(CacheVerifyMixin, BpfFdMap):
 class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
     """Hash map: dest port → struct tcp_port_policy_cfg (8 × u32).
 
-    Rate fields come first. A TCP entry can also carry a temporary queue hint.
+    One record holds source rates, SYN cookie settings and a temporary queue hint.
     """
 
     _STRUCT_FMT = "=IIIIIIII"
     _STRUCT_SIZE = struct.calcsize(_STRUCT_FMT)
-    # syn_rate_max, syn_agg_rate_max and the retained _reserved2 slot.
+    # Either source rate or a nonzero cookie mode keeps this entry alive.
     _RATE_FIELDS = 3
     _PREFIX_V4_INDEX = 3
     _PREFIX_V6_INDEX = 4
@@ -1280,29 +1341,34 @@ class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
 
     def _read_kernel(self) -> dict[int, tuple[int, ...]]:
         result: dict[int, tuple[int, ...]] = {}
-        n = self._max_entries
-        keys_buf = ctypes.create_string_buffer(4 * n)
-        vals_buf = ctypes.create_string_buffer(self._STRUCT_SIZE * n)
-        out_batch = ctypes.create_string_buffer(4)
+        # Keep readback memory bounded even with a 65536-port ceiling.
+        # A final partial batch can report ENOENT together with its data.
+        capacity = min(self._max_entries, 1024)
+        keys = ctypes.create_string_buffer(4 * capacity)
+        values = ctypes.create_string_buffer(self._STRUCT_SIZE * capacity)
+        cursor = ctypes.create_string_buffer(4)
         attr = ctypes.create_string_buffer(56)
-        struct.pack_into(
-            "=QQQQIiQQ", attr, 0,
-            0,
-            ctypes.addressof(out_batch),
-            ctypes.addressof(keys_buf),
-            ctypes.addressof(vals_buf),
-            n, self.fd, 0, 0,
-        )
-        try:
-            bpf(BPF_MAP_LOOKUP_BATCH, attr)
-        except OSError as exc:
-            if exc.errno != errno.ENOENT:
-                raise
-        fetched = struct.unpack_from("=I", attr, 32)[0]
-        for i in range(fetched):
-            port = struct.unpack_from("=I", keys_buf, i * 4)[0]
-            result[port] = struct.unpack_from(self._STRUCT_FMT, vals_buf, i * self._STRUCT_SIZE)
-        return result
+        previous = None
+        while True:
+            struct.pack_into("=QQQQIiQQ", attr, 0, ctypes.addressof(cursor) if previous is not None else 0,
+                             ctypes.addressof(cursor), ctypes.addressof(keys), ctypes.addressof(values),
+                             capacity, self.fd, 0, 0)
+            finished = False
+            try:
+                bpf(BPF_MAP_LOOKUP_BATCH, attr)
+            except OSError as exc:
+                if exc.errno != errno.ENOENT:
+                    raise
+                finished = True
+            count = struct.unpack_from("=I", attr, 32)[0]
+            if count > capacity or (not finished and (not count or cursor.raw == previous)):
+                raise OSError(errno.EIO, "invalid BPF port policy batch")
+            for i in range(count):
+                port = struct.unpack_from("=I", keys, i * 4)[0]
+                result[port] = struct.unpack_from(self._STRUCT_FMT, values, i * self._STRUCT_SIZE)
+            if finished:
+                return result
+            previous = cursor.raw
 
     def _load_cache(self) -> None:
         self._cache = self._read_kernel()
@@ -1331,18 +1397,21 @@ class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
 
     @classmethod
     def policy_fields(cls, rate: int, aggregate: int, prefix_v4: int, prefix_v6: int,
-                      pressure_until: int = 0) -> tuple[int, ...]:
+                      pressure_until: int = 0, cookie_mode: int = 0,
+                      cookie_limit: int = 0) -> tuple[int, ...]:
         """Build a complete native value, including zeroed reserved fields."""
         fields = list(cls.DEFAULT_FIELDS)
         fields[0], fields[1] = rate, aggregate
         fields[cls._PREFIX_V4_INDEX], fields[cls._PREFIX_V6_INDEX] = prefix_v4, prefix_v6
         if cls._PRESSURE_INDEX is not None:
+            fields[2] = cookie_mode
             fields[cls._PRESSURE_INDEX] = pressure_until
+            fields[6] = cookie_limit
         return tuple(fields)
 
     @classmethod
     def admission_fields(cls, fields: tuple[int, ...] | None) -> tuple[int, ...] | None:
-        """Only a rate or prefix change requires revoking the existing grant."""
+        """Queue hints alone do not require revoking the existing grant."""
         idx = cls._PRESSURE_INDEX
         if fields is None or idx is None or not fields[idx]:
             return fields

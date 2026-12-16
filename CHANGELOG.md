@@ -19,6 +19,18 @@ All notable changes to this project are documented in this file.
   Rebuild custom handlers that declare `pkt_counters` with the matching
   SDK headers before upgrading.
 
+### Changed
+- TCP replies can skip the per-CPU scope probe on ports that have never
+  populated the ingress cache. The new shared `tcp_fast_ports` map uses
+  64 KiB. Linux conntrack still confirms the reply exception.
+- Established TCP flows can reuse an authorized address and interface
+  scope on the same CPU. Port policy, handler changes and cookie checks
+  remain live. TCP and UDP skip dispatch work on ports without a handler.
+- TCP rate limits and SYN-cookie policy now share one `tcp_port_cfg`
+  record per port. Upgrade the controller, programs and maps together.
+  Install port handlers through the managed loader so their presence
+  markers are published before the programs.
+
 ### Fixed
 - Port-wide SYN shedding ends at window rollover. During cooldown the
   guard challenges new connections instead of extending a blanket drop.

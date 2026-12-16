@@ -71,8 +71,11 @@ def test_cookie_tail_call_miss_continues_on_the_normal_path() -> None:
 
 def test_cookie_guard_base_is_port_wide_and_zero_never_drops() -> None:
     guard = _body(RATE, "syncookie_guard_check(")
-    assert "syn_rate_max" not in guard and "tcp_port_policies" not in guard
-    assert "*mode == 2 ? SYN_GUARD_COOKIE : SYN_GUARD_ALLOW" in guard
+    assert "syn_rate_max" not in guard and "policy->cookie_limit" in guard
+    assert "always ? SYN_GUARD_COOKIE : SYN_GUARD_ALLOW" in guard
+    assert _body(MAIN, "check_tcp_policy(").count("bpf_map_lookup_elem(&tcp_port_cfg") == 1
+    for signature in ("syncookie_roll_window(", "syncookie_guard_check(", "precheck_new_tcp_syn("):
+        assert "&tcp_port_cfg" not in _body(RATE, signature)
 
 
 def test_ack_validation_follows_issued_cookies_not_momentary_state() -> None:

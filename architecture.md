@@ -72,10 +72,13 @@ listeners in the same subject, zone and protocol. A new snapshot starts with
 fresh indexes.
 
 TCP and UDP each store both rates and the two source prefixes in one record
-per port. A change to any field replaces the entire record in the prepare
-stage. Two zero rates require no entry. A failed update enters the operation
-journal and keeps the affected group closed. Confirmation compares the full
-record with the target after kernel readback.
+per port. The sparse `tcp_port_cfg` hash also carries SYN-cookie mode, the
+whole-port base and the accept-queue hint. A port with a nonzero mode keeps
+its record even when both source limits and the base are zero. A policy
+change replaces one complete record in the prepare stage. Refreshing only
+the queue hint leaves existing grants open. A failed policy update enters
+the operation journal and keeps the affected group closed. Confirmation
+compares the full record with the target after kernel readback.
 
 Each endpoint depends on its direct scope keys. Public endpoints also depend
 on the final entries for named interfaces, where an explicit zone entry takes
@@ -88,8 +91,8 @@ key. A failed scan leaves the previous cache intact.
 ### Optional read-only array mapping
 
 Set `AUTO_XDP_MMAP_ARRAYS=1` in the build environment to enable
-`BPF_F_MMAPABLE` for `tcp_whitelist`, `udp_whitelist`, `sctp_whitelist`,
-`tcp_synck_policy` and `sync_port_limit`. Use the same setting for a complete
+`BPF_F_MMAPABLE` for `tcp_whitelist`, `udp_whitelist` and `sctp_whitelist`.
+Use the same setting for a complete
 build of XDP, TC, and the handlers. The default build keeps the original flags.
 Changing flags requires newly created maps and matching objects. The controller
 checks the live map type and flags and continues to use batch reads on old
@@ -268,6 +271,50 @@ profile protection remains closed. Optional SYN-cookie request-socket handoff
 also rejects NAT or unverifiable NAT state in its network namespace, since NAT
 LOCAL_IN can clear the assignment before TCP consumes it.
 
+### Established TCP and optional port handlers
+
+An empty TCP or UDP port-handler slot skips context preparation, egress
+route tracking and the tail call. The loader publishes `frag_handlers`
+before each port program, verifies the binding and clears the marker only
+after removing the program. Use the managed loader when installing custom
+handlers. Required TCP profiles are dispatched separately and still fail
+closed if unavailable.
+
+The `tcp_fast` cache holds 256 entries of 56 bytes per CPU. Only a confirmed
+ESTABLISHED flow in the original direction can populate a slot after scope
+authorization. The key includes ingress interface, address family, both
+addresses and both ports. A collision or CPU change can cause a miss and
+the regular lookup path runs. The cache carries no conntrack reply privilege.
+
+The shared `tcp_fast_ports` array uses one byte per TCP port (64 KiB total).
+A successful fill marks the destination port. Until then, packets skip the
+per-CPU probe and go directly to conntrack, including replies arriving on
+client ports. This works for services on high ports and zone-only bindings.
+The controller clears all marks once before publishing a fresh scope
+generation. A stale mark can cause an extra probe, but the full key,
+policy and scope generation are still checked.
+Clearing a mark only forces a new lookup. Neither value authorizes a packet.
+
+Only unfragmented ACK or ACK-with-data packets without SYN, FIN or RST
+are eligible. Private sources subject to the bogon check use the regular
+path. A hit replaces the connection lookup and address-scope search only
+when the current zone or port still grants access, no profile or port
+handler applies, and a pure ACK needs no cookie validation. In these cases
+the result is the same for an original packet, a reply or a missing flow.
+Linux still checks TCP state after XDP passes the packet.
+
+The controller writes zero to `tcp_scope_epoch[0]` before each TCP scope
+mutation. Zero disables cache reads and fills. A failed invalidation stops
+the write. After successful readback the controller publishes a fresh
+nonzero generation. Cache fills retain the generation sampled before the
+scope lookup. A later generation cannot reuse an earlier decision. Tools
+writing `endpoint_scopes` directly must follow this protocol or leave the
+epoch at zero. A raw scope write alone cannot invalidate cached decisions.
+
+Upgrade the program, controller and maps together. The loader requires
+`tcp_fast`, `tcp_fast_ports`, `tcp_scope_epoch` and `tcp_port_cfg` and rebuilds generations
+that still have separate SYN-cookie policy arrays.
+
 ### SYN-cookie limits and recovery
 
 The optional module uses XDP to send SYN-ACKs and TC ingress to assign
@@ -311,7 +358,7 @@ threshold or changes the drop limit.
 - A TCP accept queue at least 75% full triggers challenges from the first
   SYN in the next window. The daemon samples listening sockets with
   SOCK_DIAG. Pressure hints expire after 35–45 seconds without a refresh.
-  A port with no rate policy can use only a spare policy-map slot.
+  The hint shares the port's existing cookie policy record.
   If queue data is unavailable, the other signals still apply.
 
 ### IP fragments

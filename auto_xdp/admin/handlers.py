@@ -74,7 +74,7 @@ _HANDLER_SHARED_MAPS = (
     "slot_ctx_map", "hblk4", "hblk6", "udp_hv4", "udp_hv6",
     "pkt_counters", "byte_counters", "pkt_ringbuf", "evt_budget", "xdp_runtime_cfg",
     "profile_ctx_map", "tc_handler_ctx", "sctp_whitelist",
-    "tcp_synck_policy", "sync_run_cfg", "sync_handoff4", "sync_handoff6", "sync_feedback",
+    "sync_run_cfg", "sync_handoff4", "sync_handoff6", "sync_feedback",
 )
 
 
@@ -718,10 +718,10 @@ def program_array_binding(table: Path, key: int, name: str = "prog") -> ProgramB
     return ProgramBinding(name, read, write)
 
 
-def _guard_port_fragments(
+def _bind_port_marker(
     ingress: ProgramBinding, table: Path, kind: int, key: int,
 ) -> ProgramBinding:
-    """Keep fragments blocked while any port handler can receive traffic.
+    """Keep port dispatch enabled and fragments blocked throughout publication.
 
     The guard also covers handlers with no TC entry. Couple both writes in
     one binding so rollback uses the same order even after a partial load.
@@ -734,6 +734,8 @@ def _guard_port_fragments(
             if ingress.read() is not None:
                 raise RuntimeError("Port handler is still active, retaining fragment guard")
             _set_handler_marker(table, kind, key, None)
+        elif _pinned_u32_lookup(table, struct.pack("=II", kind, key)) != program_id:
+            raise RuntimeError("Port handler marker changed during publication")
 
     return ProgramBinding(ingress.name, ingress.read, write)
 
@@ -756,7 +758,7 @@ def _transactional_handler_pair(
     guard = root / "frag_handlers"
     if kind in (2, 3):
         if guard.exists():
-            ingress = _guard_port_fragments(ingress, guard, kind, key)
+            ingress = _bind_port_marker(ingress, guard, kind, key)
         elif (root / "frag_cache").exists() and candidate_dir is not None:
             shutil.rmtree(candidate_dir, ignore_errors=True)
             raise RuntimeError("Missing port handler fragment guard, active pins retained")

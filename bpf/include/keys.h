@@ -103,11 +103,11 @@ struct udp_percpu_local {
 struct tcp_port_policy_cfg {
     __u32 syn_rate_max;             /* view idx 0 */
     __u32 syn_agg_rate_max;         /* view idx 1 */
-    __u32 _reserved2;               /* view idx 2 — retained for ABI stability */
+    __u32 cookie_mode;              /* view idx 2 — 0=off, 1=auto, 2=always */
     __u32 source_prefix_v4;         /* view idx 3 */
     __u32 source_prefix_v6;         /* view idx 4 */
     __u32 backlog_until;            /* view idx 5 — monotonic seconds, zero if clear */
-    __u32 _reserved6;               /* view idx 6 — retained for ABI stability */
+    __u32 cookie_limit;             /* view idx 6 — whole-port base per window */
     __u32 _pad;                     /* view idx 7 */
 };
 

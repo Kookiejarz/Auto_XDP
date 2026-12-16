@@ -63,6 +63,9 @@ from auto_xdp.state import (AppliedState, BackendProjection, DesiredState, Obser
 
 log = logging.getLogger(__name__)
 
+_COOKIE_MODE_IDS = {"off": 0, "auto": 1, "always": 2}
+_COOKIE_MODE_NAMES = {value: name for name, value in _COOKIE_MODE_IDS.items()}
+
 # A rate-limit map slot holds either the standalone SYN-rate map or a per-field
 # view over the shared port-policy map; both expose active()/set()/delete().
 RateLimitMap = BpfSynRatePortsMap | BpfPortPolicyViewMap
@@ -335,7 +338,11 @@ class XdpBackend(PortBackend):
 
     def __init__(self, config: cfg.ConfigSnapshot | None = None) -> None:
         self._config = cfg.snapshot_config() if config is None else config
-        self.endpoint_map = BpfEndpointScopeMap(self.config.ENDPOINT_SCOPE_MAP_PATH)
+        self.endpoint_map = BpfEndpointScopeMap(
+            self.config.ENDPOINT_SCOPE_MAP_PATH,
+            epoch_path=str(Path(self.config.BPF_PIN_DIR) / "tcp_scope_epoch"),
+            port_hints_path=str(Path(self.config.BPF_PIN_DIR) / "tcp_fast_ports"),
+        )
         self._endpoint_cache: dict[EndpointKey, EndpointPolicy] = {}
         self._apply_result: ApplyResult | None = None
         self.tcp_map = BpfArrayMap(self.config.TCP_MAP_PATH, _TCP_ENDPOINT_VALUE_FORMAT)
@@ -354,8 +361,6 @@ class XdpBackend(PortBackend):
         self.udp_agg_rate_map: RateLimitMap | None = None
         self.acl_maps: BpfAclMaps | None = None
         self.runtime_config_map: BpfRuntimeConfigMap | None = None
-        self.tcp_syncookie_mode_map: BpfArrayMap | None = None
-        self.tcp_syncookie_rate_map: BpfArrayMap | None = None
         self.syncookie_runtime_map: BpfSyncookieRuntimeMap | None = None
         self.global_rl_map: BpfGlobalRlMap | None = None
         self.sctp_map: BpfArrayMap | None = None
@@ -363,10 +368,10 @@ class XdpBackend(PortBackend):
             self._tcp_policy_map = BpfPortPolicyMap(self.config.TCP_PORT_POLICY_MAP_PATH)
             self.syn_rate_map = BpfPortPolicyViewMap(self._tcp_policy_map, 0, self.config.TCP_PORT_POLICY_MAP_PATH)
             self.syn_agg_rate_map = BpfPortPolicyViewMap(self._tcp_policy_map, 1, self.config.TCP_PORT_POLICY_MAP_PATH)
-            log.debug("tcp_port_policies map opened; TCP per-port policy active.")
+            log.debug("tcp_port_cfg map opened; TCP per-port policy active.")
         except OSError as exc:
             log.log(_map_open_log_level(exc),
-                    "tcp_port_policies map unavailable (%s); TCP per-port policy inactive.", exc)
+                    "tcp_port_cfg map unavailable (%s); TCP per-port policy inactive.", exc)
         try:
             self._udp_policy_map = BpfUdpPortPolicyMap(self.config.UDP_PORT_POLICY_MAP_PATH)
             self.udp_rate_map = BpfPortPolicyViewMap(self._udp_policy_map, 0, self.config.UDP_PORT_POLICY_MAP_PATH)
@@ -389,26 +394,12 @@ class XdpBackend(PortBackend):
         except OSError as exc:
             log.debug("xdp_runtime_cfg map unavailable (%s); runtime tuning inactive.", exc)
         try:
-            self.tcp_syncookie_mode_map = BpfArrayMap(
-                self.config.TCP_SYNCOOKIE_POLICY_MAP_PATH
-            )
-            self.tcp_syncookie_rate_map = BpfArrayMap(
-                self.config.SYNCOOKIE_PORT_RATE_MAP_PATH
-            )
             self.syncookie_runtime_map = BpfSyncookieRuntimeMap(
                 self.config.SYNCOOKIE_RUNTIME_CFG_MAP_PATH
             )
-            log.debug("SYN-cookie policy maps opened.")
+            log.debug("SYN-cookie runtime map opened.")
         except OSError as exc:
-            log.debug("SYN-cookie policy maps unavailable (%s).", exc)
-            for map_obj in (self.tcp_syncookie_mode_map,
-                            self.tcp_syncookie_rate_map,
-                            self.syncookie_runtime_map):
-                if map_obj is not None:
-                    map_obj.close()
-            self.tcp_syncookie_mode_map = None
-            self.tcp_syncookie_rate_map = None
-            self.syncookie_runtime_map = None
+            log.debug("SYN-cookie runtime map unavailable (%s).", exc)
         try:
             self.global_rl_map = BpfGlobalRlMap(self.config.UDP_GLOBAL_RL_MAP_PATH)
             log.debug("udp_global_rl map opened; global UDP rate limit control active.")
@@ -1088,11 +1079,9 @@ class XdpBackend(PortBackend):
             self.acl_maps.close()
         if self.runtime_config_map is not None:
             self.runtime_config_map.close()
-        for map_obj in (getattr(self, "tcp_syncookie_mode_map", None),
-                        getattr(self, "tcp_syncookie_rate_map", None),
-                        getattr(self, "syncookie_runtime_map", None)):
-            if map_obj is not None:
-                map_obj.close()
+        cookie_runtime = getattr(self, "syncookie_runtime_map", None)
+        if cookie_runtime is not None:
+            cookie_runtime.close()
         if self.global_rl_map is not None:
             self.global_rl_map.close()
         if self.sctp_map is not None:
@@ -1107,6 +1096,7 @@ class XdpBackend(PortBackend):
         with _interface_round():
             zone_tcp_ports = self._zone_state(self.tcp_zone_map) if hasattr(self, "tcp_zone_map") else {}
             zone_udp_ports = self._zone_state(self.udp_zone_map) if hasattr(self, "udp_zone_map") else {}
+        tcp_records = self._tcp_policy_map.active_structs() if self._tcp_policy_map is not None else {}
         return AppliedState(
             endpoint_policies=dict(getattr(self, "_endpoint_cache", {})),
             evidence={"endpoint_policies": "cached", "maps": "cached"},
@@ -1119,16 +1109,11 @@ class XdpBackend(PortBackend):
             tcp_syn_rate_limits=self.syn_rate_map.active() if self.syn_rate_map is not None else {},
             tcp_syn_agg_rate_limits=self.syn_agg_rate_map.active() if self.syn_agg_rate_map is not None else {},
             tcp_syncookie_modes={
-                port: {1: "auto", 2: "always"}.get(value, "off")
-                for port, value in (
-                    getattr(self, "tcp_syncookie_mode_map").active_values().items()
-                    if getattr(self, "tcp_syncookie_mode_map", None) is not None else ()
-                )
+                port: _COOKIE_MODE_NAMES.get(fields[2], "off")
+                for port, fields in tcp_records.items() if fields[2]
             },
-            tcp_syncookie_rate_limits=(
-                getattr(self, "tcp_syncookie_rate_map").active_values()
-                if getattr(self, "tcp_syncookie_rate_map", None) is not None else {}
-            ),
+            # A zero limit is meaningful for both auto and always modes.
+            tcp_syncookie_rate_limits={port: fields[6] for port, fields in tcp_records.items() if fields[2]},
             udp_rate_limits=self.udp_rate_map.active() if self.udp_rate_map is not None else {},
             udp_agg_rate_limits=self.udp_agg_rate_map.active() if self.udp_agg_rate_map is not None else {},
             acl_rules=self.acl_maps.active_entries() if self.acl_maps is not None else {},
@@ -1188,7 +1173,7 @@ class XdpBackend(PortBackend):
     def _port_policy_targets(self, desired: BackendProjection) -> Iterator[
         tuple[int, BpfPortPolicyMap, dict[int, tuple[int, ...]]]
     ]:
-        """The two rate views share one native record, including the source prefixes."""
+        """One native record per port carries rates, prefixes and TCP cookie policy."""
         for proto, table, rates, aggregates in (
             (6, self._tcp_policy_map, desired.tcp_syn_rate_limits, desired.tcp_syn_agg_rate_limits),
             (17, self._udp_policy_map, desired.udp_rate_limits, desired.udp_agg_rate_limits),
@@ -1196,24 +1181,19 @@ class XdpBackend(PortBackend):
             if table is not None:
                 ports = {port for port in rates.keys() | aggregates.keys()
                          if rates.get(port) or aggregates.get(port)}
-                pressure = {}
-                if proto == 6 and desired.tcp_accept_pressure_until:
-                    pressure = {
-                        port: until for port, until in desired.tcp_accept_pressure_until.items()
-                        if desired.tcp_syncookie_modes.get(port) == "auto"
-                        and desired.tcp_syncookie_rate_limits.get(port)
-                    }
-                    # Hints on ports without any rate limits may use spare
-                    # slots only. Never displace a required rate policy.
-                    spare = max(0, table.capacity - len(ports))
-                    ports.update(sorted(pressure.keys() - ports)[:spare])
-                yield proto, table, {
-                    port: table.policy_fields(rates.get(port, 0), aggregates.get(port, 0),
-                                              desired.rate_limit_source_prefix_v4,
-                                              desired.rate_limit_source_prefix_v6,
-                                              pressure.get(port, 0))
-                    for port in ports
-                }
+                modes = desired.tcp_syncookie_modes if proto == 6 else {}
+                ports.update(port for port, mode in modes.items() if mode != "off")
+                records = {}
+                for port in ports:
+                    mode = modes.get(port, "off")
+                    limit = desired.tcp_syncookie_rate_limits.get(port, 0) if mode != "off" else 0
+                    pressure = (desired.tcp_accept_pressure_until.get(port, 0)
+                                if mode == "auto" and limit else 0)
+                    records[port] = table.policy_fields(
+                        rates.get(port, 0), aggregates.get(port, 0),
+                        desired.rate_limit_source_prefix_v4, desired.rate_limit_source_prefix_v6,
+                        pressure, _COOKIE_MODE_IDS[mode], limit)
+                yield proto, table, records
 
     def _rate_outer_targets(self, desired: BackendProjection):
         """(protocol, outer map, wanted capacities) for each per-source rate table."""
@@ -1239,8 +1219,8 @@ class XdpBackend(PortBackend):
             (proto, wanted, current) for proto, name, wanted, current in (
                 (6, "syn_rate_map", desired.tcp_syn_rate_limits, applied.tcp_syn_rate_limits),
                 (6, "syn_agg_rate_map", desired.tcp_syn_agg_rate_limits, applied.tcp_syn_agg_rate_limits),
-                (6, "tcp_syncookie_mode_map", desired.tcp_syncookie_modes, applied.tcp_syncookie_modes),
-                (6, "tcp_syncookie_rate_map", desired.tcp_syncookie_rate_limits, applied.tcp_syncookie_rate_limits),
+                (6, "_tcp_policy_map", desired.tcp_syncookie_modes, applied.tcp_syncookie_modes),
+                (6, "_tcp_policy_map", desired.tcp_syncookie_rate_limits, applied.tcp_syncookie_rate_limits),
                 (17, "udp_rate_map", desired.udp_rate_limits, applied.udp_rate_limits),
                 (17, "udp_agg_rate_map", desired.udp_agg_rate_limits, applied.udp_agg_rate_limits),
             ) if getattr(self, name, None) is not None
@@ -1441,12 +1421,6 @@ class XdpBackend(PortBackend):
         for outer in (self.syn4_outer, self.syn6_outer, self.udprt4_outer, self.udprt6_outer):
             if outer is not None:
                 total += outer.verify()
-        for cookie_map in (
-            getattr(self, "tcp_syncookie_mode_map", None),
-            getattr(self, "tcp_syncookie_rate_map", None),
-        ):
-            if cookie_map is not None:
-                total += cookie_map.verify()
         if total:
             log.warning(
                 "Kernel state verification found %d drifted map entr%s; caches repaired, corrective sync recommended.",
@@ -1609,7 +1583,7 @@ class XdpBackend(PortBackend):
             log.debug("Whitelist up-to-date.")
 
         # Delete obsolete entries before inserts so a full hash can turn over.
-        # A single journalled update changes rates and prefixes together.
+        # One journalled update changes rates, prefixes and cookie settings together.
         for proto, table, wanted in self._port_policy_targets(desired_state):
             protocol = "tcp" if proto == 6 else "udp"
             current_records = table.active_structs()
@@ -1643,23 +1617,6 @@ class XdpBackend(PortBackend):
                 dry_run,
                 "tcp_syn_agg",
             )
-
-        cookie_mode_map = getattr(self, "tcp_syncookie_mode_map", None)
-        if cookie_mode_map is not None:
-            mode_values = {"off": 0, "auto": 1, "always": 2}
-            for port, mode in sorted(plan.tcp_syncookie_modes_to_upsert.items()):
-                self._map_operation(cookie_mode_map, 'set', port, mode_values[mode], dry_run)
-            for port in sorted(plan.tcp_syncookie_modes_to_remove):
-                self._map_operation(cookie_mode_map, 'delete', port, dry_run)
-
-        cookie_rate_map = getattr(self, "tcp_syncookie_rate_map", None)
-        if cookie_rate_map is not None:
-            for port, rate in sorted(
-                plan.tcp_syncookie_rate_limits_to_upsert.items()
-            ):
-                self._map_operation(cookie_rate_map, 'set', port, rate, dry_run)
-            for port in sorted(plan.tcp_syncookie_rate_limits_to_remove):
-                self._map_operation(cookie_rate_map, 'delete', port, dry_run)
 
         cookie_runtime_map = getattr(self, "syncookie_runtime_map", None)
         if cookie_runtime_map is not None:
@@ -1793,7 +1750,7 @@ class XdpBackend(PortBackend):
             if endpoint_key[0] == "udp" and projection.udp_global_byte_rate:
                 required.append("global_rl_map")
             if policy.syncookie_mode != "off":
-                required.extend(("tcp_syncookie_mode_map", "tcp_syncookie_rate_map", "syncookie_runtime_map"))
+                required.extend(("_tcp_policy_map", "syncookie_runtime_map"))
                 if not self._syncookie_program_available(projection.config):
                     scope_blocked[endpoint_key] = "SYN-cookie program is unavailable"
             missing = [name for name in required if getattr(self, name, None) is None]
@@ -1835,7 +1792,8 @@ class XdpBackend(PortBackend):
                                             zone_tcp_ports={}, zone_udp_ports={})
                 if scope_map is not None:
                     try:
-                        scope_map.verify()
+                        if not dry_run:
+                            scope_map.verify()
                     except (OSError, RuntimeError) as exc:
                         result.failures.append(ApplyFailure(ApplyOperation("revoke", "endpoint_scopes", "read"), str(exc)))
                     confirmed = getattr(self, "_endpoint_cache", {})
@@ -2025,8 +1983,8 @@ class XdpBackend(PortBackend):
         else:
             for name in ("endpoint_map", "tcp_map", "udp_map", "tcp_zone_map", "udp_zone_map",
                          "tcp_profile_map", "_tcp_policy_map", "_udp_policy_map", "sctp_map",
-                         "trusted_map", "acl_maps", "sit4_map", "tcp_syncookie_mode_map",
-                         "tcp_syncookie_rate_map", "syn4_outer", "syn6_outer", "udprt4_outer", "udprt6_outer"):
+                         "trusted_map", "acl_maps", "sit4_map", "syn4_outer",
+                         "syn6_outer", "udprt4_outer", "udprt6_outer"):
                 resource = getattr(self, name, None)
                 if resource is None:
                     continue
@@ -2050,6 +2008,8 @@ class XdpBackend(PortBackend):
         with _interface_round(fresh=True):
             self._confirm_applied(desired_state, result, dry_run, scope_map)
         if not dry_run and not result.failures and not result.unconfirmed:
+            if desired_state.endpoint_policy_enabled and isinstance(scope_map, BpfEndpointScopeMap):
+                scope_map.publish_tcp_epoch()
             self._endpoint_cache = dict(desired_state.endpoint_policies)
             result.applied.endpoint_policies = dict(self._endpoint_cache)
         if result.failures and not dry_run:

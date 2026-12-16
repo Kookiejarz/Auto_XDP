@@ -188,13 +188,19 @@ program types when loading the object together. The entries share maps declared
 in that object. Protocol parsing, dialogue validation and protocol state belong
 in the handler, not the firewall or generic TC dispatcher.
 
-Port handlers receive complete IP packets. With tracked IP fragments
-enabled, the firewall blocks fragmented service traffic on ports bound
-to a handler or protection profile. The loader sets a `frag_handlers`
-entry before publishing a TCP or UDP port handler and clears it only
-after verifying removal. This also covers ingress-only programs and
-rollback. Use the managed loader when tracking fragments. Writing the
-program array directly leaves the companion map out of sync.
+Port handlers receive complete IP packets. Use `axdp port-handler load`
+or `axdp handler apply` for all TCP and UDP port handlers, including custom
+ingress-only programs. The loader sets a `frag_handlers` marker before
+publishing the program and clears it only after verifying removal. Rollback
+follows the same order. Without this marker XDP skips the optional port
+dispatch entirely, even when fragment tracking is off. Writing only the
+program array cannot activate a port handler. Reapply any legacy binding
+installed outside the managed loader when upgrading.
+
+With tracked IP fragments enabled, the firewall blocks fragmented service
+traffic on marked ports and ports with a required protection profile.
+Required profiles always use their own dispatch table. A missing required
+profile drops the packet.
 
 The fragment counters extend the shared `pkt_counters` array from 69 to
 77 entries. Rebuild custom objects that declare this map with the new SDK

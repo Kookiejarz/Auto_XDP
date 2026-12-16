@@ -45,6 +45,8 @@ class Generation:
         self.blocklist = self.pin("abuseipdb_v4", 8, 4, {lpm_key(address): u32(1) for address in blocklist or ()})
         self.map(self.blocklist).max_entries = 1 << 20
         self.pin("endpoint_scopes", 24, 4)
+        self.pin("tcp_scope_epoch", 4, 8, {u32(0): bytes(8)})
+        self.pin("tcp_fast_ports", 4, 65536, {u32(0): bytes(65536)})
         self.pin("tcp_whitelist", 4, 24)
         self.pin("udp_whitelist", 4, 4)
         self.pin("tcp_zone_whitelist", 8, 24)

@@ -478,6 +478,11 @@ test_linux_conntrack_replies() {
         "$_PIN_DIR" "$_NS"
 }
 
+test_tcp_fast_policy() {
+    PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_tcp_fast.py" \
+        "$_PIN_DIR" "$_NS" "$_VETH" "$_HOST_IP" "$_NS_IP" "$_HOST_IP6" "$_NS_IP6"
+}
+
 test_linux_conntrack_native_replies() {
     ip link set dev "$_VETH" xdpgeneric off || return 1
     ip link set dev "$_VETH" xdpdrv pinned "$_PIN_DIR/prog" || return 1
@@ -640,7 +645,7 @@ import os
 import sys
 from auto_xdp.bpf.syscall import map_is_mmapable_array, obj_get
 
-for name in ("tcp_whitelist", "udp_whitelist", "sctp_whitelist", "tcp_synck_policy", "sync_port_limit"):
+for name in ("tcp_whitelist", "udp_whitelist", "sctp_whitelist"):
     fd = obj_get(os.path.join(sys.argv[1], name))
     try:
         assert map_is_mmapable_array(fd) == (sys.argv[2] == "1"), name
@@ -654,7 +659,7 @@ PY
     _assert_map_abi syn4 array_of_maps 4 4 65536 || return 1
     _assert_map_abi syn6 array_of_maps 4 4 65536 || return 1
 
-    _assert_map_abi tcp_port_policies hash 4 32 1024 || return 1
+    _assert_map_abi tcp_port_cfg hash 4 32 65536 || return 1
     _assert_map_abi udp_port_policies hash 4 24 1024 || return 1
     _assert_map_abi tcp_whitelist array 4 24 65536 || return 1
     _assert_map_abi tcp_zone_whitelist hash 8 24 4096 || return 1
@@ -667,6 +672,9 @@ PY
     _assert_map_abi byte_counters percpu_array 4 32 1 || return 1
     _assert_map_abi evt_budget percpu_array 4 24 1 || return 1
     _assert_map_abi frag_cache lru_hash 60 24 16384 || return 1
+    _assert_map_abi tcp_scope_epoch array 4 8 1 || return 1
+    _assert_map_abi tcp_fast percpu_array 4 56 256 || return 1
+    _assert_map_abi tcp_fast_ports array 4 65536 1 || return 1
     _assert_map_abi frag_handlers hash 8 4 131072 || return 1
     _assert_map_abi sync_feedback array 4 48 65536 || return 1
     _assert_map_abi icmp_tb array 4 24 1 || return 1
@@ -1754,7 +1762,7 @@ _configure_exhausted_tcp_rate() {
 import struct
 print(' '.join(f'{b:02x}' for b in struct.pack('<IIIIIIII', $rate_max, 0, 0, 32, 128, 0, 0, 0)))
 ")
-    bpftool map update pinned "$_PIN_DIR/tcp_port_policies" \
+    bpftool map update pinned "$_PIN_DIR/tcp_port_cfg" \
         key hex $(_u32le "$port") value hex $policy_hex >/dev/null 2>&1 || {
         echo "tcp policy update failed"; return 1;
     }
@@ -2135,10 +2143,10 @@ CEOF
     ip netns exec "$_NS" sysctl -q -w net.ipv4.tcp_ecn=1
 
     _set_tcp_policy "$port" 1 || return 1
-    bpftool map update pinned "$_PIN_DIR/tcp_synck_policy" \
-        key hex $(_u32le "$port") value hex 02 00 00 00 || return 1
-    bpftool map update pinned "$_PIN_DIR/sync_port_limit" \
-        key hex $(_u32le "$port") value hex $(_u32le 1000) || return 1
+    bpftool map update pinned "$_PIN_DIR/tcp_port_cfg" \
+        key hex $(_u32le "$port") value hex \
+        $(_u32le 0) $(_u32le 0) $(_u32le 2) $(_u32le 32) \
+        $(_u32le 128) $(_u32le 0) $(_u32le 1000) $(_u32le 0) || return 1
     value_hex=$(python3 -c '
 import struct
 print(" ".join(f"{b:02x}" for b in struct.pack("<IIIIQ", 1, 90, 200, 1000, 5_000_000_000)))

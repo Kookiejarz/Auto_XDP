@@ -108,7 +108,7 @@ def test_fragment_guard_surrounds_port_handler_lifetime(pair, dual):
     assert state[guard] is None
 
 
-@pytest.mark.parametrize("failure", ["marker", "ingress", "unload"])
+@pytest.mark.parametrize("failure", ["marker", "ingress", "lost-marker", "unload"])
 def test_port_guard_rollback_preserves_protection(tmp_path, failure):
     table, guard = tmp_path / "udp_port_handlers", tmp_path / "frag_handlers"
     guard.touch()
@@ -129,7 +129,9 @@ def test_port_guard_rollback_preserves_protection(tmp_path, failure):
         value = int(pin.read_text())
         assert state[guard] == value
         state[table] = value
-        if value == 21:
+        if value == 21 and failure == "lost-marker":
+            state[guard] = None
+        elif value == 21:
             assert failure == "ingress"
             raise RuntimeError("injected failure after publication")
 

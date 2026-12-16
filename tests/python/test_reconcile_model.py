@@ -957,29 +957,21 @@ def test_apply_failure_does_not_retain_a_zone_port_once_another_zone_interface_a
                    for raw, allow in backend.endpoint_map.active().items())
 
 
-class CookieMap:
-    path = "syncookie"
+class CookieRuntimeMap:
+    path = "sync_run_cfg"
 
     def __init__(self):
         self.ops = []
-        self.values = {}
+        self.value = None
 
-    def set(self, *args, **kwargs):
+    def set(self, *args):
         self.ops.append(("set", args))
-        if len(args) == 3:  # port, value, dry_run
-            self.values[args[0]] = args[1]
+        if not args[-1]:
+            self.value = args[:-1]
         return True
 
-    def delete(self, *args, **kwargs):
-        self.ops.append(("delete", args))
-        self.values.pop(args[0], None)
-        return True
-
-    def active_values(self):
-        return dict(self.values)
-
-    def verify(self):
-        return 0
+    def get(self):
+        return self.value
 
 
 @pytest.mark.component
@@ -995,10 +987,8 @@ def test_syncookie_endpoint_follows_program_or_reload_expectation(tmp_path, monk
         (tmp_path / "modules/syncookie/prog").touch()
     policies = {KEY: EndpointPolicy(True, "grant", syncookie_mode="auto", syncookie_rate=1000)}
     desired = target(policies, BPF_PIN_DIR=str(tmp_path), SYNCOOKIE_ENABLED=True)
-    backend = xdp_backend()
-    backend.tcp_syncookie_mode_map = CookieMap()
-    backend.tcp_syncookie_rate_map = CookieMap()
-    backend.syncookie_runtime_map = runtime = CookieMap()
+    backend, _ = rate_backend(monkeypatch, "tcp")
+    backend.syncookie_runtime_map = runtime = CookieRuntimeMap()
     backend.syncookie_program_expected = expected
 
     result = backend.reconcile(desired, False)
@@ -1138,9 +1128,7 @@ def rate_backend(monkeypatch, proto):
 @pytest.mark.parametrize("rate", [0, 100])
 def test_syncookie_queue_hint_changes_never_revoke_grants(monkeypatch, rate):
     backend, table = rate_backend(monkeypatch, "tcp")
-    backend.tcp_syncookie_mode_map = CookieMap()
-    backend.tcp_syncookie_rate_map = CookieMap()
-    backend.syncookie_runtime_map = CookieMap()
+    backend.syncookie_runtime_map = CookieRuntimeMap()
     backend.syncookie_program_expected = True
     desired = target({KEY: replace(GRANT, syn_rate=rate, rate_map_entries=16384,
                                    syncookie_mode="auto", syncookie_rate=1000)},
@@ -1155,27 +1143,21 @@ def test_syncookie_queue_hint_changes_never_revoke_grants(monkeypatch, rate):
 
     assert fingerprint(busy) == fingerprint(desired)
     assert backend.reconcile(busy, False).successful
-    assert table._read_kernel()[KEY[2]] == (rate, 0, 0, 32, 128, 555, 0, 0)
+    assert table._read_kernel()[KEY[2]] == (rate, 0, 1, 32, 128, 555, 1000, 0)
     with mock.patch.object(table, "set_fields", wraps=table.set_fields) as write:
         assert backend.reconcile(busy, False).successful
         write.assert_not_called()
     assert backend.reconcile(desired, False).successful
     assert not backend.endpoint_map.writes
-    if rate:
-        assert table._read_kernel()[KEY[2]] == (rate, 0, 0, 32, 128, 0, 0, 0)
-    else:
-        assert KEY[2] not in table._read_kernel()
+    assert table._read_kernel()[KEY[2]] == (rate, 0, 1, 32, 128, 0, 1000, 0)
     static = replace(desired, config=cfg.ConfigSnapshot({**desired.config.values, "SYNCOOKIE_ADAPTIVE": False}))
     assert backend.reconcile(static, False).successful
     assert not backend.runtime_config_map.get_cfg_flags() & bpf_maps.XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE
 
 
-def test_queue_only_hints_never_displace_rate_limits_when_policy_map_is_full(monkeypatch):
+def test_queue_hints_share_the_cookie_policy_record(monkeypatch):
     backend, table = rate_backend(monkeypatch, "tcp")
-    table._max_entries = 1
-    backend.tcp_syncookie_mode_map = CookieMap()
-    backend.tcp_syncookie_rate_map = CookieMap()
-    backend.syncookie_runtime_map = CookieMap()
+    backend.syncookie_runtime_map = CookieRuntimeMap()
     backend.syncookie_program_expected = True
     other = ("tcp", KEY[1], 9090, KEY[3])
     policy = replace(GRANT, syncookie_mode="auto", syncookie_rate=1000)
@@ -1186,7 +1168,43 @@ def test_queue_only_hints_never_displace_rate_limits_when_policy_map_is_full(mon
     required = replace(hint, endpoint_policies={KEY: policy, other: replace(policy, syn_aggregate_rate=20)})
     result = backend.reconcile(required, False)
     assert result.successful and result.applied.endpoint_admission == {KEY: "admitted", other: "admitted"}
-    assert table._read_kernel() == {other[2]: (0, 20, 0, 32, 128, 555, 0, 0)}
+    assert table._read_kernel() == {
+        KEY[2]: (0, 0, 1, 32, 128, 555, 1000, 0),
+        other[2]: (0, 20, 1, 32, 128, 555, 1000, 0),
+    }
+
+
+def test_cookie_only_endpoint_closed_if_merged_policy_pin_unavailable():
+    backend = xdp_backend()
+    backend.syncookie_runtime_map = CookieRuntimeMap()
+    backend.syncookie_program_expected = True
+    policy = replace(GRANT, syncookie_mode="always", syncookie_rate=0)
+    result = backend.reconcile(target({KEY: policy}, SYNCOOKIE_ENABLED=True), False)
+    assert "_tcp_policy_map" in result.blocked_endpoints[KEY]
+    assert result.applied.endpoint_admission[KEY] == "closed"
+
+
+def test_cookie_and_source_rate_change_together_or_fail_closed(monkeypatch):
+    backend, table = rate_backend(monkeypatch, "tcp")
+    backend.syncookie_runtime_map = CookieRuntimeMap()
+    backend.syncookie_program_expected = True
+    original = replace(GRANT, syn_aggregate_rate=200, syncookie_mode="auto", syncookie_rate=1000)
+    assert backend.reconcile(target({KEY: original}, SYNCOOKIE_ENABLED=True), False).successful
+    updated = replace(original, syn_aggregate_rate=100, syncookie_mode="always", syncookie_rate=0)
+    desired = target({KEY: updated}, SYNCOOKIE_ENABLED=True)
+    with mock.patch.object(table, "set_fields", return_value=False) as write:
+        result = backend.reconcile(desired, False)
+        assert not result.successful and write.call_count == 1
+        assert result.applied.endpoint_admission[KEY] == "closed"
+        assert table._read_kernel()[KEY[2]] == (0, 200, 1, 32, 128, 0, 1000, 0)
+    with mock.patch.object(table, "set_fields", wraps=table.set_fields) as write:
+        result = backend.reconcile(desired, False)
+        assert result.successful and write.call_count == 1
+        assert result.applied.tcp_syncookie_rate_limits == {KEY[2]: 0}
+        assert result.applied.tcp_syncookie_modes == {KEY[2]: "always"}
+        assert table._read_kernel()[KEY[2]] == (0, 100, 2, 32, 128, 0, 0, 0)
+    assert backend.reconcile(target({KEY: GRANT}), False).successful
+    assert not table._read_kernel()
 
 
 @pytest.mark.parametrize("proto", ["tcp", "udp"])
@@ -1468,3 +1486,37 @@ def test_runtime_flags_mirror_host_ecn_refusal(tmp_path, content, refused):
     projection, _ = project_endpoint_policies(target())
     flags = backend._cfg_flags(projection)
     assert bool(flags & XDP_CFG_FLAG_ECN_REFUSED) is refused
+
+
+def test_tcp_scope_epoch_is_published_only_after_full_readback(tmp_path, monkeypatch):
+    from test_bpf_closed_maps import install, u32
+
+    backend = xdp_backend()
+    kernel = install(monkeypatch, tmp_path)
+    epoch = kernel.pin("tcp_scope_epoch", 4, 8, {u32(0): bytes(8)})
+    path = kernel.pin("endpoint_scopes", 24, 4)
+    table = backend.endpoint_map = BpfEndpointScopeMap(path, epoch_path=epoch)
+
+    def generation():
+        return kernel.by_path[epoch].store[u32(0)]
+
+    try:
+        assert backend.reconcile(target(), False).successful
+        first = generation()
+        assert first != bytes(8)
+        assert backend.reconcile(target(), False).successful
+        assert generation() == first
+        # Simulate out-of-band drift. A preview may not invalidate the live cache.
+        raw = next(iter(table.active()))
+        kernel.by_path[path].store[raw] = u32(0)
+        assert backend.reconcile(target(), True).dry_run
+        assert generation() == first
+        with mock.patch.object(backend.tcp_map, "verify", side_effect=OSError("read failed")):
+            assert not backend.reconcile(target(), False).successful
+        assert generation() == bytes(8)
+        assert backend.reconcile(target(), False).successful
+        assert generation() not in (first, bytes(8))
+        assert backend.reconcile(target({}), False).successful
+        assert generation() != first and not table.active()
+    finally:
+        table.close()

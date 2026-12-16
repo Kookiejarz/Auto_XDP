@@ -19,8 +19,8 @@ PATH = "/sys/fs/bpf/xdp_fw/port_policies"
 # in bpf/include/keys.h.
 UDP_FIELDS = ("rate_max", "agg_rate_max", "source_prefix_v4", "source_prefix_v6", "_pad0", "_pad1")
 TCP_FIELDS = (
-    "syn_rate_max", "syn_agg_rate_max", "_reserved2", "source_prefix_v4",
-    "source_prefix_v6", "backlog_until", "_reserved6", "_pad",
+    "syn_rate_max", "syn_agg_rate_max", "cookie_mode", "source_prefix_v4",
+    "source_prefix_v6", "backlog_until", "cookie_limit", "_pad",
 )
 
 
@@ -52,11 +52,15 @@ class FakeKernelHashMap:
             _in, _out, keys_ptr, values_ptr, count, _fd, _elem, _flags = struct.unpack_from(
                 "=QQQQIIQQ", attr, 0,
             )
-            items = sorted(self.values.items())[:count]
+            offset = struct.unpack("=I", ctypes.string_at(_in, 4))[0] if _in else 0
+            items = sorted(self.values.items())[offset:offset + count]
             for i, (port, value) in enumerate(items):
                 ctypes.memmove(keys_ptr + 4 * i, struct.pack("=I", port), 4)
                 ctypes.memmove(values_ptr + self.value_size * i, value, self.value_size)
             struct.pack_into("=I", attr, 32, len(items))
+            if offset + len(items) < len(self.values):
+                ctypes.memmove(_out, struct.pack("=I", offset + len(items)), 4)
+                return 0
             # The kernel reports a fully drained map with ENOENT.
             raise OSError(errno.ENOENT, "end of map")
         raise AssertionError(f"unexpected bpf command {cmd}")
@@ -144,10 +148,22 @@ class PortPolicyMapLayoutTests(unittest.TestCase):
 
         self.assertEqual(
             kernel.decode(443, TCP_FIELDS),
-            {"syn_rate_max": 100, "syn_agg_rate_max": 2000, "_reserved2": 0,
+            {"syn_rate_max": 100, "syn_agg_rate_max": 2000, "cookie_mode": 0,
              "source_prefix_v4": 24, "source_prefix_v6": 64,
-             "backlog_until": 0, "_reserved6": 0, "_pad": 0},
+             "backlog_until": 0, "cookie_limit": 0, "_pad": 0},
         )
+
+    def test_cookie_only_record_survives_rate_edits_and_paginated_readback(self):
+        kernel = FakeKernelHashMap(value_size=32, max_entries=65536)
+        fields = (0, 0, 2, 24, 64, 555, 1000, 0)
+        kernel.values = {port: struct.pack("=8I", *fields) for port in range(1, 2050)}
+        table = self._open(BpfPortPolicyMap, kernel)
+        self.assertEqual(len(table.active_structs()), 2049)
+        rate = BpfPortPolicyViewMap(table, 0, PATH)
+        self.assertTrue(rate.set(2049, 400))
+        self.assertTrue(rate.delete(2049))
+        self.assertEqual(table._read_kernel()[2049], fields)
+        self.assertEqual(table.verify(), 0)
 
     def test_policy_maps_reject_kernel_value_size_mismatch(self):
         for cls, kernel_size, expected_size in (

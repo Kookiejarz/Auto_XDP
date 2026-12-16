@@ -113,7 +113,7 @@ if os.environ.get("AUTO_XDP_MMAP_ARRAYS") == "1":
     from auto_xdp.admin.handlers import handler_object_maps
     from auto_xdp.bpf.syscall import BPF_F_MMAPABLE
     main = handler_object_maps(root / "xdp_firewall.o")
-    arrays = {"tcp_whitelist", "udp_whitelist", "sctp_whitelist", "tcp_synck_policy", "sync_port_limit"}
+    arrays = {"tcp_whitelist", "udp_whitelist", "sctp_whitelist"}
     assert {name for name, spec in main.items() if spec.map_flags & BPF_F_MMAPABLE} == arrays
     for obj in (root / "tc_egress_dispatch.o", root / "xdp_syncookie.o", root / "handlers/sctp_handler.o"):
         if obj.exists():

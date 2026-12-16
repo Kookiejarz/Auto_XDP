@@ -583,7 +583,7 @@ def _cmd_ports(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    syn_rate_map = str(Path(bpf_pin_dir) / "tcp_port_policies")
+    syn_rate_map = str(Path(bpf_pin_dir) / "tcp_port_cfg")
     udp_rate_map = str(Path(bpf_pin_dir) / "udp_port_policies")
 
     def _render_current(tcp: list[int], udp: list[int]) -> None:

@@ -19,6 +19,10 @@ static __always_inline __u8 tcp_malformed_reason(
         return (__u8)CNT_TCP_MALFORM_PORT0;
 
     __u8 flags = ((__u8 *)tcp)[13];
+    /* No malformed flag combination below can occur without FIN/SYN/RST
+     * on a nonzero ACK. Keep length and port checks unconditional. */
+    if ((flags & TCP_CONTROL_FLAGS) == TCP_FLAG_ACK)
+        return 0;
     if (flags == 0)
         return (__u8)CNT_TCP_MALFORM_NULL;
     if ((flags & 0x03) == 0x03)

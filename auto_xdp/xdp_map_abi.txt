@@ -5,6 +5,9 @@ evt_budget percpu_array 4 24 1
 frag_cache lru_hash 60 24 16384
 frag_handlers hash 8 4 131072
 endpoint_scopes hash 24 4 16384
+tcp_scope_epoch array 4 8 1
+tcp_fast percpu_array 4 56 256
+tcp_fast_ports array 4 65536 1
 tc_handler_ctx percpu_array 4 96 1
 handler_egress hash 8 4 4096
 handler_flows lru_hash 48 32 65536
@@ -22,11 +25,10 @@ synag4 49152
 synag6 16384
 udpag4 49152
 udpag6 16384
-tcp_synck_policy array 4 4 65536
+tcp_port_cfg hash 4 32 65536
 sync_run_cfg array 4 24 1
 sync_port_rate array 4 24 65536
 sync_port_state array 4 16 65536
-sync_port_limit array 4 4 65536
 sync_feedback array 4 48 65536
 syncookie_prog_array prog_array 4 4 1
 sync_handoff4 lru_hash 12 20 65536

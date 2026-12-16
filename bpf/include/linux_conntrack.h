@@ -60,7 +60,8 @@ struct linux_ct_snapshot {
 static __always_inline void linux_ct_fill_tuple(
     struct bpf_sock_tuple *tuple, const struct flow_key *key)
 {
-    __builtin_memset(tuple, 0, sizeof(*tuple));
+    /* Initialize exactly the member passed to Linux. The lookup length is
+     * 12 for IPv4 and 36 for IPv6, both structures are padding-free. */
     if (key->family == CT_FAMILY_IPV4) {
         tuple->ipv4.saddr = key->saddr[0];
         tuple->ipv4.daddr = key->daddr[0];
@@ -108,7 +109,7 @@ enum linux_ct_class {
  */
 static __always_inline enum linux_ct_class linux_ct_classify(
     struct xdp_md *ctx, const struct flow_key *key, __u8 l4proto,
-    bool require_established_tcp)
+    bool require_established_tcp, bool *established)
 {
     struct bpf_sock_tuple tuple;
     struct bpf_ct_opts___local opts = linux_ct_opts(l4proto);
@@ -129,6 +130,9 @@ static __always_inline enum linux_ct_class linux_ct_classify(
             cls = LINUX_CT_REPLY;
     } else if (opts.dir == NF_CT_DIR_ORIGINAL) {
         cls = LINUX_CT_ORIGINAL;
+        if (established)
+            *established = (ct->status & IPS_CONFIRMED_LOCAL) &&
+                           ct->proto.tcp.state == TCP_CONNTRACK_ESTABLISHED_LOCAL;
     }
     bpf_ct_release(ct);
     return cls;
@@ -137,7 +141,7 @@ static __always_inline enum linux_ct_class linux_ct_classify(
 static __always_inline bool linux_ct_reply(
     struct xdp_md *ctx, const struct flow_key *key, __u8 l4proto)
 {
-    return linux_ct_classify(ctx, key, l4proto, false) == LINUX_CT_REPLY;
+    return linux_ct_classify(ctx, key, l4proto, false, NULL) == LINUX_CT_REPLY;
 }
 
 static __always_inline void linux_ct_snapshot(

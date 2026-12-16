@@ -51,6 +51,13 @@ def line(proc):
     return result
 
 
+def send_request(proc, conn):
+    proc.stdin.write("send\n")
+    proc.stdin.flush()
+    assert line(proc) == "sent"
+    assert conn.recv(1024) == b"request"
+
+
 @contextmanager
 def connection(ns, family, kind, local, other, port):
     with socket.socket(family, kind) as listener:
@@ -190,10 +197,7 @@ def main(root, ns, iface, local4, other4, local6, other6, obj, replacement, disp
                     assert metrics(private)[1] == 2, "reload reset the live state"
                     reply()
                     assert metrics(private)[1] == 3, "established reply lost its service binding"
-                    proc.stdin.write("send\n")
-                    proc.stdin.flush()
-                    assert line(proc) == "sent"
-                    assert (conn.recv(1024) if proto == "tcp" else conn.recvfrom(1024)[0]) == b"request"
+                    send_request(proc, conn)
                     old_ids = [handlers.pinned_program_id(live / name) for name in ("prog", "egress")]
                     assert handlers._pinned_u32_lookup(root / "frag_handlers", marker) == old_ids[0]
                     original_update = handlers.prog_array_update
@@ -225,8 +229,24 @@ def main(root, ns, iface, local4, other4, local6, other6, obj, replacement, disp
                     handlers.transactional_handler_pair(table, port, None, live)
                     assert handlers._pinned_u32_lookup(root / "frag_handlers", marker) is None
                     reply()  # Unload still permits the normal kernel reply.
+                    # Exercise both transitions on the same established flow.
+                    # Empty ports must not prepare a handler or attempt a tail call.
+                    calls = counter(root / "pkt_counters", 22)  # CNT_SLOT_CALL
+                    send_request(proc, conn)
+                    assert counter(root / "pkt_counters", 22) == calls, "empty port dispatched"
+                    # A leftover positive marker costs an optional tail-call miss
+                    # until the loader overwrites it, but cannot block the flow.
+                    update(root, "frag_handlers", marker, struct.pack("=I", old_ids[0]))
+                    send_request(proc, conn)
+                    assert counter(root / "pkt_counters", 22) > calls, "marker not consulted"
+                    handlers.load_handler_object(table, port, obj, live, handlers.handler_shared_maps(obj, root))
+                    assert handlers._pinned_u32_lookup(root / "frag_handlers", marker) == handlers.pinned_program_id(live / "prog")
+                    send_request(proc, conn)
+                    assert metrics(private)[0] > 0, "reloaded handler missed established flow"
+                    handlers.transactional_handler_pair(table, port, None, live)
+                    assert handlers._pinned_u32_lookup(root / "frag_handlers", marker) is None
                 assert not live.exists()
-                print(f"dual handler IPv{4 if family == 2 else 6} {proto}: shared state, asymmetric route, zone/scope revocation, tail miss, unload, chain passed", flush=True)
+                print(f"dual handler IPv{4 if family == 2 else 6} {proto}: shared state, asymmetric route, zone/scope revocation, tail miss, empty port, stale marker, reload, chain passed", flush=True)
         port, profile = 43000, 9
         table = root / "tcp_profile_handlers"
         live = root / "profile_handlers/tcp" / str(profile)

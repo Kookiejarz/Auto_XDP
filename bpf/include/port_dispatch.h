@@ -33,6 +33,16 @@ static __always_inline bool is_handler_blocked(const struct flow_key *ct)
     return until && bpf_ktime_get_ns() < *until;
 }
 
+/* The managed loader sets this marker before publishing either an
+ * ingress-only or dual-entry port handler, and removes it last. An empty
+ * slot needs neither per-CPU context nor egress routing. A stale positive
+ * still follows the ordinary optional tail-call miss path. */
+static __always_inline bool port_handler_present(__u32 kind, __u32 port)
+{
+    struct handler_route_key route = { .kind = kind, .target = port };
+    return bpf_map_lookup_elem(&frag_handlers, &route) != NULL;
+}
+
 /*
  * Write parsed context into the per-CPU slot_ctx_map and attempt a
  * bpf_tail_call into tcp_port_handlers[dest_port].
@@ -50,6 +60,9 @@ static __always_inline void try_tcp_port_dispatch(
     __u16 l3_off, __u16 inner_off,
     __u32 dest_port, __u64 policy_generation)
 {
+    if (!port_handler_present(HANDLER_ROUTE_TCP, dest_port))
+        return;
+
     __u32 zero = 0;
     struct xdp_slot_ctx *sc = bpf_map_lookup_elem(&slot_ctx_map, &zero);
     if (sc) {
@@ -148,6 +161,9 @@ static __always_inline void try_udp_port_dispatch(
     __u16 l3_off, __u16 inner_off,
     __u32 dest_port)
 {
+    if (!port_handler_present(HANDLER_ROUTE_UDP, dest_port))
+        return;
+
     __u32 zero = 0;
     struct xdp_slot_ctx *sc = bpf_map_lookup_elem(&slot_ctx_map, &zero);
     if (sc) {

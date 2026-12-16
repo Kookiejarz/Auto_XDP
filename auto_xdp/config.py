@@ -184,18 +184,19 @@ _DEFAULT_XDP_REQUIRED_MAP_NAMES = (
     "prog",
     "tcp_whitelist",
     "endpoint_scopes",
+    "tcp_scope_epoch",
+    "tcp_fast",
+    "tcp_fast_ports",
     "udp_whitelist",
     "tcp_zone_whitelist",
     "udp_zone_whitelist",
     "sctp_whitelist",
     "trusted_ipv4",
     "trusted_ipv6",
-    "tcp_port_policies",
-    "tcp_synck_policy",
+    "tcp_port_cfg",
     "sync_run_cfg",
     "sync_port_rate",
     "sync_port_state",
-    "sync_port_limit",
     "sync_feedback",
     "sync_handoff4",
     "sync_handoff6",
@@ -279,9 +280,7 @@ SCTP_MAP_PATH = ""
 TRUSTED_IPS_MAP_PATH4 = ""
 TRUSTED_IPS_MAP_PATH6 = ""
 TCP_PORT_POLICY_MAP_PATH = ""
-TCP_SYNCOOKIE_POLICY_MAP_PATH = ""
 SYNCOOKIE_RUNTIME_CFG_MAP_PATH = ""
-SYNCOOKIE_PORT_RATE_MAP_PATH = ""
 UDP_PORT_POLICY_MAP_PATH = ""
 TCP_PROFILE_HANDLER_MAP_PATH = ""
 UDP_GLOBAL_RL_MAP_PATH = ""
@@ -310,10 +309,8 @@ def _bpf_pin_paths(pin_dir: str, map_names: tuple[str, ...] | None = None) -> di
     paths["SCTP_MAP_PATH"] = f"{pin_dir}/sctp_whitelist"
     paths["TRUSTED_IPS_MAP_PATH4"] = f"{pin_dir}/trusted_ipv4"
     paths["TRUSTED_IPS_MAP_PATH6"] = f"{pin_dir}/trusted_ipv6"
-    paths["TCP_PORT_POLICY_MAP_PATH"] = f"{pin_dir}/tcp_port_policies"
-    paths["TCP_SYNCOOKIE_POLICY_MAP_PATH"] = f"{pin_dir}/tcp_synck_policy"
+    paths["TCP_PORT_POLICY_MAP_PATH"] = f"{pin_dir}/tcp_port_cfg"
     paths["SYNCOOKIE_RUNTIME_CFG_MAP_PATH"] = f"{pin_dir}/sync_run_cfg"
-    paths["SYNCOOKIE_PORT_RATE_MAP_PATH"] = f"{pin_dir}/sync_port_limit"
     paths["UDP_PORT_POLICY_MAP_PATH"] = f"{pin_dir}/udp_port_policies"
     paths["TCP_PROFILE_HANDLER_MAP_PATH"] = f"{pin_dir}/tcp_profile_handlers"
     paths["UDP_GLOBAL_RL_MAP_PATH"] = f"{pin_dir}/udp_global_rl"

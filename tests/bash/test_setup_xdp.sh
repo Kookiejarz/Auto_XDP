@@ -1839,6 +1839,7 @@ sources = (
     repo_root / "bpf/include/telemetry.h",
     repo_root / "bpf/include/maps.h",
     repo_root / "bpf/include/endpoint_maps.h",
+    repo_root / "bpf/include/tcp_fast.h",
     repo_root / "bpf/include/handler_routing.h",
     repo_root / "handlers/tc_handler_ctx.h",
     repo_root / "bpf/include/syncookie_maps.h",

@@ -48,8 +48,7 @@ def check_listener_feedback(pin: Path, port: int, sent: int, handed_off: int) ->
 
 def configure(pin: Path, port: int, mode: int, limit: int) -> bytes:
     update(pin, "tcp_whitelist", port, struct.pack("=IIQQ", 1, 0, 0, 0))
-    update(pin, "tcp_synck_policy", port, struct.pack("=I", mode))
-    update(pin, "sync_port_limit", port, struct.pack("=I", limit))
+    update(pin, "tcp_port_cfg", port, struct.pack("=8I", 0, 0, mode, 32, 128, 0, limit, 0))
     return ethernet(ipv4(6, tcp(port, 4)), 4)
 
 
@@ -139,14 +138,14 @@ def enable_adaptive_with_busy_queue(pin: Path, program: Program, rate: Map) -> N
         for _ in range(4):
             stack.enter_context(socket.create_connection(listener.getsockname(), timeout=2))
         assert busy(), "SOCK_DIAG missed a full accept queue"
-        policies = stack.enter_context(closing(BpfPortPolicyMap(str(pin / "tcp_port_policies"))))
+        policies = stack.enter_context(closing(BpfPortPolicyMap(str(pin / "tcp_port_cfg"))))
         runtime = stack.enter_context(closing(BpfRuntimeConfigMap(str(pin / "xdp_runtime_cfg"))))
         fields, flags = runtime.get(), runtime.get_cfg_flags()
         assert fields is not None and flags is not None
         syn = configure(pin, port, AUTO, 20)
 
         def pressure(until: int) -> None:
-            assert policies.set_fields(port, policies.policy_fields(0, 0, 32, 128, until))
+            assert policies.set_fields(port, policies.policy_fields(0, 0, 32, 128, until, AUTO, 20))
 
         pressure(int(time.monotonic()) + 30)
         assert program.run(syn) == XDP_PASS, "queue pressure ignored the adaptive switch"

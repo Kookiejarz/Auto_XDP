@@ -17,11 +17,8 @@ static __always_inline __u8 udp_service_policy(
         !udp_exposure_allowed(ctx, port))
         return CNT_PORT_NOT_AUTHORIZED;
 
-    if (fragment) {
-        struct handler_route_key route = { .kind = HANDLER_ROUTE_UDP, .target = port };
-        if (bpf_map_lookup_elem(&frag_handlers, &route))
-            return CNT_FRAG_PROTECTED;
-    }
+    if (fragment && port_handler_present(HANDLER_ROUTE_UDP, port))
+        return CNT_FRAG_PROTECTED;
     if (key->family == CT_FAMILY_IPV4) {
         if (is_trusted_v4(key->saddr[0]))
             return CNT_UDP_PASS;

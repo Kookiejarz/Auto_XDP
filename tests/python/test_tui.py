@@ -259,16 +259,16 @@ class TuiTopTrafficTests(unittest.TestCase):
 class TuiMapUsageTests(unittest.TestCase):
     def test_metadata_matches_full_pin_paths_not_truncated_or_duplicate_names(self):
         with tempfile.TemporaryDirectory() as td:
-            policy = Path(td, "tcp_port_policies")
-            array = Path(td, "tcp_synck_policy")
+            policy = Path(td, "udp_port_policies")
+            array = Path(td, "sync_port_state")
             for path in (policy, array, Path(td, "sock_state_prog")):
                 path.touch()
             entries = [
-                {"id": 10, "name": "tcp_port_polici", "type": "hash", "max_entries": 1024,
+                {"id": 10, "name": "udp_port_polici", "type": "hash", "max_entries": 1024,
                  "pinned": [str(policy)]},
-                {"id": 20, "name": "tcp_port_polici", "type": "hash", "max_entries": 999,
-                 "pinned": [str(Path(td, "other", "tcp_port_policies"))]},
-                {"id": 30, "name": "tcp_synck_polic", "type": "array", "max_entries": 65536,
+                {"id": 20, "name": "udp_port_polici", "type": "hash", "max_entries": 999,
+                 "pinned": [str(Path(td, "other", "udp_port_policies"))]},
+                {"id": 30, "name": "sync_port_state", "type": "array", "max_entries": 65536,
                  "pinned": [str(array)]},
             ]
             with mock.patch("auto_xdp.tui.app.read_xdp_ports", return_value=([], [])), \
@@ -276,7 +276,7 @@ class TuiMapUsageTests(unittest.TestCase):
                  mock.patch("auto_xdp.tui.app._run_json", return_value=entries) as batch, \
                  mock.patch("auto_xdp.tui.app._dump_count", return_value=1) as dump:
                 rows = {row.name: row for row in _collect_map_usage(td, now=100)}
-            self.assertEqual(set(rows), {"tcp_port_policies", "tcp_synck_policy"})
+            self.assertEqual(set(rows), {"udp_port_policies", "sync_port_state"})
             self.assertEqual((rows[policy.name].map_id, rows[policy.name].maximum), (10, 1024))
             self.assertEqual(rows[policy.name].current, 1)
             self.assertEqual(rows[array.name].current, 65536)
