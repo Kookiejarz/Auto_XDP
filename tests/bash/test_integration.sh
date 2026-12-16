@@ -668,6 +668,7 @@ PY
     _assert_map_abi evt_budget percpu_array 4 24 1 || return 1
     _assert_map_abi frag_cache lru_hash 60 24 16384 || return 1
     _assert_map_abi frag_handlers hash 8 4 131072 || return 1
+    _assert_map_abi sync_feedback array 4 48 65536 || return 1
     _assert_map_abi icmp_tb array 4 24 1 || return 1
     _assert_map_abi icmp_deny percpu_array 4 16 1 || return 1
     # Sized for the largest AbuseIPDB list twice over; the launcher reloads a
@@ -2039,6 +2040,26 @@ test_nftables_single_family_tables() {
         "$_NS" "$_HOST_IP" "$_HOST_IP6"
 }
 
+test_syncookie_guard() (
+    [[ $_SYNCOOKIE_LEVEL2 -eq 1 ]] || {
+        echo "SKIP: kernel lacks bpf_sk_assign_tcp_reqsk"
+        return 0
+    }
+    local TOML_CONFIG="$_RUN_DIR/syncookie.toml"
+    local SYNCOOKIE_OBJ_PATH="$_SYNCOOKIE_OBJ" TC_SYNCOOKIE_OBJ_PATH="$_TC_SYNCOOKIE_OBJ"
+    local SYNCOOKIE_SYSCTL_STATE="$_RUN_DIR/syncookie-sysctl.json"
+    local -a AUTO_XDP_IFACES=("$_VETH")
+    export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+    trap 'cleanup_syncookie_handoff 1' EXIT
+    printf '[modules.syncookie]\nenabled = true\ndefault_mode = "auto"\n' >"$TOML_CONFIG" || return 1
+    load_syncookie_program || return 1
+    # Keep the cookie tail call installed, but exclude any live veth traffic
+    # from the exact guard transition and counter checks.
+    ip link set dev "$_VETH" xdpgeneric off || return 1
+    ip link set lo up || return 1
+    python3 "$REPO_ROOT/tests/python/kernel_syncookie_guard.py" "$_PIN_DIR" "$_VETH"
+)
+
 test_syncookie_listener_handoff() (
     [[ $_SYNCOOKIE_LEVEL2 -eq 1 ]] || {
         echo "SKIP: kernel lacks bpf_sk_assign_tcp_reqsk"
@@ -2335,8 +2356,11 @@ PYEOF
             check "$_RUN_DIR/cookie-ecn.json" "$ecn_mode" $host_refuses || return 1
     done
     ip netns exec "$_NS" sysctl -q -w "net.ipv4.tcp_ecn=$client_ecn" || return 1
-    python3 - "$_PIN_DIR" "$live_counters" <<'PYEOF' || return 1
+    PYTHONPATH="$REPO_ROOT:$REPO_ROOT/tests/python" python3 - \
+        "$_PIN_DIR" "$live_counters" "$port" <<'PYEOF' || return 1
 import json, subprocess, sys
+from pathlib import Path
+from kernel_syncookie_guard import check_listener_feedback
 def counter(key):
     raw = json.loads(subprocess.check_output([
         "bpftool", "-j", "map", "lookup", "pinned", sys.argv[1] + "/pkt_counters",
@@ -2360,6 +2384,7 @@ for key in (39, 40, 59, 60):
         raise SystemExit(f"SYN-cookie stage counter {key} did not advance: {counts}")
 if counts[61] or counts[62] or counts[59] != counts[60]:
     raise SystemExit(f"SYN-cookie TC handoff was not entirely successful: {counts}")
+check_listener_feedback(Path(sys.argv[1]), int(sys.argv[3]), counts[39], counts[60])
 print(f"SYN-cookie accepted and echoed; shared stage counters={counts}")
 PYEOF
     if [[ "$attach_mode" == native ]]; then
@@ -2414,6 +2439,7 @@ _run_kernel_test() {
 
 trap - EXIT
 if [[ "${ONLY_SYNCOOKIE:-0}" == 1 ]]; then
+    _run_kernel_test syncookie_guard test_syncookie_guard
     _run_kernel_test syncookie_listener_handoff test_syncookie_listener_handoff
     _run_kernel_test syncookie_native_tailroom test_syncookie_native_tailroom
     _teardown

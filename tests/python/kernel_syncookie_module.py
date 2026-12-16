@@ -22,7 +22,7 @@ def main() -> None:
         return (modules.verify_syncookie(root, interfaces), handlers.pinned_program_id(live / "ingress"))
     def shared_ids():
         values = {}
-        for name in ("sync_handoff4", "sync_handoff6", "tcp_synck_policy", "sync_run_cfg"):
+        for name in ("sync_handoff4", "sync_handoff6", "tcp_synck_policy", "sync_run_cfg", "sync_feedback"):
             fd = obj_get(str(root / name))
             try:
                 values[name] = map_id(fd)

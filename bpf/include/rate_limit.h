@@ -210,24 +210,79 @@ static __always_inline int syn_agg_rate_check(struct flow_key *key, __u64 now,
     WINDOW_RATE_CHECK(&synag6, rkey, struct prefix_rate_val, now, window_ns, 1ULL, rate_max);
 }
 
-static __always_inline int syncookie_port_count(
-    __u32 dest_port, __u64 now, struct xdp_runtime_cfg *cfg)
+/* Sparse or delayed ACKs must never increase the configured port budget.
+ * The handoff ratio is a windowed signal: an ACK can arrive in a later
+ * window. Do not train on raw SYN volume while issuing challenges. */
+static __always_inline __u32 syncookie_activation(
+    struct syncookie_feedback *f, __u64 previous, bool adjacent, bool busy,
+    __u32 base, __u32 nominal)
 {
-    struct syncookie_port_rate_val *value =
-        bpf_map_lookup_elem(&sync_port_rate, &dest_port);
-    if (!value)
-        return -1;
-    bpf_spin_lock(&value->lock);
-    if (!value->window_start_ns ||
-        now - value->window_start_ns >= cfg_rate_window_ns(cfg)) {
-        value->window_start_ns = now;
-        value->count = 1;
-    } else if (value->count < 0xFFFFFFFFULL) {
-        value->count++;
+    __u64 sent = f->sent, handoffs = f->handoffs;
+    __u64 issued = sent - f->prev_sent;
+    __u64 accepted = handoffs - f->prev_handoffs;
+    f->prev_sent = sent;
+    f->prev_handoffs = handoffs;
+
+    __u32 threshold = nominal;
+    __u32 floor = nominal > 1 ? nominal / 2 : 1;
+    if (!adjacent || f->base != base) {
+        f->base = base;
+        f->ewma = 0;
+        f->samples = 0;
+    } else {
+        __u64 sample = !issued && previous < nominal ? previous : 0;
+        /* Let sustained legitimate growth recover a previously low baseline.
+         * Count only successful assignments, bounded by challenges sent. */
+        if (issued >= 16 && accepted >= issued - issued / 4)
+            sample = accepted < issued ? accepted : issued;
+        if (!busy && sample) {
+            if (sample > nominal)
+                sample = nominal;
+            f->ewma = f->samples ? (3ULL * f->ewma + sample + 2) / 4 : sample;
+            if (f->samples < 4)
+                f->samples++;
+        }
+        if (f->samples >= 4 && 2ULL * f->ewma < nominal)
+            threshold = 2 * f->ewma;
+        if (issued >= 16 && accepted <= (issued - 1) / 4)
+            threshold = floor;
     }
-    __u64 count_value = value->count;
-    bpf_spin_unlock(&value->lock);
-    return count_value > 0x7FFFFFFFULL ? 0x7FFFFFFF : (__u32)count_value;
+    if (busy)
+        return 1;
+    return threshold < floor ? floor : threshold;
+}
+
+/* Only window rollover takes the lock. Fetch the other maps before locking:
+ * BPF helpers cannot run inside the critical section. A CPU arriving late
+ * with an older timestamp must not roll the window backwards. */
+static __always_inline void syncookie_roll_window(
+    struct syncookie_port_rate_val *rate, __u32 port, __u64 now, __u64 window,
+    bool adaptive, __u32 base, __u32 nominal)
+{
+    struct syncookie_feedback *feedback = bpf_map_lookup_elem(&sync_feedback, &port);
+    bool busy = false;
+    if (adaptive) {
+        struct tcp_port_policy_cfg *policy = bpf_map_lookup_elem(&tcp_port_policies, &port);
+        __u32 until = policy ? policy->backlog_until : 0;
+        busy = until && (__s32)(until - (__u32)(now / NS_PER_SEC)) > 0;
+    }
+
+    bpf_spin_lock(&rate->lock);
+    __u64 start = rate->window_start_ns;
+    if (!start || (now >= start && now - start >= window)) {
+        /* Exchange linearizes the reset with in-flight fetch-adds. Every
+         * admission belongs to exactly one window, even across CPUs. */
+        __u64 previous = __sync_lock_test_and_set(&rate->count, 0);
+        __u32 activation = 0;
+        if (adaptive && feedback)
+            activation = syncookie_activation(feedback, previous,
+                start && now - start < 2 * window, busy, base, nominal);
+        else if (feedback && feedback->base)
+            feedback->base = 0;  /* Discard training across static windows. */
+        rate->adaptive_activation = activation;
+        rate->window_start_ns = now;
+    }
+    bpf_spin_unlock(&rate->lock);
 }
 
 static __attribute__((noinline)) enum syncookie_guard_verdict
@@ -242,46 +297,64 @@ syncookie_guard_check(__u64 now, __u32 dest_port,
     __u32 *mode = bpf_map_lookup_elem(&tcp_synck_policy, &dest_port);
     if (!mode || !*mode)
         return SYN_GUARD_ALLOW;
-    /* The base is a whole-port SYN rate. Never fall back to the per-source SYN
-     * limit: that unit is far smaller and would shed a port at trivial rates.
-     * A base of 0 disables rate triggers; it never drops: always mode still
-     * challenges every SYN, auto mode stays NORMAL. */
+    /* A zero override disables the whole-port triggers. */
     __u32 *configured = bpf_map_lookup_elem(&sync_port_limit, &dest_port);
     __u32 base = configured ? *configured : 0;
     if (!base)
         return *mode == 2 ? SYN_GUARD_COOKIE : SYN_GUARD_ALLOW;
 
-    int port_count = syncookie_port_count(dest_port, now, cfg);
-    if (port_count < 0)
+    bool always = *mode == 2;
+    bool adaptive = !always && cfg && (cfg->cfg_flags & XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE);
+    __u64 hard = always ? base : ((__u64)base * runtime->auto_max_percent) / 100;
+    __u32 activation = ((__u64)base * runtime->activation_percent) / 100;
+    struct syncookie_port_rate_val *rate = bpf_map_lookup_elem(&sync_port_rate, &dest_port);
+    struct syncookie_port_state *state = bpf_map_lookup_elem(&sync_port_state, &dest_port);
+    if (!rate || !state)
         return SYN_GUARD_DROP;
-    __u64 observed = (__u32)port_count;
-    __u64 hard = *mode == 2 ? base :
-        ((__u64)base * runtime->auto_max_percent) / 100;
-    __u64 activation = ((__u64)base * runtime->activation_percent) / 100;
-    struct syncookie_port_state *state =
-        bpf_map_lookup_elem(&sync_port_state, &dest_port);
 
-    if (observed >= hard) {
-        if (state && state->state != 2) {
-            state->state = 2;
+    __u64 window = cfg_rate_window_ns(cfg);
+    __u64 start = rate->window_start_ns;
+    if (!start || (now >= start && now - start >= window))
+        syncookie_roll_window(rate, dest_port, now, window, adaptive, base, activation);
+
+    /* One atomic increment per eligible SYN across all CPUs. Stop writing
+     * once exhausted. In-flight increments can cross the cap together, but
+     * only values below it can pass. Per-CPU counters record every drop. */
+    __u64 observed = 0;
+    if (rate->count < hard)
+        observed = __sync_fetch_and_add(&rate->count, 1) + 1;
+    /* A zero result means the fast path saw an exhausted budget. Only
+     * the CPU that incremented to the exact boundary records entry. */
+    bool shed = !observed || observed >= hard;
+    if (shed) {
+        if (observed == hard)
             count(CNT_SYN_GUARD_SHED_ENTER);
+        if (state->state != 2)
+            state->state = 2;
+    } else {
+        __u32 learned = rate->adaptive_activation;
+        if (adaptive && learned && learned < activation)
+            activation = learned;
+        bool recovering = !always && observed < activation;
+        if (recovering && now >= state->cooldown_until_ns) {
+            if (state->state)
+                state->state = 0;
+            return SYN_GUARD_ALLOW;
         }
-        if (state)
-            state->cooldown_until_ns = now + runtime->cooldown_ns;
-        return SYN_GUARD_DROP;
-    }
-    if (*mode == 2 || observed >= activation) {
-        if (state) {
+        if (state->state != 1)
             state->state = 1;
-            state->cooldown_until_ns = now + runtime->cooldown_ns;
-        }
-        return SYN_GUARD_COOKIE;
+        /* SHED ends at rollover. Low traffic still gets a challenge but
+         * never pushes the recovery deadline further into the future. */
+        if (recovering)
+            return SYN_GUARD_COOKIE;
     }
-    if (state && state->state != 0 && now < state->cooldown_until_ns)
-        return state->state == 2 ? SYN_GUARD_DROP : SYN_GUARD_COOKIE;
-    if (state)
-        state->state = 0;
-    return SYN_GUARD_ALLOW;
+    __u64 until = state->cooldown_until_ns;
+    __u64 next = now + runtime->cooldown_ns;
+    /* Coalesce deadline writes on a busy port. Refresh at least when the
+     * previous deadline expires, including sub-100ms cooldowns. */
+    if (now >= until || (next > until && next - until >= 100000000ULL))
+        __sync_val_compare_and_swap(&state->cooldown_until_ns, until, next);
+    return shed ? SYN_GUARD_DROP : SYN_GUARD_COOKIE;
 }
 
 /* Linux accepts a cookie for up to two minutes (MAX_SYNCOOKIE_AGE), plus slack. */

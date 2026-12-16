@@ -20,7 +20,7 @@ PATH = "/sys/fs/bpf/xdp_fw/port_policies"
 UDP_FIELDS = ("rate_max", "agg_rate_max", "source_prefix_v4", "source_prefix_v6", "_pad0", "_pad1")
 TCP_FIELDS = (
     "syn_rate_max", "syn_agg_rate_max", "_reserved2", "source_prefix_v4",
-    "source_prefix_v6", "_reserved5", "_reserved6", "_pad",
+    "source_prefix_v6", "backlog_until", "_reserved6", "_pad",
 )
 
 
@@ -146,7 +146,7 @@ class PortPolicyMapLayoutTests(unittest.TestCase):
             kernel.decode(443, TCP_FIELDS),
             {"syn_rate_max": 100, "syn_agg_rate_max": 2000, "_reserved2": 0,
              "source_prefix_v4": 24, "source_prefix_v6": 64,
-             "_reserved5": 0, "_reserved6": 0, "_pad": 0},
+             "backlog_until": 0, "_reserved6": 0, "_pad": 0},
         )
 
     def test_policy_maps_reject_kernel_value_size_mismatch(self):

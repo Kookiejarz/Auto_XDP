@@ -33,7 +33,7 @@ def snapshot_env(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "_collect_audit_rows", lambda path: audit_rows)
     monkeypatch.setattr(app, "read_xdp_ports", lambda path: ([22], []))
     monkeypatch.setattr(app, "_xdp_attach_mode", lambda iface: "xdp native")
-    monkeypatch.setattr(app, "_read_packet_events_enabled", lambda path: True)
+    monkeypatch.setattr(app, "_read_runtime_flags", lambda path: 0)
     monkeypatch.setattr(app, "_read_cookie_runtime", lambda path: None)
     monitor = mock.Mock(spec=app.NetworkMonitor)
     monitor.latest.return_value = NetworkMetrics(iface="ens5", rx_bytes=4096)
@@ -164,6 +164,20 @@ def test_policy_mode_follows_configuration_not_backend_label(snapshot_env):
     env.config.write_text('[policy]\nmode="enforce"\n')
     snap, _, _ = app._collect_snapshot(env.args, previous, timestamp)
     assert snap.policy_mode == "enforce"
+
+
+@pytest.mark.parametrize("flags,adaptive,events", [
+    (None, None, None), (0, False, True),
+    (maps.XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE | maps.XDP_CFG_FLAG_DROP_EVENTS_DISABLED, True, False),
+])
+def test_cookie_adaptation_and_event_state_share_one_runtime_read(snapshot_env, monkeypatch, flags, adaptive, events):
+    snapshot_env.backend.side_effect = None
+    snapshot_env.backend.return_value = "xdp"
+    read = mock.Mock(return_value=flags)
+    monkeypatch.setattr(app, "_read_runtime_flags", read)
+    snap, _, _ = app._collect_snapshot(snapshot_env.args, {}, 1)
+    read.assert_called_once()
+    assert snap.cookie_adaptive is adaptive and snap.packet_events_enabled is events
 
 
 @pytest.fixture

@@ -173,13 +173,17 @@ enabled = false
 # Linux 6.11+; unsupported kernels keep this path disabled.
 enabled = false
 default_mode = "auto"
+# Auto mode can start challenges earlier based on recent traffic, cookie
+# validation and TCP accept queue pressure. The port ceiling stays fixed.
+# Set false to use only the configured percentages.
+adaptive = true
 activation_percent = 90
 auto_max_percent = 200
 challenge_cooldown_seconds = 5
 invalid_ack_rate_pps = 1000
-# Whole-port SYN/s per rate window. auto: CHALLENGE at activation_percent,
-# SHED at auto_max_percent. always: every SYN is challenged and SYNs above
-# 100% of this base are dropped for the rest of the window.
+# Whole-port SYNs per rate window. In auto mode, challenges normally start
+# at activation_percent and new SYNs are dropped at auto_max_percent.
+# In always mode, challenge every SYN below the base and drop from the base.
 # 0 = max(1000, the port's per-source SYN limit).
 port_rate_default = 0
 

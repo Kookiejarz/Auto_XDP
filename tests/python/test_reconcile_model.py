@@ -1135,6 +1135,60 @@ def rate_backend(monkeypatch, proto):
     return backend, table
 
 
+@pytest.mark.parametrize("rate", [0, 100])
+def test_syncookie_queue_hint_changes_never_revoke_grants(monkeypatch, rate):
+    backend, table = rate_backend(monkeypatch, "tcp")
+    backend.tcp_syncookie_mode_map = CookieMap()
+    backend.tcp_syncookie_rate_map = CookieMap()
+    backend.syncookie_runtime_map = CookieMap()
+    backend.syncookie_program_expected = True
+    desired = target({KEY: replace(GRANT, syn_rate=rate, rate_map_entries=16384,
+                                   syncookie_mode="auto", syncookie_rate=1000)},
+                     SYNCOOKIE_ENABLED=True, SYNCOOKIE_ADAPTIVE=True)
+    assert backend.reconcile(desired, False).successful
+    assert backend.runtime_config_map.get_cfg_flags() & bpf_maps.XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE
+    backend.endpoint_map.writes.clear()
+    busy = replace(desired, tcp_accept_pressure_until={KEY[2]: 555})
+
+    def fingerprint(item):
+        return backend._policy_fingerprint(project_endpoint_policies(item)[0], (KEY[3], KEY[2]), "minecraft")
+
+    assert fingerprint(busy) == fingerprint(desired)
+    assert backend.reconcile(busy, False).successful
+    assert table._read_kernel()[KEY[2]] == (rate, 0, 0, 32, 128, 555, 0, 0)
+    with mock.patch.object(table, "set_fields", wraps=table.set_fields) as write:
+        assert backend.reconcile(busy, False).successful
+        write.assert_not_called()
+    assert backend.reconcile(desired, False).successful
+    assert not backend.endpoint_map.writes
+    if rate:
+        assert table._read_kernel()[KEY[2]] == (rate, 0, 0, 32, 128, 0, 0, 0)
+    else:
+        assert KEY[2] not in table._read_kernel()
+    static = replace(desired, config=cfg.ConfigSnapshot({**desired.config.values, "SYNCOOKIE_ADAPTIVE": False}))
+    assert backend.reconcile(static, False).successful
+    assert not backend.runtime_config_map.get_cfg_flags() & bpf_maps.XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE
+
+
+def test_queue_only_hints_never_displace_rate_limits_when_policy_map_is_full(monkeypatch):
+    backend, table = rate_backend(monkeypatch, "tcp")
+    table._max_entries = 1
+    backend.tcp_syncookie_mode_map = CookieMap()
+    backend.tcp_syncookie_rate_map = CookieMap()
+    backend.syncookie_runtime_map = CookieMap()
+    backend.syncookie_program_expected = True
+    other = ("tcp", KEY[1], 9090, KEY[3])
+    policy = replace(GRANT, syncookie_mode="auto", syncookie_rate=1000)
+    hint = target({KEY: policy}, SYNCOOKIE_ENABLED=True, SYNCOOKIE_ADAPTIVE=True)
+    hint.tcp_accept_pressure_until = {KEY[2]: 555, other[2]: 555}
+    assert backend.reconcile(hint, False).successful
+    assert set(table._read_kernel()) == {KEY[2]}
+    required = replace(hint, endpoint_policies={KEY: policy, other: replace(policy, syn_aggregate_rate=20)})
+    result = backend.reconcile(required, False)
+    assert result.successful and result.applied.endpoint_admission == {KEY: "admitted", other: "admitted"}
+    assert table._read_kernel() == {other[2]: (0, 20, 0, 32, 128, 555, 0, 0)}
+
+
 @pytest.mark.parametrize("proto", ["tcp", "udp"])
 def test_prefix_only_write_failure_closes_affected_port_and_retries(monkeypatch, proto):
     backend, table = rate_backend(monkeypatch, proto)

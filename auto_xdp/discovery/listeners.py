@@ -108,6 +108,12 @@ class _DiagSocket:
     bind_addresses: tuple[str, ...]
     inode: int
     rqueue: int
+    wqueue: int = 0
+
+    @property
+    def accept_queue_busy(self) -> bool:
+        """For TCP LISTEN, SOCK_DIAG reports pending accepts and the backlog limit."""
+        return self.wqueue > 0 and self.rqueue * 4 >= self.wqueue * 3
 
 
 def _diag_allows_ipv4(buf: bytearray, offset: int, end: int) -> bool:
@@ -173,7 +179,7 @@ def _nldiag_dump(family: int, proto: int, states: int) -> Iterator[_DiagSocket]:
                         diag_family, _st, _ti, _re,
                         sport_raw, dport_raw, src, _dst,
                         bound_if, _c0, _c1,
-                        _exp, rqueue, _wq, _uid, inode,
+                        _exp, rqueue, wqueue, _uid, inode,
                     ) = _DIAG_MSG.unpack_from(buf, offset + _NLMSGHDR_SZ)
                     addresses: tuple[str, ...] = (_addr_str(family, src),)
                     # A device-bound socket cannot establish a host-wide IPv4 bind.
@@ -185,7 +191,7 @@ def _nldiag_dump(family: int, proto: int, states: int) -> Iterator[_DiagSocket]:
                     ):
                         addresses = ("::", "0.0.0.0")
                     yield _DiagSocket(
-                        socket.ntohs(sport_raw), socket.ntohs(dport_raw), addresses, inode, rqueue,
+                        socket.ntohs(sport_raw), socket.ntohs(dport_raw), addresses, inode, rqueue, wqueue,
                     )
                 offset += (msg_len + 3) & ~3
             if offset != n and not done:
@@ -698,6 +704,10 @@ def _get_listening_ports_netlink(*, config: cfg.ConfigSnapshot | None = None) ->
                 continue
             port, inode = listener.port, listener.inode
             state.tcp.add(port)
+            if config.SYNCOOKIE_ENABLED and config.SYNCOOKIE_ADAPTIVE and listener.accept_queue_busy:
+                # The SYN guard is port-wide. One saturated reuseport listener
+                # counts even if its peers still have room.
+                state.tcp_accept_pressure.add(port)
             raw_name = _proc_name(inode)
             name = _resolve_systemd(raw_name, port)
             if name:

@@ -39,6 +39,9 @@ _MODULES_BUILTIN = "/lib/modules/{release}/modules.builtin"
 # change, the next one is requested at once again.
 FIRST_PAUSE_SECONDS = 2.0
 MAX_PAUSE_SECONDS = 30.0
+# A busy accept queue can fluctuate each second. Bound pressure-only policy
+# reconciles independently so they never postpone genuine listener changes.
+PRESSURE_PAUSE_SECONDS = 5.0
 
 # (protocol, port, exposed bind addresses, socket inode)
 ListeningSocket = tuple[str, int, tuple[str, ...], int]
@@ -61,6 +64,7 @@ def sctp_diag_present() -> bool:
 
 def listening_sockets(
     *, config: cfg.ConfigSnapshot | None = None, sctp: bool | None = None,
+    tcp_accept_pressure: set[int] | None = None,
 ) -> frozenset[ListeningSocket] | None:
     """The listeners discovery would expose; None where sock_diag does not exist.
 
@@ -91,6 +95,8 @@ def listening_sockets(
                 )
                 if addresses:
                     found.add((protocol, sock.port, addresses, sock.inode))
+                    if tcp_accept_pressure is not None and protocol == "tcp" and sock.accept_queue_busy:
+                        tcp_accept_pressure.add(sock.port)
     return frozenset(found)
 
 
@@ -148,9 +154,19 @@ class ListenerCheck:
         self._round_at = -math.inf
         self._requested = False
         self._found_at = -math.inf
+        self._auto_ports: set[int] = set()
+        self._pressure: set[int] = set()
+        self._next_pressure_check = -math.inf
 
-    def _reading(self) -> frozenset[ListeningSocket] | None:
+    def watch_accept_queues(self, ports: set[int], pressure: set[int]) -> None:
+        """Track pressure changes only on ports with adaptive cookies enabled."""
+        self._auto_ports = ports
+        self._pressure = pressure & ports
+
+    def _reading(self, pressure: set[int] | None = None) -> frozenset[ListeningSocket] | None:
         try:
+            if self._auto_ports and pressure is not None:
+                return self._read(config=self._config, sctp=self._sctp, tcp_accept_pressure=pressure)
             return self._read(config=self._config, sctp=self._sctp)
         except (OSError, listeners.DiscoveryError) as exc:
             log.debug("Cannot read the socket tables for the listener check: %s", exc)
@@ -171,14 +187,16 @@ class ListenerCheck:
         if not self._requested and now >= self._round_at + self._pause:
             self._round_at = now
         self._requested = False
+        self._auto_ports = set()
         self._config = cfg.snapshot_config()
         self._sctp = sctp_diag_present()
         self._reconciled = self._reading()
         self._pending = False
 
     def changed(self) -> bool:
-        """Read again; True when a reconcile is due for a listener that came or went."""
-        current = self._reading()
+        """Read again; True when a listener or accept queue needs a reconcile."""
+        pressure: set[int] = set()
+        current = self._reading(pressure)
         now = self._monotonic()
         if current is not None:
             last, self._last = self._last, current
@@ -198,6 +216,10 @@ class ListenerCheck:
                         )
                         self._pending = True
         if not self._pending or now < self._round_at + self._pause:
+            if (current is not None and self._auto_ports and now >= self._next_pressure_check
+                    and pressure & self._auto_ports != self._pressure):
+                self._next_pressure_check = now + PRESSURE_PAUSE_SECONDS
+                return True
             return False
         # The reconcile this asks for starts the next pause from now.
         self._round_at = now

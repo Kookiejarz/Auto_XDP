@@ -351,7 +351,10 @@ def _draw_cookie(win: Any, snap: Any, relay: RelayClient, scroll: int = 0,
     if runtime is None:
         runtime_text = "Runtime map unavailable; configuration does not prove active protection."
     else:
-        runtime_text = f"Auto: {runtime[1]}% challenge / {runtime[2]}% shed; ACK {runtime[3]}/s; cooldown {runtime[4] / 1e9:g}s"
+        adaptive = getattr(snap, "cookie_adaptive", None)
+        mode = "nominal" if adaptive is None else "adaptive" if adaptive else "static"
+        runtime_text = (f"Auto {mode}  challenge {'<=' if adaptive else ''}{runtime[1]}%  "
+                        f"shed {runtime[2]}%  ACK {runtime[3]}/s  cooldown {runtime[4] / 1e9:g}s")
     _add(win, 2, 1, runtime_text)
     _add(win, 3, 1, "VALID != application accept; handoff success = request assigned, not accepted.", _color(_CP_MUTED))
     columns = table_columns(w - 4, (Column("name", 42, 4), Column("count", 10, 1, True), Column("rate", 12, 1, True)))

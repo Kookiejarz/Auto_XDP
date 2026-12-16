@@ -127,6 +127,7 @@ SYNCOOKIE_MODE_ALWAYS = "always"
 SYNCOOKIE_MODES = frozenset({SYNCOOKIE_MODE_OFF, SYNCOOKIE_MODE_AUTO, SYNCOOKIE_MODE_ALWAYS})
 SYNCOOKIE_ENABLED = False
 SYNCOOKIE_DEFAULT_MODE = SYNCOOKIE_MODE_AUTO
+SYNCOOKIE_ADAPTIVE = True
 SYNCOOKIE_ACTIVATION_PERCENT = 90
 SYNCOOKIE_AUTO_MAX_PERCENT = 200
 SYNCOOKIE_CHALLENGE_COOLDOWN_SECONDS = 5.0
@@ -195,6 +196,7 @@ _DEFAULT_XDP_REQUIRED_MAP_NAMES = (
     "sync_port_rate",
     "sync_port_state",
     "sync_port_limit",
+    "sync_feedback",
     "sync_handoff4",
     "sync_handoff6",
     "syncookie_prog_array",
@@ -602,6 +604,10 @@ def _normalize_config(cfg: dict) -> dict[str, Any]:
     if not isinstance(syncookie, dict):
         raise ValueError("modules.syncookie must be a table")
     settings["SYNCOOKIE_ENABLED"] = bool(syncookie.get("enabled", False))
+    adaptive = syncookie.get("adaptive", True)
+    if not isinstance(adaptive, bool):
+        raise ValueError("modules.syncookie.adaptive must be a boolean")
+    settings["SYNCOOKIE_ADAPTIVE"] = adaptive
     settings["SYNCOOKIE_DEFAULT_MODE"] = str(syncookie.get("default_mode", "auto")).lower()
     if settings["SYNCOOKIE_DEFAULT_MODE"] not in settings["SYNCOOKIE_MODES"]:
         raise ValueError("modules.syncookie.default_mode must be off, auto, or always")

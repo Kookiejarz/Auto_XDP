@@ -615,6 +615,12 @@ int xdp_syncookie(struct xdp_md *ctx)
     /* Tail calls do not return to the main accounting wrapper.  Capture the
      * ingress size above: cookie generation resizes and reverses the packet. */
     count_bytes(verdict == XDP_DROP, pkt_len);
+    if (verdict == XDP_TX && sc) {
+        __u32 port = bpf_ntohs(sc->dport);
+        struct syncookie_feedback *feedback = bpf_map_lookup_elem(&sync_feedback, &port);
+        if (feedback)
+            __sync_fetch_and_add(&feedback->sent, 1);
+    }
     if (verdict == XDP_DROP)
         count(reason);
     if (verdict == XDP_DROP || reason == CNT_SYN_COOKIE_VALID) {

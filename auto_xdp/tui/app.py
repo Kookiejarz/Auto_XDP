@@ -22,7 +22,7 @@ from auto_xdp.admin.stats import collect_stats_rows
 from auto_xdp.admin import approvals
 from auto_xdp.bpf.maps import (
     BpfGlobalRlMap, BpfPortPolicyMap, BpfSyncookieRuntimeMap, BpfRuntimeConfigMap, BpfUdpPortPolicyMap,
-    XDP_CFG_FLAG_DROP_EVENTS_DISABLED,
+    XDP_CFG_FLAG_DROP_EVENTS_DISABLED, XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE,
 )
 from auto_xdp.config import ConfigSnapshot, parse_toml_config, load_toml_config, module_configs
 from auto_xdp.discovery.listeners import get_listening_ports
@@ -125,6 +125,7 @@ class TuiSnapshot:
     packet_events_enabled: bool | None = None
     cookie_configured: bool | None = None
     cookie_runtime: tuple[int, int, int, int, int] | None = None
+    cookie_adaptive: bool | None = None
     audit_rows: list[dict[str, Any]] = field(default_factory=list)
     audit_fingerprint: str = ""
     approval_rows: list[dict[str, Any]] = field(default_factory=list)
@@ -420,7 +421,7 @@ def _read_cookie_runtime(path: str) -> tuple[int, int, int, int, int] | None:
         runtime.close()
 
 
-def _read_packet_events_enabled(path: str) -> bool | None:
+def _read_runtime_flags(path: str) -> int | None:
     if not Path(path).exists():
         return None
     try:
@@ -428,8 +429,7 @@ def _read_packet_events_enabled(path: str) -> bool | None:
     except OSError:
         return None
     try:
-        flags = runtime.get_cfg_flags()
-        return not bool(flags & XDP_CFG_FLAG_DROP_EVENTS_DISABLED) if flags is not None else None
+        return runtime.get_cfg_flags()
     finally:
         runtime.close()
 
@@ -788,7 +788,9 @@ def _collect_snapshot(
     # denies to those same arrays, with no cache carried to the next refresh.
     global_ports = None
     map_ports = None
+    runtime_flags = None
     if backend == "xdp":
+        runtime_flags = _read_runtime_flags(str(Path(args.bpf_pin_dir) / "xdp_runtime_cfg"))
         try:
             global_ports = read_xdp_ports(args.bpf_pin_dir)
             map_ports = global_ports
@@ -827,7 +829,8 @@ def _collect_snapshot(
         ) if backend != "inactive" else _observed_port_rows(audit_rows),
         excluded=_excluded_counts(settings),
         under_attack=under_attack,
-        packet_events_enabled=_read_packet_events_enabled(str(Path(args.bpf_pin_dir) / "xdp_runtime_cfg")) if backend == "xdp" else None,
+        packet_events_enabled=None if runtime_flags is None else not bool(runtime_flags & XDP_CFG_FLAG_DROP_EVENTS_DISABLED),
+        cookie_adaptive=None if runtime_flags is None else bool(runtime_flags & XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE),
         cookie_configured=cookie_enabled if isinstance(cookie_enabled, bool) else None,
         cookie_runtime=_read_cookie_runtime(str(Path(args.bpf_pin_dir) / "sync_run_cfg")) if backend == "xdp" else None,
         audit_rows=audit_rows,

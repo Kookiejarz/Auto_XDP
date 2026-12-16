@@ -84,6 +84,7 @@ static __always_inline bool tcp_pure_ack(__u8 tcp_flags, __u32 l4_len, __u32 dof
 #define XDP_CFG_FLAG_ECN_REFUSED          (1U << 5)  // listener netns has net.ipv4.tcp_ecn=0
 #define XDP_CFG_FLAG_ICMP_REPLY           (1U << 6)  // require the managed ICMP reply handler
 #define XDP_CFG_FLAG_TRACKED_FRAGMENTS    (1U << 7)  // ordered TCP/UDP IP fragments
+#define XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE   (1U << 8)  // earlier challenges in auto mode
 
 // Runtime tunables. Userspace writes this map from config.toml; zero fields
 // fall back to defaults so old loaders remain compatible.

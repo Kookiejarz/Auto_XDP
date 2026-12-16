@@ -281,6 +281,62 @@ def test_there_are_no_socket_tables_to_read_off_linux(monkeypatch):
     assert listening_sockets() is None
 
 
+def test_tcp_pressure_uses_existing_listener_dump_and_is_bounded(monkeypatch):
+    config = cfg.parse_toml_config({"modules": {"syncookie": {"enabled": True}}})
+    pressure = [3]
+    clock = [0.0]
+
+    def dump(family, protocol, states):
+        if family == socket.AF_INET and protocol == socket.IPPROTO_TCP:
+            yield listeners._DiagSocket(443, 0, ("0.0.0.0",), 0, pressure[0], 4)
+            yield listeners._DiagSocket(443, 0, ("0.0.0.0",), 0, 0, 4)
+            yield listeners._DiagSocket(80, 0, ("0.0.0.0",), 0, 3, 0)
+            yield listeners._DiagSocket(22, 0, ("127.0.0.1",), 0, 3, 4)
+
+    monkeypatch.setattr(listeners, "_IS_LINUX", True)
+    monkeypatch.setattr(listeners, "_nldiag_dump", dump)
+    monkeypatch.setattr(listeners, "_parse_proc_udp", lambda _: {})
+    monkeypatch.setattr(cfg, "snapshot_config", lambda: config)
+    observed = listeners._get_listening_ports_netlink(config=config)
+    assert observed.tcp_accept_pressure == {443}
+    check = ListenerCheck(listening_sockets, monotonic=lambda: clock[0])
+    check.reconcile_started()
+    check.watch_accept_queues({443}, observed.tcp_accept_pressure)
+    assert not check.changed()
+    pressure[0] = 2
+    assert check.changed()
+    check.reconcile_started()
+    check.watch_accept_queues({443}, set())
+    pressure[0] = 3
+    clock[0] += 1.0
+    assert not check.changed()
+    clock[0] += listener_check.PRESSURE_PAUSE_SECONDS
+    assert check.changed()
+    check.reconcile_started()
+    check.watch_accept_queues({80}, set())
+    clock[0] += listener_check.PRESSURE_PAUSE_SECONDS
+    assert not check.changed()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the running kernel's socket tables")
+def test_tcp_accept_pressure_uses_kernel_listen_queue():
+    with socket.socket() as listener, socket.socket() as client:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(3)
+        client.settimeout(3)
+        client.connect(listener.getsockname())
+        inode = os.fstat(listener.fileno()).st_ino
+
+        def busy():
+            return next(sock.accept_queue_busy for sock in listeners._nldiag_dump(
+                socket.AF_INET, socket.IPPROTO_TCP, listeners._SS_LISTEN) if sock.inode == inode)
+
+        assert busy()
+        listener.accept()[0].close()
+        assert not busy()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="reads the running kernel's socket tables")
 def test_reads_the_listeners_discovery_would_expose_and_no_others():
     def inode(sock: socket.socket) -> int:

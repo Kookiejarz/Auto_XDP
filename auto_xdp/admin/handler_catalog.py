@@ -168,6 +168,7 @@ class Context:
 
 _COOKIE_FIELDS = (
     Field("default_mode", "Default mode", default="auto", choices=("off", "auto", "always")),
+    Field("adaptive", "Adapt the auto challenge threshold", "bool", True),
     Field("activation_percent", "Activation threshold (%)", "int", 90, 1, 99),
     Field("auto_max_percent", "Auto maximum (%)", "int", 200, 100, 10000),
     Field("challenge_cooldown_seconds", "Challenge cooldown (seconds)", "number", 5, 0),

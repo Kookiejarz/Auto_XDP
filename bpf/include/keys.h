@@ -106,7 +106,7 @@ struct tcp_port_policy_cfg {
     __u32 _reserved2;               /* view idx 2 — retained for ABI stability */
     __u32 source_prefix_v4;         /* view idx 3 */
     __u32 source_prefix_v6;         /* view idx 4 */
-    __u32 _reserved5;               /* view idx 5 — retained for ABI stability */
+    __u32 backlog_until;            /* view idx 5 — monotonic seconds, zero if clear */
     __u32 _reserved6;               /* view idx 6 — retained for ABI stability */
     __u32 _pad;                     /* view idx 7 */
 };
@@ -140,7 +140,7 @@ struct syncookie_port_state {
 
 struct syncookie_port_rate_val {
     struct bpf_spin_lock lock;
-    __u32 _pad;
+    __u32 adaptive_activation;      /* sampled once per window, zero for static */
     __u64 window_start_ns;
     __u64 count;
 };

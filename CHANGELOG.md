@@ -5,6 +5,11 @@ All notable changes to this project are documented in this file.
 ## Unreleased
 
 ### Added
+- Enabled SYN-cookie guards in `auto` mode can challenge earlier based on
+  recent traffic, successful TC handoffs and TCP accept queue pressure.
+  The module remains off by default. Set `modules.syncookie.adaptive = false`
+  for fixed thresholds. Upgrade XDP and TC programs together with the
+  shared `sync_feedback` map.
 - XDP counts IPv4 and IPv6 fragments by position. The opt-in
   `firewall.ip_fragments = "tracked"` mode admits ordered UDP and established
   TCP fragments under current policy and leaves reassembly to Linux. Managed
@@ -15,6 +20,9 @@ All notable changes to this project are documented in this file.
   SDK headers before upgrading.
 
 ### Fixed
+- Port-wide SYN shedding ends at window rollover. During cooldown the
+  guard challenges new connections instead of extending a blanket drop.
+  CPUs share one atomic port count and lock only on window changes.
 - The installer checks all three staged shell entry points individually.
   Upgrades check target XDP ownership before choosing a backend and preserve
   unrelated attachments on removed interfaces unless explicitly approved.

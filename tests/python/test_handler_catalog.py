@@ -339,6 +339,7 @@ def test_managed_module_save_keeps_current_settings_until_apply(context, monkeyp
 @pytest.mark.parametrize("updates,match", [
     ({"bogus": 2}, "Unknown handler parameters"),
     ({"invalid_ack_rate_pps": 0}, "minimum"),
+    ({"adaptive": "invalid"}, "expected true or false"),
     ({"by_port": '{"0": "always"}'}, "syncookie.by_port"),
 ])
 def test_invalid_settings_leave_config_and_runtime_untouched(context, compiler, updates, match):
@@ -572,7 +573,7 @@ def test_cli_lists_sources_and_exposes_shared_configuration_schema(context, caps
     assert {m["id"] for m in listing["modules"]} >= {"minecraft", "syncookie", "gre"}
     assert cli.main([*base, "handler", "config", "syncookie"]) == 0
     schema = json.loads(capsys.readouterr().out)
-    assert {item["name"] for item in schema["fields"]} >= {"default_mode", "by_port", "invalid_ack_rate_pps"}
+    assert {item["name"] for item in schema["fields"]} >= {"default_mode", "by_port", "invalid_ack_rate_pps", "adaptive"}
     assert not context.config.exists()
 
 

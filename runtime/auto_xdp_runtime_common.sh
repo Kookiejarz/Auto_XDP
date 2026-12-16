@@ -722,6 +722,7 @@ xdp_required_map_names() {
 	sync_port_rate
 	sync_port_state
 	sync_port_limit
+	sync_feedback
 	sync_handoff4
 	sync_handoff6
 	syn4

@@ -167,6 +167,47 @@ def test_syncookie_config_rejects_invalid_port_table() -> None:
         cfg.apply_toml_config({"modules": {"syncookie": {"port_rate_by_port": 42}}})
 
 
+@pytest.mark.parametrize("invalid", ["false", 0, 1, [], {}])
+def test_syncookie_adaptive_rejects_non_boolean(invalid):
+    before = cfg.snapshot_config()
+    with pytest.raises(ValueError, match="modules.syncookie.adaptive"):
+        cfg.apply_toml_config({"modules": {"syncookie": {"adaptive": invalid}}})
+    assert cfg.snapshot_config() == before
+
+
+def test_syncookie_accept_pressure_targets_only_enabled_auto_ports(monkeypatch):
+    settings = {
+        "enabled": True, "by_port": {"81": "off", "82": "always"},
+        "port_rate_by_port": {"83": 0},
+    }
+    observed = ObservedState(tcp_accept_pressure={80, 81, 82, 83, 84}, endpoints=[
+        RuntimeEndpoint("tcp", "0.0.0.0", port, "wildcard", "public", "nginx", "exact")
+        for port in range(80, 85)
+    ])
+
+    def resolve(**overrides):
+        snapshot = cfg.parse_toml_config({
+            "modules": {"syncookie": {**settings, **overrides}},
+            "subjects": {"web": {"resolve": {"systemd_unit": "nginx.service"},
+                                 "exposure": {"public": {"tcp": {"ports": [80, 81, 82, 83]}}}}},
+        })
+        return policy.resolve_desired_state(observed, config=snapshot)
+
+    monkeypatch.setattr(policy.time, "monotonic", lambda: 123.5)
+    desired = resolve()
+    assert desired.config.SYNCOOKIE_ADAPTIVE is True
+    assert desired.adaptive_cookie_ports() == {80}
+    assert desired.tcp_accept_pressure_until == {80: 165}
+    assert not resolve(enabled=False).tcp_accept_pressure_until
+    assert not resolve(adaptive=False).tcp_accept_pressure_until
+    monkeypatch.setattr(policy.time, "monotonic", lambda: 128.5)
+    assert resolve().tcp_accept_pressure_until == desired.tcp_accept_pressure_until
+    monkeypatch.setattr(policy.time, "monotonic", lambda: 153.5)
+    assert resolve().tcp_accept_pressure_until == {80: 195}
+    observed.tcp_accept_pressure.clear()
+    assert not resolve().tcp_accept_pressure_until
+
+
 def test_service_aware_policy_requires_explicit_grant_and_runtime_owner() -> None:
     cfg.ZONES = {"public": {"interfaces": []}}
     cfg.SUBJECTS = {

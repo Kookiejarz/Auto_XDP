@@ -541,6 +541,7 @@ XDP_CFG_FLAG_SLOT_DROP            = 1 << 3  # unknown proto → drop (default: p
 XDP_CFG_FLAG_ECN_REFUSED          = 1 << 5  # listener netns has net.ipv4.tcp_ecn=0
 XDP_CFG_FLAG_ICMP_REPLY           = 1 << 6  # managed ICMP reply handler required
 XDP_CFG_FLAG_TRACKED_FRAGMENTS    = 1 << 7  # opt in to ordered IP fragments
+XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE   = 1 << 8  # adapt the auto-mode challenge threshold
 
 
 class BpfRuntimeConfigMap(BpfFdMap):
@@ -1243,7 +1244,7 @@ class BpfRateOuterMap(CacheVerifyMixin, BpfFdMap):
 class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
     """Hash map: dest port → struct tcp_port_policy_cfg (8 × u32).
 
-    Rate fields come first. An entry whose rate fields are all zero is deleted.
+    Rate fields come first. A TCP entry can also carry a temporary queue hint.
     """
 
     _STRUCT_FMT = "=IIIIIIII"
@@ -1252,6 +1253,7 @@ class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
     _RATE_FIELDS = 3
     _PREFIX_V4_INDEX = 3
     _PREFIX_V6_INDEX = 4
+    _PRESSURE_INDEX: int | None = 5
     _ZERO_INDICES: tuple[int, ...] = ()
     DEFAULT_FIELDS: tuple[int, ...] = (0, 0, 0, 32, 128, 0, 0, 0)
 
@@ -1308,6 +1310,10 @@ class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
     def active_structs(self) -> dict[int, tuple[int, ...]]:
         return dict(self._cache)
 
+    @property
+    def capacity(self) -> int:
+        return self._max_entries
+
     def set_fields(self, port: int, fields: tuple[int, ...], dry_run: bool = False) -> bool:
         if dry_run:
             log.info("[DRY] %s port %d fields=%s", self.path, port, fields)
@@ -1324,12 +1330,25 @@ class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
             return False
 
     @classmethod
-    def policy_fields(cls, rate: int, aggregate: int, prefix_v4: int, prefix_v6: int) -> tuple[int, ...]:
+    def policy_fields(cls, rate: int, aggregate: int, prefix_v4: int, prefix_v6: int,
+                      pressure_until: int = 0) -> tuple[int, ...]:
         """Build a complete native value, including zeroed reserved fields."""
         fields = list(cls.DEFAULT_FIELDS)
         fields[0], fields[1] = rate, aggregate
         fields[cls._PREFIX_V4_INDEX], fields[cls._PREFIX_V6_INDEX] = prefix_v4, prefix_v6
+        if cls._PRESSURE_INDEX is not None:
+            fields[cls._PRESSURE_INDEX] = pressure_until
         return tuple(fields)
+
+    @classmethod
+    def admission_fields(cls, fields: tuple[int, ...] | None) -> tuple[int, ...] | None:
+        """Only a rate or prefix change requires revoking the existing grant."""
+        idx = cls._PRESSURE_INDEX
+        if fields is None or idx is None or not fields[idx]:
+            return fields
+        if not any(fields[:cls._RATE_FIELDS]):
+            return None  # A hint with all rates disabled needs no admission change.
+        return (*fields[:idx], 0, *fields[idx + 1:])
 
     def ensure_prefixes(self, ports: set[int], prefix_v4: int, prefix_v6: int, dry_run: bool = False) -> bool:
         """Compatibility helper for direct users. Reconcile writes complete policies."""
@@ -1349,7 +1368,8 @@ class BpfPortPolicyMap(CacheVerifyMixin, BpfFdMap):
         return success
 
     def rates_cleared(self, fields: tuple[int, ...]) -> bool:
-        return not any(fields[:self._RATE_FIELDS])
+        return not any(fields[:self._RATE_FIELDS]) and (
+            self._PRESSURE_INDEX is None or not fields[self._PRESSURE_INDEX])
 
     def delete(self, port: int, dry_run: bool = False) -> bool:
         if dry_run:
@@ -1378,6 +1398,7 @@ class BpfUdpPortPolicyMap(BpfPortPolicyMap):
     _RATE_FIELDS = 2
     _PREFIX_V4_INDEX = 2
     _PREFIX_V6_INDEX = 3
+    _PRESSURE_INDEX = None
     # Releases that wrote this map with the TCP layout left 128 in _pad0.
     _ZERO_INDICES = (4, 5)
     DEFAULT_FIELDS = (0, 0, 32, 128, 0, 0)

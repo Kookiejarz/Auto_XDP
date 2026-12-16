@@ -74,7 +74,7 @@ _HANDLER_SHARED_MAPS = (
     "slot_ctx_map", "hblk4", "hblk6", "udp_hv4", "udp_hv6",
     "pkt_counters", "byte_counters", "pkt_ringbuf", "evt_budget", "xdp_runtime_cfg",
     "profile_ctx_map", "tc_handler_ctx", "sctp_whitelist",
-    "tcp_synck_policy", "sync_run_cfg", "sync_handoff4", "sync_handoff6",
+    "tcp_synck_policy", "sync_run_cfg", "sync_handoff4", "sync_handoff6", "sync_feedback",
 )
 
 

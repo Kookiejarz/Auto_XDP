@@ -195,6 +195,13 @@ established TCP traffic, set `ip_fragments = "tracked"` in the existing
 `[firewall]` section of `/etc/auto_xdp/config.toml`. Review the
 [ordering and handler restrictions](architecture.md#ip-fragments) first.
 
+The optional XDP SYN-cookie module stays off by default. When it is enabled,
+`auto` can challenge new connections earlier if a listener's queue fills,
+recent SYN volume rises above its baseline, or few challenges reach the
+listener. Set `adaptive = false` under `[modules.syncookie]` for fixed
+thresholds. See [SYN-cookie limits and recovery](architecture.md#syn-cookie-limits-and-recovery)
+before enabling the module.
+
 ## More screenshots
 
 More views from the XDP session, plus a separate nftables fallback example.

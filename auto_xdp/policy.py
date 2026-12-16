@@ -1,6 +1,7 @@
 """Rate-limit policy resolution helpers for port sync and firewall rules."""
 
 from dataclasses import replace
+import time
 from typing import Any
 from collections.abc import Mapping
 
@@ -398,6 +399,14 @@ def resolve_desired_state(observed: ObservedState, *, config: cfg.ConfigSnapshot
                 policy = replace(policy, allow=False, reason="conflicting listeners share endpoint identity")
             policy = replace(policy, instance_id=",".join(instances))
         desired.endpoint_policies[endpoint.key] = policy
+    if observed.tcp_accept_pressure:
+        # CLOCK_MONOTONIC seconds, as in bpf_ktime_get_ns(). A ten-second
+        # bucket avoids republishing on every daemon event. Even the shortest
+        # lease outlasts the normal 30 s safety reconcile. Zero means clear.
+        until = ((int(time.monotonic()) // 10 * 10 + 45) & 0xFFFFFFFF) or 1
+        desired.tcp_accept_pressure_until = {
+            port: until for port in observed.tcp_accept_pressure & desired.adaptive_cookie_ports()
+        }
     return desired
 
 

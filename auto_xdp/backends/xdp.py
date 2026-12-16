@@ -52,6 +52,7 @@ from auto_xdp.bpf.maps import (
     XDP_CFG_FLAG_ECN_REFUSED,
     XDP_CFG_FLAG_ICMP_REPLY,
     XDP_CFG_FLAG_TRACKED_FRAGMENTS,
+    XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE,
 )
 from auto_xdp.policy import derived_syncookie_port_rate, rate_map_entries_v6
 from auto_xdp.discovery import links
@@ -101,6 +102,8 @@ def _compute_cfg_flags(desired: BackendProjection) -> int:
         flags |= XDP_CFG_FLAG_ICMP_REPLY
     if desired.config.IP_FRAGMENTS == "tracked":
         flags |= XDP_CFG_FLAG_TRACKED_FRAGMENTS
+    if desired.config.SYNCOOKIE_ENABLED and desired.config.SYNCOOKIE_ADAPTIVE:
+        flags |= XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE
     return flags
 
 
@@ -1191,12 +1194,25 @@ class XdpBackend(PortBackend):
             (17, self._udp_policy_map, desired.udp_rate_limits, desired.udp_agg_rate_limits),
         ):
             if table is not None:
+                ports = {port for port in rates.keys() | aggregates.keys()
+                         if rates.get(port) or aggregates.get(port)}
+                pressure = {}
+                if proto == 6 and desired.tcp_accept_pressure_until:
+                    pressure = {
+                        port: until for port, until in desired.tcp_accept_pressure_until.items()
+                        if desired.tcp_syncookie_modes.get(port) == "auto"
+                        and desired.tcp_syncookie_rate_limits.get(port)
+                    }
+                    # Hints on ports without any rate limits may use spare
+                    # slots only. Never displace a required rate policy.
+                    spare = max(0, table.capacity - len(ports))
+                    ports.update(sorted(pressure.keys() - ports)[:spare])
                 yield proto, table, {
                     port: table.policy_fields(rates.get(port, 0), aggregates.get(port, 0),
                                               desired.rate_limit_source_prefix_v4,
-                                              desired.rate_limit_source_prefix_v6)
-                    for port in rates.keys() | aggregates.keys()
-                    if rates.get(port) or aggregates.get(port)
+                                              desired.rate_limit_source_prefix_v6,
+                                              pressure.get(port, 0))
+                    for port in ports
                 }
 
     def _rate_outer_targets(self, desired: BackendProjection):
@@ -1832,8 +1848,10 @@ class XdpBackend(PortBackend):
                     # never retain a stale prefix on a failed prepare.
                     for proto, table, wanted in self._port_policy_targets(projection):
                         current_records = table.active_structs()
-                        changed_groups.update((proto, port) for port in current_records.keys() | wanted.keys()
-                                              if current_records.get(port) != wanted.get(port))
+                        changed_groups.update(
+                            (proto, port) for port in current_records.keys() | wanted.keys()
+                            if table.admission_fields(current_records.get(port)) != table.admission_fields(wanted.get(port))
+                        )
                     for raw, value in scope_map.active().items():
                         group = self._scope_group(raw)
                         if value and (group is None or group in changed_groups

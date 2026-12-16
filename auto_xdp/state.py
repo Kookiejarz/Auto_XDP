@@ -78,6 +78,7 @@ class ObservedState:
     udp_processes: dict[int, str] = field(default_factory=dict)
     udp_sock_opts: dict[int, frozenset[str]] = field(default_factory=dict)
     endpoints: list[RuntimeEndpoint] = field(default_factory=list)
+    tcp_accept_pressure: set[int] = field(default_factory=set)
 
 
 @dataclass
@@ -104,6 +105,16 @@ class DesiredState:
         1_000_000_000,
         0,
     )
+    # Time-limited observations must never change an endpoint's policy generation.
+    tcp_accept_pressure_until: dict[int, int] = field(default_factory=dict)
+
+    def adaptive_cookie_ports(self) -> set[int]:
+        if not self.config.SYNCOOKIE_ENABLED or not self.config.SYNCOOKIE_ADAPTIVE:
+            return set()
+        return {
+            key[2] for key, policy in self.endpoint_policies.items()
+            if key[0] == "tcp" and policy.allow and policy.syncookie_mode == "auto" and policy.syncookie_rate
+        }
 
 
 @dataclass

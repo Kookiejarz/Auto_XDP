@@ -74,9 +74,9 @@ static __always_inline __u8 skip_ipv6_exthdr(void **p, void *end,
 #include "keys.h"
 #include "parse.h"
 #include <linux/pkt_cls.h>
-#include "syncookie_maps.h"
 #endif
 
+#include "syncookie_maps.h"
 #include "counters.h"
 
 #ifndef BPF_TCP_LISTEN
@@ -93,6 +93,15 @@ struct tcp_sock;
 extern int bpf_sk_assign_tcp_reqsk(struct __sk_buff *skb, struct sock *sk,
                                    struct bpf_tcp_req_attrs *attrs,
                                    int attrs__sz) __ksym;
+
+static __always_inline void record_handoff(__be16 dport)
+{
+    __u32 port = bpf_ntohs(dport);
+    struct syncookie_feedback *feedback = bpf_map_lookup_elem(&sync_feedback, &port);
+    if (feedback)
+        __sync_fetch_and_add(&feedback->handoffs, 1);
+    count(CNT_SYN_COOKIE_HANDOFF_SUCCESS);
+}
 
 static __always_inline int handoff_v4(struct __sk_buff *skb,
                                       struct iphdr *ip, struct tcphdr *tcp,
@@ -131,7 +140,7 @@ static __always_inline int handoff_v4(struct __sk_buff *skb,
         skb, (struct sock *)tcp_sk, attrs, sizeof(*attrs));
     bpf_sk_release(skc);
     if (!ret) {
-        count(CNT_SYN_COOKIE_HANDOFF_SUCCESS);
+        record_handoff(key.dport);
         bpf_map_delete_elem(&sync_handoff4, &key);
     } else {
         count(CNT_SYN_COOKIE_HANDOFF_ERROR);
@@ -177,7 +186,7 @@ static __always_inline int handoff_v6(struct __sk_buff *skb,
         skb, (struct sock *)tcp_sk, attrs, sizeof(*attrs));
     bpf_sk_release(skc);
     if (!ret) {
-        count(CNT_SYN_COOKIE_HANDOFF_SUCCESS);
+        record_handoff(key.dport);
         bpf_map_delete_elem(&sync_handoff6, &key);
     } else {
         count(CNT_SYN_COOKIE_HANDOFF_ERROR);

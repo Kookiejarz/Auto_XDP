@@ -445,6 +445,15 @@ class TuiSummaryTests(unittest.TestCase):
 
 
 class TuiObservationTests(unittest.TestCase):
+    def test_cookie_page_distinguishes_threshold_ceiling_from_static_trigger(self):
+        for adaptive, text in [(True, "adaptive  challenge <=90%"), (False, "static  challenge 90%"),
+                               (None, "nominal  challenge 90%")]:
+            win = FakeWindow(height=19, width=80)
+            snap = TuiSnapshot(cookie_runtime=(1, 90, 200, 1000, 5_000_000_000), cookie_adaptive=adaptive)
+            _draw_cookie(win, snap, RelayClient("unused"))
+            self.assertIn(text, win.lines[2])
+            self.assertIn("shed 200%", win.lines[2])
+
     def test_cookie_page_uses_unknown_for_missing_counters_and_config_is_not_runtime(self):
         win = FakeWindow(height=19, width=80)
         relay = RelayClient("unused")

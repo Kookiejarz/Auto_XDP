@@ -268,6 +268,52 @@ profile protection remains closed. Optional SYN-cookie request-socket handoff
 also rejects NAT or unverifiable NAT state in its network namespace, since NAT
 LOCAL_IN can clear the assignment before TCP consumes it.
 
+### SYN-cookie limits and recovery
+
+The optional module uses XDP to send SYN-ACKs and TC ingress to assign
+validated requests to a Linux listener. Deploy the main program, both
+module programs and their maps together. The new shared `sync_feedback`
+array takes 3 MiB of value storage and counts challenges sent and successful
+TC assignments by destination port across IPv4 and IPv6. An assignment does
+not guarantee that the application called `accept()`.
+
+The guard counts eligible SYNs across all CPUs in one window per port.
+With the default one-second window and a base of 1,000, static `auto`
+starts challenging at 900 and drops new SYNs at 2,000. `always` challenges
+from the first SYN and drops at 1,000. A zero per-port override disables
+the rate triggers. A zero global default derives the base from the greater
+of 1,000 and the per-source limit.
+
+Only a window change takes the port lock. Concurrent CPUs use one atomic
+increment to get distinct counts below the limit. Once the count reaches
+the limit, subsequent drops skip this write. Use the packet counters for
+drop totals because the rate counter stops tracking excess volume.
+
+Dropping ends at the next window. While the cooldown is active, new SYNs
+below the challenge threshold get a cookie. They do not prolong recovery.
+Once the cooldown ends, normal admission resumes below the threshold.
+The guard still validates outstanding cookie ACKs for 125 seconds after
+the deadline. The default cooldown is five seconds.
+
+With `modules.syncookie.adaptive = true`, the guard computes the next
+`auto` challenge threshold at rollover. It never raises the configured
+threshold or changes the drop limit.
+
+- After four qualifying windows, use twice the exponentially weighted
+  average of eligible SYNs, bounded between half the configured activation
+  and that activation. Each new sample contributes one quarter. During
+  challenges, only windows with at least 16 challenges and 75% successful
+  handoffs train the average, using successful handoffs capped by challenges
+  sent. A new base or a gap of two window lengths resets the history.
+- If fewer than 25% of at least 16 challenges led to handoffs, use half
+  the configured activation in the next window. ACKs can cross a window
+  boundary, so this ratio is an estimate.
+- A TCP accept queue at least 75% full triggers challenges from the first
+  SYN in the next window. The daemon samples listening sockets with
+  SOCK_DIAG. Pressure hints expire after 35–45 seconds without a refresh.
+  A port with no rate policy can use only a spare policy-map slot.
+  If queue data is unavailable, the other signals still apply.
+
 ### IP fragments
 
 The XDP backend counts first, middle, final and IPv6 atomic fragments before

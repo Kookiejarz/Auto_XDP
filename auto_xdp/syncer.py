@@ -9,7 +9,7 @@ from collections.abc import Callable
 from auto_xdp import config as cfg
 from auto_xdp.backends import NftablesBackend, PortBackend, XdpBackend
 from auto_xdp.config import apply_toml_config, load_toml_config
-from auto_xdp.state import ApplyResult
+from auto_xdp.state import ApplyResult, DesiredState
 from auto_xdp.discovery.listener_check import ListenerCheck, listening_sockets
 from auto_xdp.discovery.listeners import DiscoveryError, container_listing_refresh_in, get_listening_ports
 from auto_xdp.discovery.notifications import NotificationReceiver
@@ -219,6 +219,11 @@ def watch(
             report = sync_once(backend, dry_run)
         else:
             report = sync_once(backend, dry_run, mode=mode, explain=explain)
+        if report and not dry_run and getattr(backend, "name", None) == BACKEND_XDP:
+            desired = report.get("desired")
+            if isinstance(desired, DesiredState):
+                listener_check.watch_accept_queues(
+                    desired.adaptive_cookie_ports(), set(desired.tcp_accept_pressure_until))
         # A round that reused a container listing may have missed a container
         # that the events behind it announced; no further event will follow.
         stale_for = container_listing_refresh_in()
