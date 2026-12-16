@@ -367,6 +367,9 @@ bpf_pin_dir = "/sys/fs/bpf/xdp_fw"
 # Reload with SIGHUP. Disabling releases the per-CPU cache pages.
 enabled = true
 # Choose 256, 512, 1024, 2048 or 4096 slots per CPU.
+# Set slots_per_cpu = "auto" to follow the busiest CPU in watch mode.
+# Auto grows after two busy 5-second samples and shrinks after 60 quiet seconds.
+# A new cache starts at 256. Switching to auto keeps the current capacity.
 # At 56 bytes per slot the payload ranges from 14 to 224 KiB per CPU.
 slots_per_cpu = 256
 # Skip unlikely cache probes on client ports. Conntrack still verifies replies.

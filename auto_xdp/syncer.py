@@ -336,6 +336,9 @@ def watch(
                     immediate = True
 
             now = monotonic()
+            if (not dry_run and isinstance(backend, XdpBackend)
+                    and backend.poll_tcp_cache(now) is True):
+                immediate = True
             event_due = immediate or (
                 last_event_t is not None and first_event_t is not None and (
                     now - last_event_t >= cfg.DEBOUNCE_SECONDS

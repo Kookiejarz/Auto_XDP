@@ -21,13 +21,22 @@ def test_tcp_cache_templates_match_missing_section_defaults(path, monkeypatch):
         assert snapshot.XDP_TCP_CACHE_REPLY_HINTS is True
 
 
-@pytest.mark.parametrize("slots", [256, 512, 1024, 2048, 4096])
+@pytest.mark.parametrize("slots", [256, 512, 1024, 2048, 4096, "auto"])
 def test_tcp_cache_capacity_and_independent_flags(slots):
     for flag in ("enabled", "reply_hints"):
         snapshot = cfg.parse_toml_config({"xdp": {"tcp_cache": {flag: False, "slots_per_cpu": slots}}})
         assert snapshot.XDP_TCP_CACHE_SLOTS_PER_CPU == slots
         assert snapshot.XDP_TCP_CACHE_ENABLED is (flag != "enabled")
         assert snapshot.XDP_TCP_CACHE_REPLY_HINTS is (flag != "reply_hints")
+
+
+def test_tcp_cache_auto_and_fixed_toml_snapshots_are_independent():
+    raw = cfg.tomllib.loads('[xdp.tcp_cache]\nslots_per_cpu = "auto"')
+    auto = cfg.parse_toml_config(raw)
+    raw["xdp"]["tcp_cache"]["slots_per_cpu"] = 1024
+    fixed = cfg.parse_toml_config(raw)
+    assert auto.XDP_TCP_CACHE_SLOTS_PER_CPU == "auto"
+    assert fixed.XDP_TCP_CACHE_SLOTS_PER_CPU == 1024
 
 
 @pytest.mark.parametrize("table", [False, "on", [], 256])
@@ -40,7 +49,9 @@ def test_tcp_cache_requires_tables(table):
 
 @pytest.mark.parametrize("option,value", [
     *((key, value) for key in ("enabled", "reply_hints") for value in (0, 1, "false", [], {})),
-    *(("slots_per_cpu", value) for value in (False, -1, 0, 128, 257, 8192, "512", 256.0, [], {})),
+    *(("slots_per_cpu", value) for value in (
+        False, -1, 0, 128, 257, 8192, "512", 256.0, [], {}, "AUTO", "auto ", " auto", "automatic",
+    )),
 ])
 def test_invalid_tcp_cache_setting_is_not_published(option, value):
     before = cfg.snapshot_config()

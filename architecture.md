@@ -289,6 +289,22 @@ count and hash width. Setting `enabled = false` releases all pages.
 Missing pages during a resize fall back to ordinary checks. The controller
 reads back the allocation and retries incomplete changes.
 
+With `slots_per_cpu = "auto"`, the controller keeps an existing supported
+capacity or starts at 256. In watch mode it samples the same 64 slots per
+CPU every five seconds. Each cache fill or hit increments a per-CPU activity
+counter in the entry's former padding. Replies that go straight to conntrack
+do not contribute. The signal is the number of counters that changed on the
+busiest CPU. It estimates demand without counting sockets or adding a BPF
+map lookup per packet.
+
+Two consecutive intervals with at least 16 active slots double the capacity.
+At most four active slots for 60 continuous seconds halve it. Each step stays
+within 256–4096 and starts a fresh measurement window after readback.
+A gap longer than ten seconds or a failed sample discards the old baseline.
+Fixed sizes bypass sampling and counter writes. Automatic sizing requires
+the matching XDP program and controller. A one-shot sync preserves the
+initial size until the daemon begins sampling.
+
 Only a confirmed ESTABLISHED flow in the original direction can populate a
 slot after scope authorization. The key includes ingress interface, address family, both
 addresses and both ports. A collision or CPU change can cause a miss and

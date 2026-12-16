@@ -1493,16 +1493,130 @@ class TcpCacheMap:
         self.slots = 0
         self.resizes = []
         self.last_error = ""
+        self.samples = []
+        self.activity = ((0,) * 64, (0,) * 64)
 
     def capacity(self):
         return self.slots
+
+    def sample_activity(self, slots):
+        assert self.slots == slots and slots > 0
+        self.samples.append(slots)
+        return self.activity
 
     def resize(self, slots):
         self.resizes.append(slots)
         if self.last_error:
             return False
         self.slots = slots
+        self.activity = ((0,) * 64, (0,) * 64)
         return True
+
+
+@pytest.fixture
+def auto_tcp_cache(monkeypatch):
+    backend = xdp_backend()
+    cache = backend.tcp_cache_map = TcpCacheMap()
+    now = 1000.0
+    monkeypatch.setattr(xdp_module.time, "monotonic", lambda: now)
+
+    def poll(*, busy=False):
+        nonlocal now
+        now += 5
+        if busy:
+            # The second CPU is busy. Averaging across CPUs would miss it.
+            idle, hot = cache.activity
+            cache.activity = idle, tuple(n + 1 for n in hot[:16]) + hot[16:]
+        return backend.poll_tcp_cache(now)
+
+    return backend, cache, poll
+
+
+@pytest.mark.parametrize("initial", [0, 1024])
+def test_tcp_cache_auto_samples_busiest_cpu_and_resizes_only_at_reconcile(auto_tcp_cache, initial):
+    backend, cache, poll = auto_tcp_cache
+    cache.slots = initial
+    desired = target(XDP_TCP_CACHE_SLOTS_PER_CPU="auto")
+    assert backend.reconcile(desired, False).successful
+    current = initial or 256
+    assert cache.resizes == ([] if initial else [256])
+    assert cache.samples == [current]
+    flags = backend.runtime_config_map.get_cfg_flags()
+    assert flags & bpf_maps.XDP_CFG_FLAG_TCP_CACHE_AUTO
+    shift = bpf_maps.XDP_CFG_TCP_CACHE_ORDER_SHIFT
+    assert 256 << ((flags >> shift) & 7) == current
+    backend.endpoint_map.writes.clear()
+    admission = list(backend.tcp_map.ops)
+
+    assert not poll(busy=True)
+    # An unrelated reconciliation between samples must preserve the window.
+    assert backend.reconcile(desired, False).successful
+    assert cache.samples == [current, current]
+    assert poll(busy=True)
+    assert cache.capacity() == current
+    assert backend.runtime_config_map.get_cfg_flags() == flags
+    assert backend.reconcile(desired, False).successful
+    assert cache.capacity() == current * 2
+    assert backend.runtime_config_map.get_cfg_flags() == flags + (1 << shift)
+    for _ in range(11):
+        assert not poll()
+    assert poll()
+    assert cache.capacity() == current * 2
+    assert backend.reconcile(desired, False).successful
+    assert cache.capacity() == current
+    assert backend.runtime_config_map.get_cfg_flags() == flags
+    assert not backend.endpoint_map.writes and backend.tcp_map.ops == admission
+
+
+def test_tcp_cache_auto_retry_keeps_requested_size_and_admission(auto_tcp_cache):
+    backend, cache, poll = auto_tcp_cache
+    desired = target(XDP_TCP_CACHE_SLOTS_PER_CPU="auto")
+    assert backend.reconcile(desired, False).successful
+    assert not poll(busy=True)
+    assert poll(busy=True)
+    cache.last_error = "injected allocation failure"
+    result = backend.reconcile(desired, False)
+    assert not result.successful and result.unconfirmed["tcp_fast"] == cache.last_error
+    assert cache.capacity() == 256 and KEY[2] in backend.tcp_map.active_ports()
+    assert not result.blocked_endpoints and not result.closed_endpoints
+    # Until retry confirms the new width, do not read the old map as 512 slots.
+    assert not poll(busy=True)
+    assert cache.samples == [256, 256, 256]
+    cache.last_error = ""
+    assert backend.reconcile(desired, False).successful
+    assert cache.resizes == [256, 512, 512] and cache.capacity() == 512
+
+
+@pytest.mark.parametrize("enabled,slots,expected", [(True, 2048, 2048), (False, "auto", 0)])
+def test_tcp_cache_auto_stops_on_manual_or_disabled_config(auto_tcp_cache, enabled, slots, expected):
+    backend, cache, poll = auto_tcp_cache
+    assert backend.reconcile(target(XDP_TCP_CACHE_SLOTS_PER_CPU="auto"), False).successful
+    assert not poll(busy=True)
+    assert poll(busy=True)
+    desired = target(XDP_TCP_CACHE_ENABLED=enabled, XDP_TCP_CACHE_SLOTS_PER_CPU=slots)
+    assert backend.reconcile(desired, False).successful
+    assert cache.resizes == [256, expected]
+    assert not backend.runtime_config_map.get_cfg_flags() & bpf_maps.XDP_CFG_FLAG_TCP_CACHE_AUTO
+    samples = len(cache.samples)
+    assert not poll(busy=True) and not poll(busy=True)
+    assert len(cache.samples) == samples
+    assert backend.reconcile(desired, False).successful
+    assert cache.resizes == [256, expected]
+
+
+def test_tcp_cache_auto_dry_run_does_not_start_or_interrupt_sampling(auto_tcp_cache):
+    backend, cache, poll = auto_tcp_cache
+    desired = target(XDP_TCP_CACHE_SLOTS_PER_CPU="auto")
+    assert backend.reconcile(desired, True).dry_run
+    assert not poll(busy=True)
+    assert not cache.samples and not cache.resizes
+    assert backend.reconcile(desired, False).successful
+    assert not poll(busy=True)
+    assert backend.reconcile(target(XDP_TCP_CACHE_ENABLED=False), True).dry_run
+    assert cache.resizes == [256]
+    assert poll(busy=True)
+    assert backend.reconcile(desired, False).successful
+    assert cache.resizes == [256, 512]
 
 
 def test_tcp_cache_config_only_reload_resizes_without_reopening_services():

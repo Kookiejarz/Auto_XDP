@@ -26,6 +26,7 @@ from auto_xdp.admin import handlers as handler_admin
 from auto_xdp.admin import kernel_modules, module_runtime
 from auto_xdp.install_state import atomic_write_json
 from auto_xdp.backends.base import BackendStatus, PortBackend
+from auto_xdp.backends.tcp_cache import TcpCacheSizer
 from auto_xdp.abuseipdb import AbuseIPDBSyncer, BpfRiskMaps
 from auto_xdp.bpf import conntrack as linux_conntrack
 from auto_xdp.bpf.syscall import map_id, obj_get, probe_inner_map_support
@@ -54,6 +55,7 @@ from auto_xdp.bpf.maps import (
     XDP_CFG_FLAG_ICMP_REPLY,
     XDP_CFG_FLAG_TRACKED_FRAGMENTS,
     XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE,
+    XDP_CFG_FLAG_TCP_CACHE_AUTO,
     XDP_CFG_FLAG_TCP_CACHE_DISABLED,
     XDP_CFG_FLAG_TCP_CACHE_NO_HINTS,
     XDP_CFG_TCP_CACHE_ORDER_SHIFT,
@@ -95,7 +97,14 @@ def _map_open_log_level(exc: OSError) -> int:
     return logging.DEBUG if exc.errno == errno.ENOENT else logging.WARNING
 
 
-def _compute_cfg_flags(desired: BackendProjection) -> int:
+def _tcp_cache_slots(desired: BackendProjection, sizer: TcpCacheSizer | None) -> int:
+    value = desired.config.XDP_TCP_CACHE_SLOTS_PER_CPU
+    if value == "auto":
+        return sizer.slots if sizer is not None else cfg.TCP_CACHE_SIZES[0]
+    return int(value)
+
+
+def _compute_cfg_flags(desired: BackendProjection, sizer: TcpCacheSizer | None = None) -> int:
     flags = XDP_CFG_FLAG_ENDPOINT_POLICY if desired.endpoint_policy_enabled else 0
     if not desired.bogon_filter_enabled:
         flags |= XDP_CFG_FLAG_BOGON_DISABLED
@@ -117,7 +126,9 @@ def _compute_cfg_flags(desired: BackendProjection) -> int:
         if not desired.config.XDP_TCP_CACHE_REPLY_HINTS:
             flags |= XDP_CFG_FLAG_TCP_CACHE_NO_HINTS
         # TOML validation permits only 256 << order, where order is 0..4.
-        order = cfg.TCP_CACHE_SIZES.index(desired.config.XDP_TCP_CACHE_SLOTS_PER_CPU)
+        if desired.config.XDP_TCP_CACHE_SLOTS_PER_CPU == "auto":
+            flags |= XDP_CFG_FLAG_TCP_CACHE_AUTO
+        order = cfg.TCP_CACHE_SIZES.index(_tcp_cache_slots(desired, sizer))
         flags |= order << XDP_CFG_TCP_CACHE_ORDER_SHIFT
     return flags
 
@@ -265,6 +276,7 @@ def _interfaces() -> _InterfaceLookups:
 
 class XdpBackend(PortBackend):
     name = cfg.BACKEND_XDP
+    _tcp_cache_sizer: TcpCacheSizer | None = None
     # Runtime startup can build dependencies while staging an unattached candidate.
     module_maintenance = False
     # Set by the transactional reload pre-seed when the runtime has verified
@@ -1002,7 +1014,7 @@ class XdpBackend(PortBackend):
         ecn_ok on handed-off cookie sockets too; the XDP SYN-ACK must then not
         offer ECN either, or only the client would use it.
         """
-        flags = _compute_cfg_flags(desired)
+        flags = _compute_cfg_flags(desired, self._tcp_cache_sizer)
         if self._icmp_gate_held:
             flags &= ~XDP_CFG_FLAG_ICMP_REPLY
         try:
@@ -1742,6 +1754,8 @@ class XdpBackend(PortBackend):
             raise RuntimeError("BPF pin directory changed; reopen the backend")
         self._config = desired_state.config
         projection, blocked = project_endpoint_policies(desired_state)
+        if not dry_run:
+            self._prepare_tcp_cache(projection)
         result.plan = self.build_reconcile_plan(projection, self.get_applied_state())
         result.plan.target = original
         result.blocked_endpoints.update(blocked)
@@ -2035,6 +2049,23 @@ class XdpBackend(PortBackend):
         self._apply_result = None
         return result
 
+    def _prepare_tcp_cache(self, desired: BackendProjection) -> None:
+        if not (desired.endpoint_policy_enabled and desired.config.XDP_TCP_CACHE_ENABLED
+                and desired.config.XDP_TCP_CACHE_SLOTS_PER_CPU == "auto"):
+            self._tcp_cache_sizer = None
+        elif self._tcp_cache_sizer is None:
+            # Preserve a valid allocation on restart or manual -> auto.
+            try:
+                current = self.tcp_cache_map.capacity()
+            except OSError:
+                current = 0  # Normal map readback below still checks for errors.
+            self._tcp_cache_sizer = TcpCacheSizer(
+                current if current in cfg.TCP_CACHE_SIZES else cfg.TCP_CACHE_SIZES[0])
+
+    def poll_tcp_cache(self, now: float) -> bool:
+        return (self._tcp_cache_sizer is not None and
+                self._tcp_cache_sizer.poll(self.tcp_cache_map, now))
+
     def _sync_tcp_cache(self, desired: BackendProjection, result: ApplyResult) -> None:
         """Resize only after admission is confirmed. Allocation failures must
         not revoke a service or be mistaken for a successful configuration."""
@@ -2042,7 +2073,7 @@ class XdpBackend(PortBackend):
         if cache is None:
             return
         assert result.applied is not None
-        slots = (desired.config.XDP_TCP_CACHE_SLOTS_PER_CPU
+        slots = (_tcp_cache_slots(desired, self._tcp_cache_sizer)
                  if desired.endpoint_policy_enabled and desired.config.XDP_TCP_CACHE_ENABLED else 0)
         try:
             current = cache.capacity()
@@ -2058,6 +2089,8 @@ class XdpBackend(PortBackend):
             result.unconfirmed["tcp_fast"] = str(exc)
             return
         result.applied.evidence["tcp_fast"] = "confirmed"
+        if self._tcp_cache_sizer is not None:
+            self._tcp_cache_sizer.confirmed(cache, time.monotonic())
 
     def _confirm_applied(
         self, desired_state: BackendProjection, result: ApplyResult, dry_run: bool,

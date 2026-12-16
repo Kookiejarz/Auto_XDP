@@ -14,9 +14,11 @@ struct tcp_fast_entry {
     __u64 epoch;
     struct flow_key flow;
     __u32 ifindex;
-    __u32 pad;
+    /* Per-slot activity survives collisions. Only the controller reads it. */
+    __u32 activity;
 };
 _Static_assert(sizeof(struct tcp_fast_entry) == 56, "TCP scope cache ABI");
+_Static_assert(__builtin_offsetof(struct tcp_fast_entry, activity) == 52, "TCP activity ABI");
 
 /* Fixed-size inner arrays keep every index within the verifier's template
  * bounds. The controller adds or removes pages as the capacity changes. */
@@ -96,7 +98,7 @@ static __always_inline struct tcp_fast_entry *tcp_fast_slot(
 static __always_inline bool tcp_fast_hit(struct xdp_md *ctx, const struct flow_key *key,
                                         bool pure_ack, __u32 flags)
 {
-    const struct tcp_fast_entry *entry = tcp_fast_slot(key, flags);
+    struct tcp_fast_entry *entry = tcp_fast_slot(key, flags);
     if (!entry || entry->flow.dport != key->dport || entry->ifindex != ctx->ingress_ifindex ||
         entry->flow.family != key->family || entry->flow.sport != key->sport)
         return false;
@@ -116,6 +118,8 @@ static __always_inline bool tcp_fast_hit(struct xdp_md *ctx, const struct flow_k
         return false;
     if (pure_ack && syncookie_ack_enabled(port))
         return false;
+    if (flags & XDP_CFG_FLAG_TCP_CACHE_AUTO)
+        entry->activity++;
     return true;
 }
 
@@ -130,6 +134,8 @@ static __always_inline void tcp_fast_store(struct xdp_md *ctx, const struct flow
     entry->flow = *key;
     entry->ifindex = ctx->ingress_ifindex;
     entry->epoch = epoch;
+    if (flags & XDP_CFG_FLAG_TCP_CACHE_AUTO)
+        entry->activity++;
     if (flags & XDP_CFG_FLAG_TCP_CACHE_NO_HINTS)
         return;
     __u32 port = bpf_ntohs(key->dport);

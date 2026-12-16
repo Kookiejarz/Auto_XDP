@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 try:
     import tomllib  # Python 3.11+
@@ -115,7 +115,7 @@ DISCOVERY_EXCLUDE_BIND_CIDRS: list[str] = []
 DISCOVERY_EXCLUDE_PORTS: set[int] = set()
 PREFERRED_BACKEND = BACKEND_AUTO
 XDP_TCP_CACHE_ENABLED = True
-XDP_TCP_CACHE_SLOTS_PER_CPU = 256
+XDP_TCP_CACHE_SLOTS_PER_CPU: int | Literal["auto"] = 256
 XDP_TCP_CACHE_REPLY_HINTS = True
 XDP_ICMP_BURST_PACKETS = 100
 XDP_ICMP_RATE_PPS = 100.0
@@ -848,8 +848,8 @@ def _normalize_config(cfg: dict) -> dict[str, Any]:
             raise ValueError(f"xdp.tcp_cache.{option} must be true or false")
         settings[name] = value
     slots = tcp_cache.get("slots_per_cpu", settings["XDP_TCP_CACHE_SLOTS_PER_CPU"])
-    if type(slots) is not int or slots not in TCP_CACHE_SIZES:
-        raise ValueError("xdp.tcp_cache.slots_per_cpu must be 256, 512, 1024, 2048 or 4096 (integer)")
+    if not ((type(slots) is int and slots in TCP_CACHE_SIZES) or (type(slots) is str and slots == "auto")):
+        raise ValueError('xdp.tcp_cache.slots_per_cpu must be "auto" or an integer (256, 512, 1024, 2048, 4096)')
     settings["XDP_TCP_CACHE_SLOTS_PER_CPU"] = slots
 
     nftables = cfg.get("nftables", {})

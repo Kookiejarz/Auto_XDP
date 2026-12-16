@@ -11,6 +11,8 @@ import socket
 import struct
 import subprocess
 from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 from auto_xdp import config as cfg
@@ -437,7 +439,10 @@ class BpfTcpCacheMap(BpfFdMap):
 
     _PAGE_SLOTS = 256
     _PAGES = 16
-    _INNER = (BPF_MAP_TYPE_PERCPU_ARRAY, 4, 56, _PAGE_SLOTS)
+    _ACTIVITY = struct.Struct("=52xI")
+    _INNER = (BPF_MAP_TYPE_PERCPU_ARRAY, 4, _ACTIVITY.size, _PAGE_SLOTS)
+    _POSSIBLE_CPUS = Path("/sys/devices/system/cpu/possible")
+    _SAMPLES = 64
     last_error = ""
 
     def __init__(self, path: str) -> None:
@@ -460,24 +465,78 @@ class BpfTcpCacheMap(BpfFdMap):
         bpf(command, attr)
         return value.value
 
+    @contextmanager
+    def _page(self, page: int) -> Iterator[int | None]:
+        try:
+            inner_id = self._slot(BPF_MAP_LOOKUP_ELEM, page)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+            yield None
+            return
+        # An inner ID that vanished after lookup is a readback race.
+        fd = map_get_fd_by_id(inner_id)
+        try:
+            if map_shape(fd) != self._INNER:
+                raise OSError(errno.EINVAL, f"Unexpected TCP cache page ABI at {self.path}[{page}]")
+            yield fd
+        finally:
+            os.close(fd)
+
     def _pages(self) -> set[int]:
         pages: set[int] = set()
         for page in range(self._PAGES):
-            try:
-                inner_id = self._slot(BPF_MAP_LOOKUP_ELEM, page)
-            except OSError as exc:
-                if exc.errno == errno.ENOENT:
-                    continue
-                raise
-            # An inner ID that vanished after lookup is a readback race.
-            fd = map_get_fd_by_id(inner_id)
-            try:
-                if map_shape(fd) != self._INNER:
-                    raise OSError(errno.EINVAL, f"Unexpected TCP cache page ABI at {self.path}[{page}]")
-            finally:
-                os.close(fd)
-            pages.add(page)
+            with self._page(page) as fd:
+                if fd is not None:
+                    pages.add(page)
         return pages
+
+    def _possible_cpu_count(self) -> int:
+        # The kernel copies one value per possible CPU, including offline
+        # CPUs. A fallback to online CPUs or affinity could overrun the buffer.
+        count, previous = 0, -1
+        mask = self._POSSIBLE_CPUS.read_bytes()
+        if not mask.endswith(b"\n"):
+            raise ValueError("Incomplete possible CPU list")
+        for group in mask[:-1].split(b","):
+            first, sep, last = group.partition(b"-")
+            if not first.isdigit() or (sep and not last.isdigit()):
+                raise ValueError("Invalid possible CPU list")
+            start, end = int(first), int(last or first)
+            if not previous < start <= end < 65536:
+                raise ValueError("Invalid possible CPU range")
+            count += end - start + 1
+            previous = end
+        return count
+
+    def sample_activity(self, slots: int) -> tuple[tuple[int, ...], ...]:
+        """Read the same 64 activity counters per possible CPU on each poll."""
+        if type(slots) is not int or slots not in cfg.TCP_CACHE_SIZES:
+            raise ValueError(f"Invalid TCP cache capacity: {slots!r}")
+        count = self._possible_cpu_count()
+        rows: list[list[int]] = [[] for _ in range(count)]
+        key = ctypes.c_uint32()
+        values = ctypes.create_string_buffer(count * self._ACTIVITY.size)
+        attr = ctypes.create_string_buffer(32)
+        struct.pack_into("=QQ", attr, 8, ctypes.addressof(key), ctypes.addressof(values))
+        stride = slots // self._SAMPLES
+        pages = slots // self._PAGE_SLOTS
+        for page in range(self._PAGES):
+            with self._page(page) as fd:
+                if (fd is not None) != (page < pages):
+                    raise OSError(errno.EINVAL, "TCP cache pages do not match sample capacity")
+                if fd is None:
+                    continue
+                struct.pack_into("=i", attr, 0, fd)
+                for start in range(0, self._PAGE_SLOTS, stride):
+                    # One slot per stratum. An odd step cycles through all
+                    # low-bit offsets for each supported power-of-two stride.
+                    index = (page * self._PAGE_SLOTS + start) // stride
+                    key.value = start + (index * 13) % stride
+                    bpf(BPF_MAP_LOOKUP_ELEM, attr)
+                    for row, (activity,) in zip(rows, self._ACTIVITY.iter_unpack(values)):
+                        row.append(activity)
+        return tuple(tuple(row) for row in rows)
 
     def capacity(self) -> int:
         """Return zero for an empty cache and -1 for a sparse page set."""
@@ -687,6 +746,7 @@ XDP_CFG_FLAG_TRACKED_FRAGMENTS    = 1 << 7  # opt in to ordered IP fragments
 XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE   = 1 << 8  # adapt the auto-mode challenge threshold
 XDP_CFG_FLAG_TCP_CACHE_DISABLED   = 1 << 9
 XDP_CFG_FLAG_TCP_CACHE_NO_HINTS   = 1 << 10
+XDP_CFG_FLAG_TCP_CACHE_AUTO       = 1 << 14
 XDP_CFG_TCP_CACHE_ORDER_SHIFT     = 11      # log2(slots per CPU) - 8
 
 

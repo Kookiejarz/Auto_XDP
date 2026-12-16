@@ -8,7 +8,8 @@ All notable changes to this project are documented in this file.
 - `[xdp.tcp_cache]` controls established TCP caching, per-CPU capacity
   (256 to 4096 slots in powers of two) and reply hints. The defaults keep
   256 slots and hints enabled. Upgrade the program, maps and controller
-  together once, then use SIGHUP to resize the cache.
+  together once, then use SIGHUP to resize the cache. Set `slots_per_cpu`
+  to `"auto"` for the daemon to adjust capacity using per-CPU slot activity.
 - Enabled SYN-cookie guards in `auto` mode can challenge earlier based on
   recent traffic, successful TC handoffs and TCP accept queue pressure.
   The module remains off by default. Set `modules.syncookie.adaptive = false`

@@ -1,4 +1,4 @@
-"""TCP cache resizing by adding and removing fixed-size per-CPU pages."""
+"""TCP cache resizing and read-only sampling of fixed-size per-CPU pages."""
 from contextlib import closing
 import ctypes
 import errno
@@ -14,11 +14,14 @@ pytestmark = pytest.mark.component
 
 
 @pytest.fixture
-def kernel(monkeypatch):
+def kernel(monkeypatch, tmp_path):
     # Real descriptors make leaked references visible. Outer lookup returns
     # a map ID, whereas replacement takes a descriptor.
-    state = SimpleNamespace(active={}, created=[], writes=[], fail=None,
+    state = SimpleNamespace(active={}, created=[], writes=[], samples=[], fail=None,
+                            possible=tmp_path / "possible",
                             outer=(12, 4, 4, 16), inner=(6, 4, 56, 256))
+    state.possible.write_bytes(b"0-1,5\n")
+    monkeypatch.setattr(maps.BpfTcpCacheMap, "_POSSIBLE_CPUS", state.possible)
     ids = {}
 
     def descriptor(map_id):
@@ -49,6 +52,15 @@ def kernel(monkeypatch):
             return 0
         _, key, ptr, flags = struct.unpack_from("=i4xQQQ", attr)
         page, = struct.unpack("=I", ctypes.string_at(key, 4))
+        if ids[fd]:
+            assert cmd == sc.BPF_MAP_LOOKUP_ELEM and page < 256 and flags == 0
+            if state.fail == "sample":
+                raise OSError(errno.EIO, "sample failed")
+            index = (ids[fd] - 1) * 256 + page
+            state.samples.append(index)
+            values = b"".join(struct.pack("=52xI", (cpu << 30) | index) for cpu in range(3))
+            ctypes.memmove(ptr, values, len(values))
+            return 0
         assert fd == state.fd and 0 <= page < 16 and flags == 0
         if (cmd, page) == state.fail:
             raise OSError(errno.ENOMEM, "interrupted resize")
@@ -173,3 +185,53 @@ def test_invalid_inner_and_lookup_race_are_not_empty_slots(kernel, monkeypatch):
         monkeypatch.setattr(maps, "map_get_fd_by_id", missing)
         with pytest.raises(OSError, match="inner vanished"):
             cache.capacity()
+
+
+@pytest.mark.parametrize("slots", [256, 512, 1024, 2048, 4096])
+def test_samples_are_stable_uniform_and_per_possible_cpu(kernel, slots):
+    with closing(maps.BpfTcpCacheMap("tcp_fast")) as cache:
+        assert cache.resize(slots)
+        kernel.writes.clear()
+        rows = cache.sample_activity(slots)
+        stride = slots // 64
+        assert [i // stride for i in kernel.samples] == list(range(64))
+        assert {i % stride for i in kernel.samples} == set(range(stride))
+        assert rows == tuple(tuple((cpu << 30) | i for i in kernel.samples) for cpu in range(3))
+        assert cache.sample_activity(slots) == rows
+        assert not kernel.writes
+
+
+def test_sampling_requires_matching_pages_and_releases_descriptors(kernel):
+    with closing(maps.BpfTcpCacheMap("tcp_fast")) as cache:
+        for bad in [0, True, 256.0, 768, "auto"]:
+            with pytest.raises(ValueError):
+                cache.sample_activity(bad)
+        with pytest.raises(OSError):
+            cache.sample_activity(256)
+        assert cache.resize(512)
+        with pytest.raises(OSError):
+            cache.sample_activity(256)
+        del kernel.active[0]
+        with pytest.raises(OSError):
+            cache.sample_activity(512)
+        assert cache.resize(512)
+        kernel.fail = "sample"
+        with pytest.raises(OSError, match="sample failed"):
+            cache.sample_activity(512)
+        kernel.inner = (6, 4, 64, 256)
+        with pytest.raises(OSError, match="page ABI"):
+            cache.sample_activity(512)
+
+
+@pytest.mark.parametrize("mask", [None, b"", b"0-1", b"0-1,2-\n", b"0-3,3\n", b"3-2\n",
+                                  b"-1\n", b"0-9999999999\n"])
+def test_unknown_possible_cpus_never_issues_percpu_lookup(kernel, mask):
+    with closing(maps.BpfTcpCacheMap("tcp_fast")) as cache:
+        assert cache.resize(256)
+        if mask is None:
+            kernel.possible.unlink()
+        else:
+            kernel.possible.write_bytes(mask)
+        with pytest.raises((OSError, ValueError)):
+            cache.sample_activity(256)
+        assert not kernel.samples

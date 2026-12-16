@@ -95,8 +95,11 @@ def check(pin, ns, iface, local4, other4, local6, other6):
                 assert first != bytes(8)
                 # Select a real connection whose hash lands on the last page
                 # at every supported capacity, including page 15 at 4096.
+                # At the smallest size, also land on a sampled slot.
+                sampled = {4 * i + (13 * i) % 4 for i in range(64)}
                 source = next(p for p in range(49000, 59000)
-                              if cache_index(4096, src, dst, p, port) >= 3840)
+                              if cache_index(4096, src, dst, p, port) >= 3840
+                              and cache_index(256, src, dst, p, port) in sampled)
                 with connection(ns, family, socket.SOCK_STREAM, local, other, port, source) as (reply, _, conn):
                     reply()
                     sport = conn.getpeername()[1]
@@ -123,6 +126,20 @@ def check(pin, ns, iface, local4, other4, local6, other6):
                             local, slots, sport, cache_id, runtime.get_cfg_flags(), stored, first, hints.read()[port])
                         assert cache.resize(slots) and outer.read(page) == struct.pack("=I", cache_id)
                         assert program.run(reverse) == XDP_PASS
+                    # One fill and two hits touch one slot on the current CPU.
+                    # Neither confirmed replies nor manual mode should count.
+                    settings("auto")
+                    hints.write(bytes(65536))
+                    prior = cache.sample_activity(256)
+                    assert program.run(reverse) == XDP_PASS and cache.sample_activity(256) == prior
+                    assert program.run(frame, 3) == XDP_PASS
+                    latest = cache.sample_activity(256)
+                    changes = [(i, (b - a) & 0xffffffff) for i, (old, new) in enumerate(zip(prior, latest))
+                               for a, b in zip(old, new) if a != b]
+                    assert changes == [(cpu, 3)], changes
+                    settings(256)
+                    assert program.run(frame) == XDP_PASS and cache.sample_activity(256) == latest
+                    print(f"{local}: auto counts fills and hits, excludes replies and fixed mode")
                     settings(256, enabled=False)
                     hints.write(bytes(65536))
                     assert program.run(frame) == XDP_PASS and hints.read()[port] == 0
