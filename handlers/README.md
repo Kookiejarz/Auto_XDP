@@ -188,6 +188,19 @@ program types when loading the object together. The entries share maps declared
 in that object. Protocol parsing, dialogue validation and protocol state belong
 in the handler, not the firewall or generic TC dispatcher.
 
+Port handlers receive complete IP packets. With tracked IP fragments
+enabled, the firewall blocks fragmented service traffic on ports bound
+to a handler or protection profile. The loader sets a `frag_handlers`
+entry before publishing a TCP or UDP port handler and clears it only
+after verifying removal. This also covers ingress-only programs and
+rollback. Use the managed loader when tracking fragments. Writing the
+program array directly leaves the companion map out of sync.
+
+The fragment counters extend the shared `pkt_counters` array from 69 to
+77 entries. Rebuild custom objects that declare this map with the new SDK
+headers before upgrading, even if you keep fragment tracking off. The
+loader checks the full map layout before it publishes a handler.
+
 ```c
 #include "xdp_slot_ctx.h"
 #include "tc_handler_ctx.h"

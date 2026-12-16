@@ -104,9 +104,10 @@ def test_unprivileged_counter_read_hints_a_command_sudo_can_run(tmp_path, os_rel
     assert str(failure.value).endswith(f"(reading pinned BPF maps needs root; try: sudo {command} stats)")
 
 
-def test_ipv6_fragment_header_is_always_fail_closed():
+def test_ipv6_fragment_header_never_falls_through_to_transport_parsing():
     source = (REPO_ROOT / "bpf/include/parse.h").read_text()
     fragment_case = source.split("case IPPROTO_FRAGMENT", 1)[1].split("default:", 1)[0]
 
-    assert "frag_off_flags &" not in fragment_case
-    assert "return IPV6_FRAG_DROP_SENTINEL;" in fragment_case
+    assert "remaining < 8" in fragment_case
+    assert "return IPPROTO_FRAGMENT;" in fragment_case
+    assert "*trans_data +=" not in fragment_case

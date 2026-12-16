@@ -651,18 +651,22 @@ def handler_egress_id(root: Path, kind: int, key: int) -> int | None:
 
 
 def set_handler_egress(root: Path, kind: int, key: int, program_id: int | None) -> None:
+    _set_handler_marker(root / "handler_egress", kind, key, program_id)
+
+
+def _set_handler_marker(table: Path, kind: int, key: int, program_id: int | None) -> None:
+    encoded = struct.pack("=II", kind, key)
     cmd = ["bpftool", "map", "update" if program_id is not None else "delete",
-           "pinned", str(root / "handler_egress"),
-           "key", *_bpf_key_u32(kind), *_bpf_key_u32(key)]
+           "pinned", str(table), "key", *map(str, encoded)]
     if program_id is not None:
-        cmd.extend(["value", *_bpf_key_u32(program_id)])
-        run_checked(cmd, "Failed to publish handler egress capability")
+        cmd.extend(["value", *map(str, struct.pack("=I", program_id))])
+        run_checked(cmd, f"Failed to publish {table.name} entry")
     else:
         result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode and handler_egress_id(root, kind, key) is not None:
-            raise RuntimeError("Failed to remove handler egress capability")
-    if handler_egress_id(root, kind, key) != program_id:
-        raise RuntimeError("Handler egress capability verification failed")
+        if result.returncode and _pinned_u32_lookup(table, encoded) is not None:
+            raise RuntimeError(f"Failed to remove {table.name} entry")
+    if _pinned_u32_lookup(table, encoded) != program_id:
+        raise RuntimeError(f"Handler marker verification failed: {table.name}")
 
 
 def transactional_handler_pair(
@@ -714,6 +718,26 @@ def program_array_binding(table: Path, key: int, name: str = "prog") -> ProgramB
     return ProgramBinding(name, read, write)
 
 
+def _guard_port_fragments(
+    ingress: ProgramBinding, table: Path, kind: int, key: int,
+) -> ProgramBinding:
+    """Keep fragments blocked while any port handler can receive traffic.
+
+    The guard also covers handlers with no TC entry. Couple both writes in
+    one binding so rollback uses the same order even after a partial load.
+    """
+    def write(pin: Path | None, program_id: int | None) -> None:
+        if program_id is not None:
+            _set_handler_marker(table, kind, key, program_id)
+        ingress.write(pin, program_id)
+        if program_id is None:
+            if ingress.read() is not None:
+                raise RuntimeError("Port handler is still active, retaining fragment guard")
+            _set_handler_marker(table, kind, key, None)
+
+    return ProgramBinding(ingress.name, ingress.read, write)
+
+
 def _transactional_handler_pair(
     handler_map: Path, key: int, candidate_dir: Path | None, live_dir: Path,
 ) -> None:
@@ -728,7 +752,15 @@ def _transactional_handler_pair(
         if candidate_dir is not None:
             shutil.rmtree(candidate_dir, ignore_errors=True)
         raise RuntimeError("Handler egress maps are incomplete; active pins retained")
-    bindings = [program_array_binding(handler_map, key)]
+    ingress = program_array_binding(handler_map, key)
+    guard = root / "frag_handlers"
+    if kind in (2, 3):
+        if guard.exists():
+            ingress = _guard_port_fragments(ingress, guard, kind, key)
+        elif (root / "frag_cache").exists() and candidate_dir is not None:
+            shutil.rmtree(candidate_dir, ignore_errors=True)
+            raise RuntimeError("Missing port handler fragment guard, active pins retained")
+    bindings = [ingress]
     if not single_entry_only:
         bindings += [
             ProgramBinding("egress", lambda: handler_egress_id(root, kind, key),

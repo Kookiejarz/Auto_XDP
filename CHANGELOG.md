@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Added
+- XDP counts IPv4 and IPv6 fragments by position. The opt-in
+  `firewall.ip_fragments = "tracked"` mode admits ordered UDP and established
+  TCP fragments under current policy and leaves reassembly to Linux. Managed
+  port handlers and TCP profiles continue to reject fragmented service
+  traffic. The default remains `"drop"`. Upgrade the BPF program and maps
+  together for the new fragment state, handler bindings and counters.
+  Rebuild custom handlers that declare `pkt_counters` with the matching
+  SDK headers before upgrading.
+
 ### Fixed
 - The installer checks all three staged shell entry points individually.
   Upgrades check target XDP ownership before choosing a backend and preserve

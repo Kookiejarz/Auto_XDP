@@ -20,7 +20,7 @@ COUNTERS = (
     ("UDP_DROP", "summary", "UDP packet dropped; legacy event has no specific cause"),
     ("IPV4_OTHER", "summary", "IPv4 control or other protocol processing"),
     ("IPV6_OTHER", "summary", "IPv6 control or other protocol processing"),
-    ("FRAG_DROP", "packet", "IP fragments are not admitted by this firewall"),
+    ("FRAG_DROP", "packet", "IP fragment rejected by the firewall"),
     ("NON_IP", "summary", "Non-IP Ethernet traffic"),
     ("TCP_RESERVED", "reserved", "Reserved legacy counter"),
     ("ICMP_DROP", "rate", "ICMP echo request token bucket exhausted"),
@@ -82,6 +82,14 @@ COUNTERS = (
     ("ICMP_REPLY_UNTRACKED", "policy", "Echo reply has no matching confirmed Linux conntrack request"),
     ("EVENT_RATE_LIMITED", "telemetry", "Eligible drop events not recorded because the per-CPU event budget was spent"),
     ("EVENT_ALLOW_RATE_LIMITED", "telemetry", "Eligible allow events not recorded because the per-CPU allow-event budget was spent"),
+    ("FRAG_FIRST", "packet", "First IP fragment seen"),
+    ("FRAG_MIDDLE", "packet", "Intermediate IP fragment seen"),
+    ("FRAG_LAST", "packet", "Final IP fragment seen"),
+    ("FRAG_ATOMIC", "packet", "IPv6 atomic fragment seen"),
+    ("FRAG_PASS", "packet", "IP fragment admitted to the Linux network stack"),
+    ("FRAG_INVALID", "packet", "Malformed or unsupported fragment header or length"),
+    ("FRAG_STATE_MISS", "packet", "Fragment association missing, expired, conflicting or out of sequence"),
+    ("FRAG_PROTECTED", "packet", "Fragment requires a complete packet for handler or profile inspection"),
 )
 
 _LEGACY_LABELS = {
@@ -100,7 +108,7 @@ PROTO_NAMES = {1: "ICMP", 6: "TCP", 17: "UDP", 41: "6in4", 47: "GRE", 50: "ESP",
 # never as a replacement for dedicated packet/drop totals.
 DROP_INDEXES = frozenset({2, 4, 7, 10, 11, 12, 13, *range(14, 22), 24, 25, 26,
                           27, 29, 30, 31, 34, 35, 37, 41, 42, 43, 44, 46, 47,
-                          48, 49, 50, 51, 52, 53, 55, 63, 64, 65, 66})
+                          48, 49, 50, 51, 52, 53, 55, 63, 64, 65, 66, 74, 75, 76})
 
 
 def reason_info(reason: int | str) -> dict[str, str]:

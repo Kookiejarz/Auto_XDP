@@ -11,6 +11,8 @@
 #include "include/parse.h"
 #include "include/slots.h"
 #include "include/linux_conntrack.h"
+#include "include/udp_policy.h"
+#include "include/fragments.h"
 
 /* --- Protocol dispatch functions --- */
 
@@ -52,7 +54,7 @@ static __always_inline int check_tcp_policy(
     __u32 bogon_source)
 {
     struct tcp_endpoint_policy endpoint_policy = {};
-    enum linux_ct_class ct_class = linux_ct_classify(ctx, key, IPPROTO_TCP);
+    enum linux_ct_class ct_class = linux_ct_classify(ctx, key, IPPROTO_TCP, false);
 
     if (ct_class == LINUX_CT_REPLY) {
         count(CNT_TCP_PASS);
@@ -160,12 +162,6 @@ static __always_inline int check_tcp_ipv4(
     bool pure_ack = tcp_pure_ack(tcp_flags, l4_len, tcp->doff);
     fill_flow_key_v4(&key, ip->saddr, ip->daddr, tcp->source, tcp->dest);
 
-    // Malformed-packet check already ran above; fragments dropped before we arrive.
-    if ((tcp_flags & TCP_FLAG_SYN) && !(tcp_flags & TCP_FLAG_ACK)) {
-        // Trust and ACLs can bypass mitigation, but never create exposure.
-        // The shared TCP path below remains the authorization boundary.
-    }
-
     return check_tcp_policy(ctx, &key, tcp_flags, pure_ack,
                             dest_port, l3_off, inner_off, bogon_source);
 }
@@ -198,14 +194,33 @@ static __always_inline int check_tcp_ipv6(
     bool pure_ack = tcp_pure_ack(tcp_flags, l4_len, tcp->doff);
     fill_flow_key_v6(&key, &ipv6->saddr, &ipv6->daddr, tcp->source, tcp->dest);
 
-    // Malformed-packet check already ran above; fragments dropped before we arrive.
-    if ((tcp_flags & TCP_FLAG_SYN) && !(tcp_flags & TCP_FLAG_ACK)) {
-        // Trust and ACLs can bypass mitigation, but never create exposure.
-        // The shared TCP path below remains the authorization boundary.
-    }
-
     return check_tcp_policy(ctx, &key, tcp_flags, pure_ack,
                             dest_port, l3_off, inner_off, bogon_source);
+}
+
+static __always_inline int check_udp_policy(
+    struct xdp_md *ctx, struct flow_key *key, __u16 l3_off, __u16 inner_off,
+    __u32 pkt_bytes, __u32 bogon_source)
+{
+    if (linux_ct_reply(ctx, key, IPPROTO_UDP)) {
+        count(CNT_UDP_PASS);
+        return XDP_PASS;
+    }
+    if (bogon_source && !flow_source_trusted(key))
+        return drop_bogon_source(ctx, key, IPPROTO_UDP);
+    __u64 now = bpf_ktime_get_ns();
+    __u8 reason = udp_service_policy(ctx, key, now, pkt_bytes, false);
+    if (!reason)
+        try_udp_port_dispatch(ctx, key, l3_off, inner_off, bpf_ntohs(key->dport));
+    else if (reason != CNT_UDP_PASS) {
+        count(reason);
+        count(CNT_UDP_DROP);
+        emit_drop(ctx, IPPROTO_UDP, key->family, key->saddr, key->daddr,
+                  key->sport, key->dport, reason, now);
+        return XDP_DROP;
+    }
+    count(CNT_UDP_PASS);
+    return XDP_PASS;
 }
 
 static __always_inline int check_udp_ipv4(
@@ -215,7 +230,6 @@ static __always_inline int check_udp_ipv4(
 {
     struct udphdr *udp = trans_data;
     struct flow_key key;
-    struct udp_validation_key_v4 validation_key;
 
     if (l4_len < sizeof(*udp) || (void *)(udp + 1) > data_end)
         return drop_unclassified(ctx, CNT_PACKET_TRUNCATED);
@@ -231,119 +245,9 @@ static __always_inline int check_udp_ipv4(
         return XDP_DROP;
     }
 
-    __u32 dest_port = (__u32)bpf_ntohs(udp->dest);
-    __u64 pkt_bytes = (__u64)bpf_ntohs(ip->tot_len);
-    struct udp_port_policy_cfg *policy;
-
     fill_flow_key_v4(&key, ip->saddr, ip->daddr, udp->source, udp->dest);
-    if (linux_ct_reply(ctx, &key, IPPROTO_UDP)) {
-        count(CNT_UDP_PASS);
-        return XDP_PASS;
-    }
-    if (bogon_source && !is_trusted_v4(ip->saddr))
-        return drop_bogon_source(ctx, &key, IPPROTO_UDP);
-    __u64 now = bpf_ktime_get_ns();
-    struct xdp_runtime_cfg *cfg = runtime_cfg();
-    fill_udp_validation_key_v4(&validation_key, &key);
-
-    if (!endpoint_scope_allowed(ctx, key.family, IPPROTO_UDP, key.daddr, dest_port) ||
-        !udp_exposure_allowed(ctx, dest_port)) {
-        count(CNT_PORT_NOT_AUTHORIZED);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV4, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_PORT_NOT_AUTHORIZED, now);
-        return XDP_DROP;
-    }
-
-    // Trusted sources bypass the threat-intel blocklist and all rate limits at
-    // all times — mirrors the TCP path, where a trusted SYN returns before the
-    // AbuseIPDB/handler-block checks ever run.
-    if (is_trusted_v4(ip->saddr)) {
-        count(CNT_UDP_PASS);
-        return XDP_PASS;
-    }
-
-    if (abuseipdb_active() && is_abuseipdb_v4(ip->saddr)) {
-        count(CNT_ABUSEIPDB_DROP);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV4, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_ABUSEIPDB_DROP, now);
-        return XDP_DROP;
-    }
-
-    {
-        // Reached only by untrusted sources (trusted returned above), so the
-        // global UDP rate block applies unconditionally here.
-        __u32 rl_key = 0;
-        struct udp_percpu_local *local_pre = bpf_map_lookup_elem(&udp_percpu_acc, &rl_key);
-        if (local_pre && udp_global_block_fast_path(local_pre, now) == XDP_DROP) {
-            count(CNT_UDP_GLOBAL_RATE_DROP);
-            count(CNT_UDP_DROP);
-            emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV4, key.saddr, key.daddr,
-                      key.sport, key.dport, (__u8)CNT_UDP_GLOBAL_RATE_DROP, now);
-            return XDP_DROP;
-        }
-    }
-
-    {
-        __u64 *valid_until = bpf_map_lookup_elem(&udp_hv4, &validation_key);
-        if (valid_until && now < *valid_until) {
-            count(CNT_UDP_PASS);
-            return XDP_PASS;
-        }
-    }
-
-    {
-        struct trusted_v4_key tk = { .prefixlen = 32, .addr = ip->saddr };
-        struct acl_val *av = bpf_map_lookup_elem(&udp_acl_v4, &tk);
-        if (av && acl_port_match(av, dest_port)) {
-            count(CNT_UDP_PASS);
-            return XDP_PASS;
-        }
-    }
-
-    if (is_handler_blocked(&key)) {
-        count(CNT_HANDLER_BLOCK_DROP);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV4, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_HANDLER_BLOCK_DROP, now);
-        return XDP_DROP;
-    }
-    policy = bpf_map_lookup_elem(&udp_port_policies, &dest_port);
-    if (udp_rate_check(
-            &key, now, dest_port,
-            policy ? policy->rate_max : 0,
-            policy ? policy->source_prefix_v4 : 32,
-            policy ? policy->source_prefix_v6 : 128,
-            cfg) == XDP_DROP) {
-        count(CNT_UDP_RATE_DROP);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV4, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_UDP_RATE_DROP, now);
-        return XDP_DROP;
-    }
-    if (udp_agg_rate_check(
-            &key, now, dest_port, pkt_bytes,
-            policy ? policy->agg_rate_max : 0,
-            policy ? policy->source_prefix_v4 : 32,
-            policy ? policy->source_prefix_v6 : 128,
-            cfg) == XDP_DROP) {
-        count(CNT_UDP_AGG_RATE_DROP);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV4, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_UDP_AGG_RATE_DROP, now);
-        return XDP_DROP;
-    }
-    if (udp_global_rate_check(now, pkt_bytes, cfg) == XDP_DROP) {
-        count(CNT_UDP_GLOBAL_RATE_DROP);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV4, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_UDP_GLOBAL_RATE_DROP, now);
-        return XDP_DROP;
-    }
-    try_udp_port_dispatch(ctx, &key, l3_off, inner_off, dest_port);
-    count(CNT_UDP_PASS);
-    return XDP_PASS;
+    return check_udp_policy(ctx, &key, l3_off, inner_off,
+                            bpf_ntohs(ip->tot_len), bogon_source);
 }
 
 static __always_inline int check_udp_ipv6(
@@ -353,8 +257,6 @@ static __always_inline int check_udp_ipv6(
 {
     struct udphdr *udp = trans_data;
     struct flow_key key;
-    struct udp_validation_key_v6 validation_key;
-    struct udp_port_policy_cfg *policy;
 
     if (l4_len < sizeof(*udp) || (void *)(udp + 1) > data_end)
         return drop_unclassified(ctx, CNT_PACKET_TRUNCATED);
@@ -371,113 +273,9 @@ static __always_inline int check_udp_ipv6(
         return XDP_DROP;
     }
 
-    __u32 dest_port = (__u32)bpf_ntohs(udp->dest);
-    __u64 pkt_bytes = (__u64)sizeof(*ipv6) + (__u64)bpf_ntohs(ipv6->payload_len);
-
     fill_flow_key_v6(&key, &ipv6->saddr, &ipv6->daddr, udp->source, udp->dest);
-    if (linux_ct_reply(ctx, &key, IPPROTO_UDP)) {
-        count(CNT_UDP_PASS);
-        return XDP_PASS;
-    }
-    if (bogon_source && !is_trusted_v6(&ipv6->saddr))
-        return drop_bogon_source(ctx, &key, IPPROTO_UDP);
-    __u64 now = bpf_ktime_get_ns();
-    struct xdp_runtime_cfg *cfg = runtime_cfg();
-    fill_udp_validation_key_v6(&validation_key, &key);
-
-
-    if (!endpoint_scope_allowed(ctx, key.family, IPPROTO_UDP, key.daddr, dest_port) ||
-        !udp_exposure_allowed(ctx, dest_port)) {
-        count(CNT_PORT_NOT_AUTHORIZED);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV6, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_PORT_NOT_AUTHORIZED, now);
-        return XDP_DROP;
-    }
-
-    // Trusted sources bypass all rate limits at all times (parallel to the IPv4
-    // path; the AbuseIPDB blocklist is IPv4-only, so there is nothing else to
-    // skip here).
-    if (is_trusted_v6(&ipv6->saddr)) {
-        count(CNT_UDP_PASS);
-        return XDP_PASS;
-    }
-
-    {
-        // Reached only by untrusted sources (trusted returned above), so the
-        // global UDP rate block applies unconditionally here.
-        __u32 rl_key = 0;
-        struct udp_percpu_local *local_pre = bpf_map_lookup_elem(&udp_percpu_acc, &rl_key);
-        if (local_pre && udp_global_block_fast_path(local_pre, now) == XDP_DROP) {
-            count(CNT_UDP_GLOBAL_RATE_DROP);
-            count(CNT_UDP_DROP);
-            emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV6, key.saddr, key.daddr,
-                      key.sport, key.dport, (__u8)CNT_UDP_GLOBAL_RATE_DROP, now);
-            return XDP_DROP;
-        }
-    }
-
-    {
-        __u64 *valid_until = bpf_map_lookup_elem(&udp_hv6, &validation_key);
-        if (valid_until && now < *valid_until) {
-            count(CNT_UDP_PASS);
-            return XDP_PASS;
-        }
-    }
-
-    {
-        struct trusted_v6_key tk;
-        tk.prefixlen = 128;
-        __builtin_memcpy(tk.addr, &ipv6->saddr, 16);
-        struct acl_val *av = bpf_map_lookup_elem(&udp_acl_v6, &tk);
-        if (av && acl_port_match(av, dest_port)) {
-            count(CNT_UDP_PASS);
-            return XDP_PASS;
-        }
-    }
-
-    if (is_handler_blocked(&key)) {
-        count(CNT_HANDLER_BLOCK_DROP);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV6, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_HANDLER_BLOCK_DROP, now);
-        return XDP_DROP;
-    }
-    policy = bpf_map_lookup_elem(&udp_port_policies, &dest_port);
-    if (udp_rate_check(
-            &key, now, dest_port,
-            policy ? policy->rate_max : 0,
-            policy ? policy->source_prefix_v4 : 32,
-            policy ? policy->source_prefix_v6 : 128,
-            cfg) == XDP_DROP) {
-        count(CNT_UDP_RATE_DROP);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV6, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_UDP_RATE_DROP, now);
-        return XDP_DROP;
-    }
-    if (udp_agg_rate_check(
-            &key, now, dest_port, pkt_bytes,
-            policy ? policy->agg_rate_max : 0,
-            policy ? policy->source_prefix_v4 : 32,
-            policy ? policy->source_prefix_v6 : 128,
-            cfg) == XDP_DROP) {
-        count(CNT_UDP_AGG_RATE_DROP);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV6, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_UDP_AGG_RATE_DROP, now);
-        return XDP_DROP;
-    }
-    if (udp_global_rate_check(now, pkt_bytes, cfg) == XDP_DROP) {
-        count(CNT_UDP_GLOBAL_RATE_DROP);
-        count(CNT_UDP_DROP);
-        emit_drop(ctx, IPPROTO_UDP, CT_FAMILY_IPV6, key.saddr, key.daddr,
-                  key.sport, key.dport, (__u8)CNT_UDP_GLOBAL_RATE_DROP, now);
-        return XDP_DROP;
-    }
-    try_udp_port_dispatch(ctx, &key, l3_off, inner_off, dest_port);
-    count(CNT_UDP_PASS);
-    return XDP_PASS;
+    return check_udp_policy(ctx, &key, l3_off, inner_off,
+                            sizeof(*ipv6) + bpf_ntohs(ipv6->payload_len), bogon_source);
 }
 
 /* ICMP token-bucket rate limiter: returns XDP_PASS or XDP_DROP for a packet
@@ -616,14 +414,8 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
             return drop_unclassified(ctx, CNT_PACKET_TRUNCATED);
         __u32 l4_len = ip_len - ip_hlen;
 
-        // Drop IPv4 fragmented packets (rarely needed on personal servers, and fragments can bypass port filtering)
-        if (ip->frag_off & bpf_htons(IP_MF | IP_OFFSET)) {
-            count(CNT_FRAG_DROP);
-            { __u32 s[4] = { (__u32)ip->saddr, 0, 0, 0 };
-              __u32 d[4] = { (__u32)ip->daddr, 0, 0, 0 };
-              emit_drop_lazy(ctx, ip->protocol, CT_FAMILY_IPV4, s, d, 0, 0, (__u8)CNT_FRAG_DROP); }
-            return XDP_DROP;
-        }
+        if (ip->frag_off & bpf_htons(IP_MF | IP_OFFSET))
+            return check_fragment_v4(ctx, ip, data_end, ip_hlen, l4_len);
 
         void *trans_data = (void *)ip + ip_hlen;
 
@@ -748,15 +540,8 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
 
         __u8 nexthdr = skip_ipv6_exthdr(
             &trans_data, data_end, ipv6->nexthdr, payload_len);
-        // 0xFF is our dedicated sentinel for every IPv6 fragment.
-        if (nexthdr == IPV6_FRAG_DROP_SENTINEL) {
-            count(CNT_FRAG_DROP);
-            { __u32 s[4], d[4];
-              __builtin_memcpy(s, &ipv6->saddr, 16);
-              __builtin_memcpy(d, &ipv6->daddr, 16);
-              emit_drop_lazy(ctx, 0, CT_FAMILY_IPV6, s, d, 0, 0, (__u8)CNT_FRAG_DROP); }
-            return XDP_DROP;
-        }
+        if (nexthdr == IPPROTO_FRAGMENT)
+            return check_fragment_v6(ctx, ipv6, trans_data, data_end, payload_len);
         if (nexthdr == IPV6_EXTHDR_MALFORMED_SENTINEL)
             return drop_unclassified(ctx, CNT_IPV6_EXTENSION_INVALID);
         if (nexthdr == IPPROTO_NONE)

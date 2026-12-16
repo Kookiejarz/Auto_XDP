@@ -77,7 +77,15 @@ enum xdp_counter_idx {
     CNT_ICMP_REPLY_UNTRACKED          = 66,
     CNT_EVENT_RATE_LIMITED           = 67,
     CNT_EVENT_ALLOW_RATE_LIMITED     = 68,
-    CNT_MAX                          = 69,
+    CNT_FRAG_FIRST                   = 69,
+    CNT_FRAG_MIDDLE                  = 70,
+    CNT_FRAG_LAST                    = 71,
+    CNT_FRAG_ATOMIC                  = 72,
+    CNT_FRAG_PASS                    = 73,
+    CNT_FRAG_INVALID                 = 74,
+    CNT_FRAG_STATE_MISS              = 75,
+    CNT_FRAG_PROTECTED               = 76,
+    CNT_MAX                          = 77,
 };
 
 struct {

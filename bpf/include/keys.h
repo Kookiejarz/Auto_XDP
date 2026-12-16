@@ -1,6 +1,27 @@
 #pragma once
 #include "common.h"
 
+/* A datagram is local to one ingress interface and inline VLAN stack.
+ * No payload is buffered. Only cursor changes while the entry is live. */
+struct fragment_key {
+    __u32 saddr[4], daddr[4];
+    __u32 ifindex, id;
+    __u32 tags[VLAN_MAX_DEPTH];
+    __u8 family, proto;
+    __u16 pad;
+};
+
+struct fragment_state {
+    __u64 expires_ns;
+    __u32 cursor;  /* high 16 bits: fragment count, low 16: next byte offset */
+    __u32 udp_len;
+    __be16 sport, dport;
+    __u32 pad;
+};
+
+_Static_assert(sizeof(struct fragment_key) == 60, "fragment key ABI");
+_Static_assert(sizeof(struct fragment_state) == 24, "fragment value ABI");
+
 struct udp_validation_key_v4 {
     __be16 sport;
     __be16 dport;

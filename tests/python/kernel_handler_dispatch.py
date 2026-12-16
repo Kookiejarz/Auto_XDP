@@ -140,6 +140,8 @@ def main(root, ns, iface, local4, other4, local6, other6, obj, replacement, disp
                 table = root / f"{proto}_port_handlers"
                 live = handlers.port_handler_dir(root, proto, port)
                 handlers.load_handler_object(table, port, obj, live, handlers.handler_shared_maps(obj, root))
+                marker = struct.pack("=II", 2 if proto == "tcp" else 3, port)
+                assert handlers._pinned_u32_lookup(root / "frag_handlers", marker) == handlers.pinned_program_id(live / "prog")
                 key = struct.pack("=I", port)
                 allow = struct.pack("=IIQQ", 1, 0, 0, 0) if proto == "tcp" else struct.pack("=I", 1)
                 deny = bytes(len(allow))
@@ -193,6 +195,7 @@ def main(root, ns, iface, local4, other4, local6, other6, obj, replacement, disp
                     assert line(proc) == "sent"
                     assert (conn.recv(1024) if proto == "tcp" else conn.recvfrom(1024)[0]) == b"request"
                     old_ids = [handlers.pinned_program_id(live / name) for name in ("prog", "egress")]
+                    assert handlers._pinned_u32_lookup(root / "frag_handlers", marker) == old_ids[0]
                     original_update = handlers.prog_array_update
                     injected = False
 
@@ -214,11 +217,13 @@ def main(root, ns, iface, local4, other4, local6, other6, obj, replacement, disp
                             raise AssertionError("failure injection did not reject replacement")
                     assert injected and metrics(private)[1] == 4, "rollback lost an in-flight state update"
                     assert [handlers.pinned_program_id(live / name) for name in ("prog", "egress")] == old_ids
+                    assert handlers._pinned_u32_lookup(root / "frag_handlers", marker) == old_ids[0]
                     assert handlers._pinned_map_id(private) == state_id
                     reply()
                     assert metrics(private)[1] == 5
                     print(f"IPv{4 if family == 2 else 6} {proto}: live replacement and cross-hook failure rollback preserve map ID and in-flight writes", flush=True)
                     handlers.transactional_handler_pair(table, port, None, live)
+                    assert handlers._pinned_u32_lookup(root / "frag_handlers", marker) is None
                     reply()  # Unload still permits the normal kernel reply.
                 assert not live.exists()
                 print(f"dual handler IPv{4 if family == 2 else 6} {proto}: shared state, asymmetric route, zone/scope revocation, tail miss, unload, chain passed", flush=True)

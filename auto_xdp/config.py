@@ -101,6 +101,7 @@ RATE_LIMIT_SOURCE_PREFIX_V4 = 32
 RATE_LIMIT_SOURCE_PREFIX_V6 = 128
 
 BOGON_FILTER_ENABLED = True
+IP_FRAGMENTS = "drop"
 ISATTACK_MODE = False
 DROP_EVENTS_ENABLED = True
 LOG_LEVEL: str = "warning"
@@ -201,6 +202,8 @@ _DEFAULT_XDP_REQUIRED_MAP_NAMES = (
     "udp_global_rl",
     "xdp_runtime_cfg",
     "udp_percpu_acc",
+    "frag_cache",
+    "frag_handlers",
     "proto_handlers",
     "tcp_profile_handlers",
     "tcp_port_handlers",
@@ -677,7 +680,14 @@ def _normalize_config(cfg: dict) -> dict[str, Any]:
             raise ValueError("modules.syncookie.by_port entries require port and valid mode")
         settings["_SYNCOOKIE_BY_PORT"][port] = mode
 
-    settings["BOGON_FILTER_ENABLED"] = bool(cfg.get("firewall", {}).get("bogon_filter", True))
+    firewall = cfg.get("firewall", {})
+    if not isinstance(firewall, dict):
+        raise ValueError("firewall must be a table")
+    settings["BOGON_FILTER_ENABLED"] = bool(firewall.get("bogon_filter", True))
+    fragments = firewall.get("ip_fragments", settings["IP_FRAGMENTS"])
+    if fragments not in ("drop", "tracked"):
+        raise ValueError("firewall.ip_fragments must be 'drop' or 'tracked'")
+    settings["IP_FRAGMENTS"] = fragments
     ISATTACK = cfg.get("under_attack", {})
     settings["ISATTACK_MODE"] = bool(ISATTACK.get("enabled", False))
     settings["DROP_EVENTS_ENABLED"] = not settings["ISATTACK_MODE"]

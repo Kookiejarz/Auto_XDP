@@ -19,6 +19,11 @@
 # cannot enumerate.
 bogon_filter = true
 
+# XDP only. "drop" rejects IP fragments. "tracked" accepts in-order IPv4
+# and IPv6 fragments for eligible UDP and established TCP flows. XDP checks
+# policy on each fragment and Linux reassembles the datagram.
+ip_fragments = "drop"
+
 [under_attack]
 # Favors survivability under very high packet rates: packet-event telemetry is
 # switched off in the XDP data path to avoid per-packet ring-buffer writes.

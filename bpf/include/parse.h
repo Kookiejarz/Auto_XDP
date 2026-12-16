@@ -78,11 +78,11 @@ static __always_inline __u8 skip_ipv6_exthdr(
             __u8 *hdr = *trans_data;
             if (remaining < 8 || (void *)(hdr + 8) > data_end)
                 return IPV6_EXTHDR_MALFORMED_SENTINEL;
-            return IPV6_FRAG_DROP_SENTINEL;
+            return IPPROTO_FRAGMENT;
         }
         default:
-            // TCP / UDP / ICMPv6 / other: stop traversal
-            return nexthdr;
+            // Preserve the fail-closed treatment of reserved protocol 255.
+            return nexthdr == 255 ? IPV6_EXTHDR_MALFORMED_SENTINEL : nexthdr;
         }
     }
     return IPV6_EXTHDR_MALFORMED_SENTINEL;

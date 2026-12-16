@@ -1,5 +1,7 @@
 """Transactional publication keeps both hook entries and generation pins recoverable."""
 from pathlib import Path
+import struct
+import subprocess
 from unittest import mock
 
 import pytest
@@ -9,7 +11,7 @@ from auto_xdp.admin import handlers
 pytestmark = pytest.mark.component
 
 
-@pytest.fixture(params=["tcp_port_handlers", "proto_handlers"])
+@pytest.fixture(params=["tcp_port_handlers", "udp_port_handlers", "proto_handlers"])
 def pair(tmp_path, request):
     xdp = tmp_path / request.param
     tc, _ = handlers.handler_egress_table(xdp)
@@ -71,6 +73,84 @@ def test_pair_generation_transition(pair, mode):
         assert (live / "private-state").read_text() == "fresh proof"
         assert events.index(("capability", capability["id"])) < events.index((xdp.name, 21))
     assert not list(live.parent.glob("live_rollback_*"))
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_fragment_guard_surrounds_port_handler_lifetime(pair, dual):
+    xdp, tc, live, candidate, state, capability, events = pair
+    guard = xdp.with_name("frag_handlers")
+    guard.touch()
+    if not dual:
+        (candidate / "egress").unlink()
+    kind = {"tcp_port_handlers": 2, "udp_port_handlers": 3}.get(xdp.name)
+    state[guard] = state[xdp] = state[tc] = capability["id"] = None
+
+    def marker(cmd, **kwargs):
+        assert kind is not None
+        assert cmd[:2] == ["bpftool", "map"] and cmd[3:6] == ["pinned", str(guard), "key"]
+        assert bytes(map(int, cmd[6:14])) == struct.pack("=II", kind, 443)
+        if cmd[2] == "update":
+            assert cmd[14] == "value" and bytes(map(int, cmd[15:])) == struct.pack("=I", 21)
+            state[guard] = 21
+        else:
+            assert cmd[2] == "delete" and state[xdp] is None
+            state[guard] = None
+        events.append((guard.name, state[guard]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    with mock.patch.object(handlers.subprocess, "run", side_effect=marker):
+        handlers.transactional_handler_pair(xdp, 443, candidate, live)
+        if kind is not None:
+            assert events.index((guard.name, 21)) < events.index((xdp.name, 21))
+        handlers.transactional_handler_pair(xdp, 443, None, live)
+        if kind is not None:
+            assert events.index((xdp.name, None)) < events.index((guard.name, None))
+    assert state[guard] is None
+
+
+@pytest.mark.parametrize("failure", ["marker", "ingress", "unload"])
+def test_port_guard_rollback_preserves_protection(tmp_path, failure):
+    table, guard = tmp_path / "udp_port_handlers", tmp_path / "frag_handlers"
+    guard.touch()
+    live, candidate = tmp_path / "live", tmp_path / "candidate"
+    for directory, value in [(live, 11), (candidate, 21)]:
+        directory.mkdir()
+        (directory / "prog").write_text(str(value))
+    state = {table: 11, guard: 11}
+
+    def publish(cmd, **kwargs):
+        assert cmd[2] == "update", "guard cleared while a port handler is active"
+        value, = struct.unpack("=I", bytes(map(int, cmd[-4:])))
+        if failure != "marker" or value != 21:
+            state[guard] = value
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def update(_table, _key, pin):
+        value = int(pin.read_text())
+        assert state[guard] == value
+        state[table] = value
+        if value == 21:
+            assert failure == "ingress"
+            raise RuntimeError("injected failure after publication")
+
+    with mock.patch.object(handlers, "pinned_program_id", side_effect=lambda pin: int(pin.read_text())), \
+         mock.patch.object(handlers, "_pinned_u32_lookup", side_effect=lambda path, key: state[path]), \
+         mock.patch.object(handlers, "prog_array_update", side_effect=update), \
+         mock.patch.object(handlers, "prog_array_delete", return_value=False), \
+         mock.patch.object(handlers.subprocess, "run", side_effect=publish), \
+         pytest.raises(RuntimeError, match="previous generation restored"):
+        handlers.transactional_handler_pair(table, 443, None if failure == "unload" else candidate, live)
+    assert state[table] == state[guard] == 11
+    assert (live / "prog").read_text() == "11"
+
+
+def test_incomplete_fragment_maps_prevent_port_publication(tmp_path):
+    (tmp_path / "frag_cache").touch()
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    with pytest.raises(RuntimeError, match="fragment guard"):
+        handlers.transactional_handler_pair(tmp_path / "tcp_port_handlers", 443, candidate, tmp_path / "live")
+    assert not candidate.exists()
 
 
 @pytest.mark.parametrize("failure", ["tc-update", "capability", "xdp-update", "rename", "post-rename"])

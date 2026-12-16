@@ -25,6 +25,26 @@ struct {
     __uint(map_flags, BPF_F_NO_PREALLOC);
 } trusted_ipv6 SEC(".maps");
 
+/* All CPUs can receive pieces of the same datagram. Only an admitted
+ * first fragment may allocate an entry, and eviction fails closed. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, struct fragment_key);
+    __type(value, struct fragment_state);
+} frag_cache SEC(".maps");
+
+/* Ingress-only handlers also require a complete transport packet. A
+ * PROG_ARRAY cannot be queried from XDP, so the loader publishes this
+ * companion before installing the program and clears it after removal. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 131072);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct handler_route_key);
+    __type(value, __u32);
+} frag_handlers SEC(".maps");
+
 // Shared SCTP whitelist map for the optional stateless slot handler.
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);

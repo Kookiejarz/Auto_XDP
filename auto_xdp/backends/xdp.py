@@ -51,6 +51,7 @@ from auto_xdp.bpf.maps import (
     XDP_CFG_FLAG_SLOT_DROP,
     XDP_CFG_FLAG_ECN_REFUSED,
     XDP_CFG_FLAG_ICMP_REPLY,
+    XDP_CFG_FLAG_TRACKED_FRAGMENTS,
 )
 from auto_xdp.policy import derived_syncookie_port_rate, rate_map_entries_v6
 from auto_xdp.discovery import links
@@ -98,6 +99,8 @@ def _compute_cfg_flags(desired: BackendProjection) -> int:
         flags |= XDP_CFG_FLAG_SLOT_DROP
     if desired.config.ICMP_REPLY_ENABLED:
         flags |= XDP_CFG_FLAG_ICMP_REPLY
+    if desired.config.IP_FRAGMENTS == "tracked":
+        flags |= XDP_CFG_FLAG_TRACKED_FRAGMENTS
     return flags
 
 

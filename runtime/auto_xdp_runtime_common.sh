@@ -714,6 +714,8 @@ xdp_required_map_names() {
 	icmp_deny
 	udp_global_rl
 	udp_percpu_acc
+	frag_cache
+	frag_handlers
 	tcp_port_policies
 	tcp_synck_policy
 	sync_run_cfg

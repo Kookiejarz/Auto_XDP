@@ -666,6 +666,8 @@ PY
     _assert_map_abi udp_percpu_acc percpu_array 4 16 1 || return 1
     _assert_map_abi byte_counters percpu_array 4 32 1 || return 1
     _assert_map_abi evt_budget percpu_array 4 24 1 || return 1
+    _assert_map_abi frag_cache lru_hash 60 24 16384 || return 1
+    _assert_map_abi frag_handlers hash 8 4 131072 || return 1
     _assert_map_abi icmp_tb array 4 24 1 || return 1
     _assert_map_abi icmp_deny percpu_array 4 16 1 || return 1
     # Sized for the largest AbuseIPDB list twice over; the launcher reloads a
@@ -693,6 +695,23 @@ test_icmp_rate_limit_contract() {
     ip link set dev "$_VETH" xdpgeneric off || return 1
     PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_flood_paths.py" \
         icmp "$_PIN_DIR" "$_VETH"
+}
+
+test_fragment_sockets() {
+    PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_fragment_sockets.py" \
+        "$_PIN_DIR" "$_NS" "$_VETH"
+}
+
+test_fragment_native_sockets() {
+    ip link set dev "$_VETH" xdpgeneric off || return 1
+    ip link set dev "$_VETH" xdpdrv pinned "$_PIN_DIR/prog" || return 1
+    test_fragment_sockets
+}
+
+test_ip_fragments() {
+    ip link set dev "$_VETH" xdpgeneric off || return 1
+    PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tests/python/kernel_ip_fragments.py" \
+        "$_PIN_DIR" "$_VETH"
 }
 
 test_ip_packet_lengths() {

@@ -266,8 +266,49 @@ cross-namespace/container routing requires separately verified hook placement.
 The XDP backend requires Linux conntrack lookup kfuncs; unavailable
 profile protection remains closed. Optional SYN-cookie request-socket handoff
 also rejects NAT or unverifiable NAT state in its network namespace, since NAT
-LOCAL_IN can clear the assignment before TCP consumes it. Auto XDP does not
-implement IP fragment reassembly.
+LOCAL_IN can clear the assignment before TCP consumes it.
+
+### IP fragments
+
+The XDP backend counts first, middle, final and IPv6 atomic fragments before
+applying `firewall.ip_fragments`. The default is `"drop"`. Set it to
+`"tracked"` to admit **ordered** fragments for UDP and established TCP.
+This switch leaves the nftables backend unchanged. Upgrade the XDP program
+and its maps before enabling it. Subsequent mode changes use the normal
+daemon configuration reload.
+
+The first fragment must contain a complete transport header. Each piece goes
+through the source and conntrack checks. Inbound service traffic must still
+match current interface, address and port rules. UDP rate limits charge each
+eligible piece at its actual IP length. A UDP header's length must match the
+end of the final piece. TCP needs a confirmed, established Linux conntrack
+entry and an ACK with neither SYN nor RST. Service ports with an Auto XDP
+port handler or TCP profile reject fragmented input, including IPv6 atomic
+packets. Keep the default if you load custom programs outside Auto XDP.
+
+The shared `frag_cache` LRU holds up to 16,384 associations, keyed by IP
+family, addresses, protocol, datagram ID, ingress interface and visible VLAN
+stack. Each record holds ports, UDP length, an expiry and a byte cursor.
+Only an authorized first piece creates a record. An atomic update advances
+the cursor on each accepted continuation. A final piece closes the record.
+Duplicate IDs remain unavailable until expiry or eviction. The two-second
+deadline starts at the first piece and never extends. Missing state, gaps,
+overlaps, repeated pieces and datagrams exceeding 128 pieces fail closed.
+An IPv6 atomic packet is checked independently and uses no cache entry.
+
+Tracked packets require a fixed IPv4 header or a direct IPv6 Fragment
+header followed by TCP or UDP. Other fragmented protocols, IPv4 options
+and additional IPv6 extension headers remain blocked. Linux buffers the
+payload and performs reassembly and final transport validation. Enable
+tracking only where needed, as incomplete datagrams consume kernel
+reassembly resources and reordered traffic can be lost. This setting does
+not add TCP stream reassembly or cross-packet application inspection.
+
+`axdp stats` reports `FRAG_FIRST`, `FRAG_MIDDLE`, `FRAG_LAST` and
+`FRAG_ATOMIC` for detection, and `FRAG_PASS` and `FRAG_DROP` for decisions.
+Detailed rejection counters include `FRAG_INVALID`, `FRAG_STATE_MISS`,
+`FRAG_PROTECTED` and the relevant existing policy or rate-limit reasons.
+These overlap with the decision counters.
 
 ## Safety rules
 

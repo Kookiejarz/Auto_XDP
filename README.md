@@ -190,6 +190,11 @@ Auto XDP now synchronizes allow rules for approved listeners as they appear and
 disappear. You can check the effective policy with `sudo axdp ports` and open
 the live dashboard with `sudo axdp tui`.
 
+XDP drops IP fragments by default. If a service needs fragmented UDP or
+established TCP traffic, set `ip_fragments = "tracked"` in the existing
+`[firewall]` section of `/etc/auto_xdp/config.toml`. Review the
+[ordering and handler restrictions](architecture.md#ip-fragments) first.
+
 ## More screenshots
 
 More views from the XDP session, plus a separate nftables fallback example.

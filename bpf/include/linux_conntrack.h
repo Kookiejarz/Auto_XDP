@@ -107,7 +107,8 @@ enum linux_ct_class {
  * The stack still validates packets after XDP_PASS.
  */
 static __always_inline enum linux_ct_class linux_ct_classify(
-    struct xdp_md *ctx, const struct flow_key *key, __u8 l4proto)
+    struct xdp_md *ctx, const struct flow_key *key, __u8 l4proto,
+    bool require_established_tcp)
 {
     struct bpf_sock_tuple tuple;
     struct bpf_ct_opts___local opts = linux_ct_opts(l4proto);
@@ -117,6 +118,12 @@ static __always_inline enum linux_ct_class linux_ct_classify(
     if (!ct)
         return opts.error == -LINUX_CT_ENOENT ? LINUX_CT_MISS : LINUX_CT_ERROR;
     enum linux_ct_class cls = LINUX_CT_MISS;
+    if (require_established_tcp &&
+        (!(ct->status & IPS_CONFIRMED_LOCAL) ||
+         ct->proto.tcp.state != TCP_CONNTRACK_ESTABLISHED_LOCAL)) {
+        bpf_ct_release(ct);
+        return LINUX_CT_MISS;
+    }
     if (opts.dir == NF_CT_DIR_REPLY) {
         if (ct->status & IPS_CONFIRMED_LOCAL)
             cls = LINUX_CT_REPLY;
@@ -130,7 +137,7 @@ static __always_inline enum linux_ct_class linux_ct_classify(
 static __always_inline bool linux_ct_reply(
     struct xdp_md *ctx, const struct flow_key *key, __u8 l4proto)
 {
-    return linux_ct_classify(ctx, key, l4proto) == LINUX_CT_REPLY;
+    return linux_ct_classify(ctx, key, l4proto, false) == LINUX_CT_REPLY;
 }
 
 static __always_inline void linux_ct_snapshot(
