@@ -187,8 +187,14 @@ sudo axdp enable
 ```
 
 Auto XDP now synchronizes allow rules for approved listeners as they appear and
-disappear. You can check the effective policy with `sudo axdp ports` and open
-the live dashboard with `sudo axdp tui`.
+disappear. Check the effective policy with `sudo axdp ports`. Run `axdp` in
+a terminal to open the live dashboard. The explicit `axdp tui` command still
+works. Use `axdp stats` for a one-time statistics report.
+
+If the installed configuration requires root, the interactive shortcut uses
+passwordless sudo only when already authorized. Otherwise run
+`sudo /usr/local/bin/axdp`. The full path also works on RHEL systems where
+sudo cannot find `/usr/local/bin`.
 
 Press **/** to find a port, service, module, map or page. Try `tcp/443`,
 `nginx` or `draft`. In Requests you can also find a request by ID or

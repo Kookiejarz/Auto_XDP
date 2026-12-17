@@ -897,7 +897,7 @@ test_check_update_exits_cleanly_and_removes_the_downloaded_installer() (
     assert_eq "$(ls -A "$tmpdir/tmp")" "" "downloaded installer left behind"
 )
 
-test_main_loads_configured_ifaces_for_tui() (
+test_main_defaults_to_tui_with_configured_ifaces() (
     source "$REPO_ROOT/axdp"
     use_test_install_paths
     set +e
@@ -917,13 +917,71 @@ import sys
 from auto_xdp.admin.cli import build_parser
 
 args = build_parser().parse_args(sys.argv[2:])
-print(args.iface)
+print(args.command, args.iface)
 PY
     }
 
     local output
+    output=$(main) || return 1
+    assert_eq "$output" "tui lan0 lan1" || return 1
     output=$(main tui) || return 1
-    assert_eq "$output" "lan0 lan1"
+    assert_eq "$output" "tui lan0 lan1" || return 1
+    output=$(main stats) || return 1
+    assert_eq "$output" "stats lan0 lan1" || return 1
+    output=$(main --rates) || return 1
+    assert_eq "$output" "stats lan0 lan1"
+)
+
+test_only_the_bare_installed_dashboard_can_use_passwordless_sudo() (
+    python3 - "$REPO_ROOT/axdp" "$TEST_WORK_DIR" <<'PY'
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+source, root = map(Path, sys.argv[1:])
+config, installed, checkout = root / "config.env", root / "axdp", root / "checkout"
+sudo, log = root / "sudo", root / "calls"
+config.touch(mode=0)
+if os.access(config, os.R_OK):
+    print("SKIP: mode-000 files are readable for this user")
+    sys.exit(0)
+
+# All commands and settings are local to this test, including sudo.
+script = (source.read_text().replace("/etc/auto_xdp/auto_xdp.env", str(config))
+          .replace("/usr/local/bin/axdp", str(installed)).replace("/usr/bin/sudo", shlex.quote(str(sudo))))
+installed.write_text(script)
+checkout.write_text(script)
+sudo.write_text('''#!/bin/sh
+printf '%s\\n' "$*" >> "$LOG"
+if [ "$3" = "-l" ]; then exit "$POLICY"; fi
+exit 42
+''')
+sudo.chmod(0o700)
+master, tty = os.openpty()
+
+def run(*args, command=installed, policy=0, stdin=tty, stdout=tty, status=77):
+    log.write_text("")
+    result = subprocess.run(["bash", command, *args], stdin=stdin, stdout=stdout, stderr=subprocess.PIPE,
+                            env=dict(os.environ, LOG=str(log), POLICY=str(policy)), timeout=5)
+    assert result.returncode == status, result
+    if status == 77:
+        assert b"needs root" in result.stderr, result
+    return log.read_text().splitlines()
+
+probe = f"-n -k -l -- {installed} tui"
+assert run(status=42) == [probe, f"-n -k -- {installed} tui"]
+assert run(policy=1) == [probe]
+assert run(command=checkout) == []
+assert run(stdin=subprocess.DEVNULL) == []
+assert run(stdout=subprocess.DEVNULL) == []
+assert run("tui") == []
+assert run("stats") == []
+assert run("--help", stdout=subprocess.PIPE, status=0) == []
+os.close(tty)
+os.close(master)
+PY
 )
 
 test_main_reports_stale_admin_cli_for_tui() (
@@ -2276,6 +2334,7 @@ test_cli_help_runs_without_runtime_state() (
     local output
     output=$(bash "$REPO_ROOT/axdp" help)
     assert_contains "$output" "Usage: axdp" || return 1
+    assert_contains "$output" "With no arguments, axdp opens the live dashboard (axdp tui)." || return 1
     # The dashboard shows the firewall, not the host's CPU and memory.
     assert_contains "$output" "  tui [args...]          Open the live dashboard (" || return 1
     [[ "$output" != *htop* ]] || { printf 'the dashboard is still described as htop-like\n'; return 1; }
@@ -2379,7 +2438,7 @@ EOF_ROOT_COMMANDS
         _assert_needs_root_hint "$output" "status" || return 1
         output=$(_axdp_main_with_config "$tmpdir" "$config"); status=$?
         _assert_axdp_result 77 "axdp: cannot read $config (permission denied)" "$status" "$output" || return 1
-        _assert_needs_root_hint "$output" "stats" || return 1
+        _assert_needs_root_hint "$output" "tui" || return 1
         [[ ! -e "$tmpdir/python.log" ]] || { printf 'a command ran without its configuration\n'; return 1; }
     done
 

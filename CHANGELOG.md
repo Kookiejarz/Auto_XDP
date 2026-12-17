@@ -5,6 +5,9 @@ All notable changes to this project are documented in this file.
 ## Unreleased
 
 ### Added
+- Running `axdp` without arguments opens the dashboard. Use `axdp stats`
+  for the previous statistics report. The installed shortcut can use an
+  existing passwordless sudo authorization for `axdp tui` in a terminal.
 - In `axdp tui`, **/** finds services, modules, maps and pages. **!** opens
   health issues with suggested next steps. Handler forms now flag drafts,
   show changed values and support **n** for next change and **u** for undo.

@@ -124,7 +124,7 @@ Check-update options:
   Without a terminal and without either option the installer asks nobody: it
   leaves the installation as it is and check-update exits with status 66.
 
-With no command, axdp runs: stats
+With no arguments, axdp opens the live dashboard (axdp tui).
 EOF
 }
 
@@ -1179,7 +1179,7 @@ run_exclude() {
 }
 
 main() {
-    local cmd="${1:-stats}"
+    local cmd="${1:-tui}"
 
     # Help never reads the root-only configuration.
     case "$cmd" in
@@ -1188,8 +1188,16 @@ main() {
             return 0
             ;;
     esac
-    AXDP_INVOCATION="${*:-stats}"
+    AXDP_INVOCATION="${*:-$cmd}"
     load_config
+
+    # Only the installed, interactive, argument-free dashboard may use a
+    # passwordless rule. Never prompt, use cached credentials or forward arguments.
+    if [[ $# -eq 0 && $EUID -ne 0 && $CONFIG_UNREADABLE -eq 1 && -t 0 && -t 1
+          && "$0" == "$AXDP_CMD" && "${BASH_SOURCE[0]}" == "$AXDP_CMD" && -x /usr/bin/sudo ]] \
+            && /usr/bin/sudo -n -k -l -- "$AXDP_CMD" tui >/dev/null 2>&1; then
+        exec /usr/bin/sudo -n -k -- "$AXDP_CMD" tui
+    fi
 
     case "$cmd" in
         stats)
@@ -1197,7 +1205,7 @@ main() {
             run_stats "$@"
             ;;
         tui)
-            shift || true
+            if [[ $# -gt 0 ]]; then shift; fi
             run_tui "$@"
             ;;
         watch)
