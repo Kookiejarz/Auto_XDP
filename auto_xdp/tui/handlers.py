@@ -49,7 +49,8 @@ class HandlerRow:
 class HandlerInventory:
     rows: list[HandlerRow] = field(default_factory=list)
     tables: list[tuple[str, str, int | None]] = field(default_factory=list)
-    status: str = "Waiting for dispatch inventory"
+    status: str = "Reading local catalog"
+    pending: bool = False
 
     def visible_rows(self, show_all: bool) -> list[HandlerRow]:
         return self.rows if show_all else [row for row in self.rows if row.state == "loaded"]
@@ -264,6 +265,13 @@ def collect_handlers(bpf_pin_dir: str, config: dict[str, Any], cache: HandlerCac
     return inventory
 
 
+def collect_catalog(context: handler_catalog.Context, config: dict[str, Any]) -> HandlerInventory:
+    """Read local files only. An empty set of bindings here is not a kernel observation."""
+    inventory = HandlerInventory(status="Local catalog · checking live bindings", pending=True)
+    _include_catalog(inventory, context, config)
+    return inventory
+
+
 def _include_catalog(inventory: HandlerInventory, context: handler_catalog.Context, config: dict[str, Any]) -> None:
     modules = handler_catalog.discover(context, config)
     by_id = {module.id: module for module in modules if not module.error}
@@ -394,12 +402,13 @@ def draw_handlers(win: Any, inventory: HandlerInventory, scroll: int, cursor: in
     active = sum(row.state == "loaded" for row in rows)
     drafts = len({row.module.id for row in rows if row.module and row.draft})
     suffix = f" · {drafts} draft{'s' if drafts != 1 else ''}" if drafts else ""
-    _box(win, f"Handlers & slots / {active} loaded{suffix}", focused=True)
+    count = f"{len(inventory.rows)} listed" if inventory.pending else f"{active} loaded"
+    _box(win, f"Handlers & slots / {count}{suffix}", focused=True)
     status = inventory.status
     if not show_all and status in {"Live dispatch + local module catalog", "Kernel dispatch tables · read only"}:
         status = "Active bindings" if rows else "No active handlers"
     _add(win, 1, 2, status, _color(_CP_MUTED))
-    if not rows and not show_all:
+    if not rows and (inventory.pending or not show_all):
         return
     columns = table_columns(width - 4, (
         Column("name", 18, 3), Column("state", 10, 0), Column("binding", 21, 2),

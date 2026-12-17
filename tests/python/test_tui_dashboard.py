@@ -1184,15 +1184,18 @@ def test_health_keeps_handlers_tab_without_active_modules(width, height):
         _draw(screen, snap, relay, "", 0, 0, "ports", {}, _make_win_set(screen), "all", page=page)
         rows = screen.shown()
         assert "h Handlers" in rows[1]
-        assert "disabled-module" not in "".join(rows)
         if page == "cookie":
+            assert "disabled-module" not in "".join(rows)
             assert "Handlers" not in "".join(rows[header_rows(width):])
             assert "PgUp" not in "".join(rows)
         else:
-            assert "No active handlers" in "".join(rows) and "f show all" in "".join(rows)
+            assert "disabled-module" in "".join(rows) and "available" in "".join(rows)
+            assert "f active" in "".join(rows[:header_rows(width)])
     _draw(screen, snap, relay, "", 0, 0, "ports", {}, _make_win_set(screen), "all",
-          page="handlers", all_handlers=True)
-    assert "disabled-module" in "".join(screen.shown())
+          page="handlers", all_handlers=False)
+    filtered = "".join(screen.shown())
+    assert "disabled-module" not in filtered
+    assert "No active handlers" in filtered and "f show all" in filtered
 
 
 def test_handler_active_filter_opens_the_visible_row_and_keeps_the_catalog(mouse_main, monkeypatch):
@@ -1203,8 +1206,41 @@ def test_handler_active_filter_opens_the_visible_row_and_keeps_the_catalog(mouse
     monkeypatch.setattr(app, "edit_handler", editor)
     draw = mouse_main(TuiSnapshot(handlers=HandlerInventory(rows)),
                       keys_override=[ord("h"), 10, ord("f"), 10, ord("f"), 10])
-    assert [call.args[1].name for call in editor.call_args_list] == ["live", "inactive", "live"]
-    assert not draw.call_args.kwargs["all_handlers"] and draw.call_args.args[1].handlers.rows == rows
+    assert [call.args[1].name for call in editor.call_args_list] == ["inactive", "live", "inactive"]
+    assert draw.call_args.kwargs["all_handlers"] and draw.call_args.args[1].handlers.rows == rows
+    draw.worker.refresh_handlers.assert_not_called()
+
+
+def test_find_handlers_page_reopens_the_full_catalog(mouse_main):
+    snap = TuiSnapshot(handlers=HandlerInventory([HandlerRow("AVAILABLE", 0, None, "demo", "available")]))
+    draw = mouse_main(snap, keys_override=[ord("h"), ord("f"), ord("/"), *"handlers", "\n"])
+    assert [call.kwargs["all_handlers"] for call in draw.call_args_list] == [True, False, True]
+    assert draw.call_args.args[10] == "handlers"
+    draw.worker.refresh_handlers.assert_not_called()
+
+
+def test_reopening_handlers_only_forces_refresh_on_explicit_request(mouse_main):
+    snap = TuiSnapshot(handlers=HandlerInventory([HandlerRow("AVAILABLE", 0, None, "demo", "available")]))
+    draw = mouse_main(snap, keys_override=[ord("h"), ord("o"), ord("h"), ord("r")])
+    assert [call.kwargs["all_handlers"] for call in draw.call_args_list if call.args[10] == "handlers"] == [True] * 3
+    draw.worker.refresh_handlers.assert_called_once_with()
+
+
+@pytest.mark.parametrize("page", ["handlers", "cookie"])
+def test_live_bindings_redraw_before_the_next_dashboard_sample(mouse_main, monkeypatch, page):
+    from auto_xdp.admin.handler_catalog import Module
+    from auto_xdp.tui import app
+    module = Module("icmp", "ICMP", "/icmp.o", "icmp", 1)
+    local = HandlerInventory([HandlerRow("AVAILABLE", 1, None, "ICMP", "available", module=module)])
+    live = HandlerInventory([HandlerRow("ICMP", 1, 57, "ICMP", "loaded", module=module)])
+    first = TuiSnapshot(handlers=local, collected_at=10.)
+    second = replace(first, handlers=live)
+    snapshots = iter([first, second, second])
+    # No timer, user input or network refresh to trigger a redraw.
+    monkeypatch.setattr(app.time, "monotonic", lambda: 10.)
+    draw = mouse_main(first, initial=page, get_snapshot=lambda: next(snapshots), keys_override=[-1] * 3)
+    assert [call.args[1].handlers for call in draw.call_args_list] == [local, live]
+    draw.worker.refresh_handlers.assert_not_called()
 
 
 def test_handler_selection_opens_editor_and_refreshes_inventory(mouse_main, monkeypatch):
@@ -1676,7 +1712,7 @@ def test_header_shortcuts_fit_and_are_clickable_beside_wide_characters(width, pa
         assert "RHEL 10.3 | enp1s0 | READ-ONLY PREVIEW" in rows[0]
         assert "主机" not in rows[0].replace(" ", "")
     shortcuts = rows[1 if width >= 128 else 2]
-    assert {"overview": "Tab focus", "maps": "b bytes", "handlers": "f show all"}[page] in shortcuts
+    assert {"overview": "Tab focus", "maps": "b bytes", "handlers": "f active"}[page] in shortcuts
     assert all(y < header_rows(width) for y, _, _, _ in screen.calls)
     for line in range(header_rows(width)):
         spans = sorted((x, x + sum(map(_cell_width, text))) for y, x, text, _ in screen.calls if y == line and text)
@@ -1842,6 +1878,7 @@ def test_find_selects_without_activating(mouse_main, monkeypatch, query, page):
                       keys_override=[ord("/"), *query, "\n"])
     assert draw.call_count == 1 and draw.call_args.args[10] == page
     if page == "handlers":
+        assert draw.call_args.kwargs["all_handlers"]
         assert draw.call_args.kwargs["handler_cursor"] == 1
     elif page == "maps":
         assert draw.call_args.kwargs["map_highlight"] == "tcp_port_cfg"

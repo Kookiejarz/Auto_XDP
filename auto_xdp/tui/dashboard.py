@@ -337,7 +337,7 @@ def _shortcuts(page: str, focus: str, filtered: bool, detail: bool, map_bytes: b
 
 def _draw_header(stdscr: Any, snap: Any, page: str, clock: str, issues: Sequence[str] | None = None,
                  *, focus: str = "ports", filtered: bool = False, detail: bool = False, map_bytes: bool = False,
-                 all_handlers: bool = False, message: str = "") -> None:
+                 all_handlers: bool = True, message: str = "") -> None:
     """One status strip, one navigation row, and a separate key row only on narrow terminals."""
     h, w = stdscr.getmaxyx()
     action_y, action_x = action_position(w)

@@ -329,9 +329,10 @@ def edit_handler(screen: Any, row: HandlerRow, context: handler_catalog.Context,
     error_scroll = 0
     outcome: Outcome | None = None
     settled_at = 0.0
-    # The configuration saved by the last Apply and the list its state was taken from.
-    applied: dict[str, Any] | None = None
-    listed: HandlerInventory | None = None
+    # A form opened from the local catalog should pick up its first live
+    # binding too. Observation updates the header, never the user's values.
+    listed = shown() if shown is not None and row.kind == "AVAILABLE" else None
+    observed_config = data if listed is not None and listed.pending else None
 
     def unread() -> HandlerInventory | None:
         # The readback failed: the list shown is from before the change, and only one after it is followed.
@@ -340,12 +341,12 @@ def edit_handler(screen: Any, row: HandlerRow, context: handler_catalog.Context,
         screen.clearok(True)
     try:
         while True:
-            if shown is not None and applied is not None and module is not None:
+            if shown is not None and observed_config is not None and module is not None:
                 inventory = shown()
                 if inventory is not listed:
                     listed = inventory
                     try:
-                        seen: Outcome | None = listed_module(module, row, applied, inventory)
+                        seen: Outcome | None = listed_module(module, row, observed_config, inventory)
                     except Exception:
                         seen = None  # As for the readback: a list the module cannot be found in changes nothing here.
                     if seen is not None:
@@ -482,7 +483,7 @@ def edit_handler(screen: Any, row: HandlerRow, context: handler_catalog.Context,
                     if outcome is not None:
                         operation_error = ""
                         row = outcome.row
-                        applied, listed = document.data, seen_in or unread()
+                        observed_config, listed = document.data, seen_in or unread()
                         settled_at = busy.clock() + SETTLE_SECONDS
                 except (OSError, RuntimeError, ValueError) as exc:
                     if isinstance(exc, handler_catalog.ActivationError):
@@ -492,7 +493,7 @@ def edit_handler(screen: Any, row: HandlerRow, context: handler_catalog.Context,
                         baseline = FormBaseline(values.copy(), values.copy(), False, baseline.mode)
                         if failed:
                             # Only the header changes: it must not go on showing the state from before.
-                            applied, after, seen_in = failed[0]
+                            observed_config, after, seen_in = failed[0]
                             row, listed = after.row, seen_in or unread()
                     message = str(exc)
                     result = message

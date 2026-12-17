@@ -20,12 +20,14 @@ def snapshot_env(tmp_path, monkeypatch):
     config.write_text('[policy]\nmode = "audit"\n')
     args = SimpleNamespace(
         iface="ens5", config=str(config), bpf_pin_dir=str(tmp_path / "pins"),
+        install_dir=str(tmp_path / "release"), handlers_dir=str(tmp_path / "custom"),
         run_state_dir=str(tmp_path / "run"), nft_family="inet", nft_table="auto_xdp",
     )
     backend = mock.Mock(side_effect=RuntimeError("No active Auto XDP backend detected."))
     stats = mock.Mock(return_value=([("XDP_TOTAL", 100, 4096)], "42"))
     ports = mock.Mock(return_value=[("TCP", 22, "ssh", "sshd", "-")])
     audit_rows = [{"action": "allow", "protocol": "TCP", "port": 22, "subject": "sshd"}]
+    monkeypatch.setattr("auto_xdp.tui.handlers._query", lambda *args: [])
     monkeypatch.setattr(app, "detect_backend", backend)
     monkeypatch.setattr(app, "collect_stats_rows", stats)
     monkeypatch.setattr(app, "_collect_port_rows", ports)
@@ -67,6 +69,62 @@ def test_inactive_policy_keeps_network_and_audit_monitoring(snapshot_env, mode):
     env.stats.assert_not_called()
     env.ports.assert_not_called()
     env.monitor.configure.assert_called_once_with(iface="ens5")
+
+
+def test_local_handlers_and_live_bindings_publish_without_waiting_for_maps(snapshot_env, monkeypatch):
+    env = snapshot_env
+    env.args.interval = 30
+    env.backend.side_effect = None
+    env.backend.return_value = "xdp"
+    maps_started, maps_done = threading.Event(), threading.Event()
+    checking, checked = threading.Event(), threading.Event()
+    published = threading.Event()
+    live = app.HandlerInventory([app.HandlerRow("ICMP", 1, 57, "ICMP", "loaded")])
+
+    def slow_maps(*args, **kwargs):
+        maps_started.set()
+        assert maps_done.wait(5)
+        return []
+
+    def slow_check(*args):
+        checking.set()
+        assert checked.wait(5)
+        return live
+
+    probe = mock.Mock(side_effect=slow_check)
+    monkeypatch.setattr(app, "_collect_map_usage", slow_maps)
+    monkeypatch.setattr(app, "_handler_inventory", probe)
+    worker = app.SnapshotWorker(env.args)
+    publish = worker._publish_handlers
+
+    def on_publish(inventory, epoch):
+        publish(inventory, epoch)
+        published.set()
+
+    monkeypatch.setattr(worker, "_publish_handlers", on_publish)
+    worker.start()
+    try:
+        assert checking.wait(3) and maps_started.wait(3)
+        local = worker.handlers()
+        assert local.pending and {"ICMP", "SYN Cookie", "Minecraft Java"} <= {r.name for r in local.rows}
+        assert not local.visible_rows(False)
+        worker.show_handlers(True)
+        checked.set()
+        assert published.wait(3)
+        assert worker.handlers() is live and worker.get()[0].collected_at == 0
+        worker.show_handlers(False)
+        worker.show_handlers(True)
+        assert worker.handlers() is live
+        assert not worker._wakeup.is_set()
+        published.clear()
+        worker.refresh_handlers()
+        assert published.wait(3)
+        assert probe.call_count == 2
+    finally:
+        maps_done.set()
+        checked.set()
+        worker.stop()
+    assert not worker._handler_thread.is_alive()
 
 
 def test_graph_clock_runs_during_slow_inventory_and_ignores_inventory_wakeups(snapshot_env, monkeypatch):
@@ -188,6 +246,7 @@ def xdp_inventory(tmp_path, monkeypatch):
     pin.mkdir()
     args = SimpleNamespace(
         iface="ens5", config=str(config), bpf_pin_dir=str(pin),
+        install_dir=str(tmp_path / "release"), handlers_dir=str(tmp_path / "custom"),
         run_state_dir=str(tmp_path / "run"), nft_family="inet", nft_table="auto_xdp",
     )
     kernel = install(monkeypatch, pin)

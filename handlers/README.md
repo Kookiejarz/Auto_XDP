@@ -2,9 +2,11 @@
 
 ## Discover, install and configure
 
-In `axdp tui`, **h Handlers** is always available, even when no modules are
-loaded. It opens with active bindings only. Press **f** to show the full
-catalog or switch back to active bindings. **!** opens issues in either view.
+In `axdp tui`, **h Handlers** shows the full module catalog by default,
+even when no modules are loaded. You can browse the catalog while the TUI
+checks live bindings in the background. Press **f** to limit the list to
+active bindings and **f** again to restore the full catalog. **!** opens
+issues in either view.
 On **c Health**, the SYN Cookie badge shows the runtime switch. A separate
 Handlers row appears only when other handlers are loaded.
 

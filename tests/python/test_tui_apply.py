@@ -705,6 +705,17 @@ def test_after_apply_the_form_follows_the_list_as_the_restarted_controller_loads
     assert not any(call.args[1].module.build_error for call in forms.call_args_list)
 
 
+def test_form_opened_during_discovery_picks_up_live_status_without_losing_edits(form):
+    module = form.setup(rows=[])
+    local = HandlerInventory(pending=True)
+    live = HandlerInventory([loaded(module, 58)])
+    screen = Screen(24, 80, [curses.KEY_RIGHT, -1, 27])
+    snapshots = iter([local, local, live, live])
+    form.edit(screen, shown=lambda: next(snapshots))
+    assert _headers(screen) == ["available · program -", "● loaded · program 58"]
+    assert "1 unsaved" in screen.line(4)
+
+
 def test_the_form_follows_nothing_until_an_apply_has_been_read_back(form, monkeypatch):
     module = form.setup(rows=[])
     screen = Screen(24, 80, [-1, ord("s"), -1, 27])
@@ -822,8 +833,7 @@ def test_the_form_the_real_collector_and_the_real_list_agree_on_a_built_in_modul
     def cycle():
         """What one pass of the collector publishes."""
         epoch = worker._handler_epoch
-        worker._set_result(replace(worker.get()[0], handlers=app._handler_inventory(args, "xdp", "12", listing.HandlerCache())),
-                           "", epoch)
+        worker._publish_handlers(app._handler_inventory(args, "xdp", "12", listing.HandlerCache()), epoch)
 
     def configure(*args, **kwargs):
         kernel.program = 57
@@ -1172,8 +1182,8 @@ def test_the_list_shows_the_new_state_in_the_first_frame_after_the_form_closes(m
         assert shown() is after
         return APPLIED
     monkeypatch.setattr(app, "edit_handler", editor)
-    draw = _dashboard(monkeypatch, tmp_path, [ord("f"), 10, ord("q")], worker)
-    first = draw.call_args_list[1]
+    draw = _dashboard(monkeypatch, tmp_path, [10, ord("q")], worker)
+    first = draw.call_args_list[0]
     assert first.args[1].handlers is after and first.args[3] == APPLIED
     assert worker.calls.index("observe_handlers") < worker.calls.index("refresh_handlers")
     # The page itself then draws the row as loaded, in green.
@@ -1218,8 +1228,7 @@ def test_a_resize_made_in_the_form_or_during_the_operation_is_adopted_by_the_das
         return module if key == ord("i") else ""
     monkeypatch.setattr(app, "install_handler", resized)
     monkeypatch.setattr(app, "edit_handler", resized if key == 10 else lambda *args, **kwargs: "")
-    keys = [ord("f"), key] if key == 10 else [key]
-    draw = _dashboard(monkeypatch, tmp_path, [*keys, ord("q")], Worker(TuiSnapshot(handlers=listed), listed))
+    draw = _dashboard(monkeypatch, tmp_path, [key, ord("q")], Worker(TuiSnapshot(handlers=listed), listed))
     wins = draw.call_args_list[-1].args[8]
     assert (wins.h, wins.w) == (50, 160)
 
@@ -1246,63 +1255,40 @@ def collector(monkeypatch, tmp_path):
 
 
 def test_observing_reads_the_list_afresh_and_publishes_it_at_once(collector):
-    collector._handler_cache.refreshed_at = 123.0
     assert collector.observe_handlers() is collector.fresh
     assert collector.get()[0].handlers is collector.fresh
-    cache = collector.collect.call_args.args[2]
-    assert cache is not collector._handler_cache and cache.refreshed_at is None      # never a cached list
+    assert collector.collect.call_args.args[2].refreshed_at is None
     assert collector.collect.call_args.kwargs["generation"] == "12"
-    assert collector._handler_cache.refreshed_at is None and collector._wakeup.is_set()
-    # A cycle that does not read the list (another page is shown) repeats the collector's copy.
-    assert collector._handler_cache.inventory is collector.fresh
+    assert collector._handler_due > 0 and collector._handler_wakeup.is_set()
     collector._snapshot = TuiSnapshot(backend="inactive", handlers=collector.stale)
     assert collector.observe_handlers().status.startswith("XDP backend inactive · ")
+    assert collector.fresh.status == "Live dispatch + local module catalog"
 
 
-def test_a_collection_begun_before_the_change_cannot_put_the_old_list_back(collector, monkeypatch):
-    monkeypatch.setattr(app.time, "sleep", lambda seconds: None)
-    cycles = []
-
-    def collect_snapshot(*args, **kwargs):
-        cycles.append(kwargs["include_handlers"])
-        cache = kwargs["handler_cache"]
-        if len(cycles) == 1:
-            # Apply finishes, and reads the list back, while this cycle is under way.
-            collector.observe_handlers()
-            cache.inventory, cache.refreshed_at = collector.stale, 99.0        # the cycle's own, older reading
-            return TuiSnapshot(handlers=collector.stale), {}, 0.0
-        collector._stop.set()
-        collector._wakeup.set()
-        return TuiSnapshot(handlers=cache.inventory), {}, 0.0     # as a cycle that leaves the list alone does
-    monkeypatch.setattr(app, "_collect_snapshot", collect_snapshot)
-    published = []
-    set_result = collector._set_result
-
-    def record(snapshot, error, epoch=None):
-        set_result(snapshot, error, epoch)
-        published.append((collector.get()[0].handlers, collector._handler_cache.refreshed_at))
-    collector._set_result = record
-    collector._run()
-    assert published[0] == (collector.fresh, None)      # the stale reading was dropped and will be redone
-    assert len(cycles) == 2                             # at once, not after the interval
-    assert published[1][0] is collector.fresh           # nor does it come back from the collector's own copy
+def test_a_collection_begun_before_the_change_cannot_put_the_old_list_back(collector):
+    epoch = collector._handler_epoch
+    older = collector.get()[0]
+    assert collector.observe_handlers() is collector.fresh
+    collector._publish_handlers(collector.stale, epoch)
+    assert collector.handlers() is collector.fresh
+    collector._set_result(replace(older, collected_at=10), "")
+    assert collector.handlers() is collector.fresh
+    assert collector.get()[0].collected_at == 10
 
 
 def test_a_readback_that_fails_still_keeps_a_collection_under_way_from_showing_the_old_list(collector):
-    collector._handler_cache.refreshed_at = 99.0
     under_way = collector._handler_epoch
     collector.collect.side_effect = OSError("bpftool is missing")
     with pytest.raises(OSError):
         collector.observe_handlers()
-    assert collector._handler_cache.refreshed_at is None            # read again on the next cycle
-    older = HandlerInventory()
-    collector._set_result(TuiSnapshot(handlers=older), "", under_way)
+    assert collector._handler_due == 0 and collector._handler_wakeup.is_set()
+    collector._publish_handlers(HandlerInventory(), under_way)
     assert collector.handlers() is collector.stale is collector.get()[0].handlers
 
 
 def test_the_list_now_shown_is_one_object_until_a_newer_one_is_published(collector):
     assert collector.handlers() is collector.handlers() is collector.stale
-    collector._set_result(TuiSnapshot(handlers=collector.fresh), "", collector._handler_epoch)
+    collector._publish_handlers(collector.fresh, collector._handler_epoch)
     assert collector.handlers() is collector.fresh
 
 
@@ -1310,8 +1296,15 @@ def test_refresh_requests_survive_a_collection_already_under_way(collector):
     before = collector._handler_epoch
     collector.refresh_handlers()
     assert collector._handler_epoch == before + 1
-    collector._handler_cache.refreshed_at = 99.0
-    collector._set_result(TuiSnapshot(handlers=collector.fresh), "", before)
-    assert collector._handler_cache.refreshed_at is None
-    collector._set_result(TuiSnapshot(handlers=collector.fresh), "", collector._handler_epoch)
+    collector._publish_handlers(collector.fresh, before)
+    assert collector.handlers() is collector.stale and collector._handler_due == 0
+    collector._publish_handlers(collector.fresh, collector._handler_epoch)
     assert collector.get()[0].handlers is collector.fresh
+
+
+def test_backend_replacement_invalidates_only_the_old_probe(collector):
+    epoch = collector._handler_epoch
+    collector._set_result(TuiSnapshot(backend="xdp", map_id="13"), "")
+    collector._publish_handlers(collector.fresh, epoch)
+    assert collector.handlers() is collector.stale
+    assert collector._handler_due == 0 and collector._handler_wakeup.is_set()

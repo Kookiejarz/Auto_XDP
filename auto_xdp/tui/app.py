@@ -45,7 +45,8 @@ from auto_xdp.tui.maps import _draw_maps, _cells
 from auto_xdp.tui.layout import Column, header_rows, table_columns, table_line
 from auto_xdp.tui.health import cookie_scroll_limit
 from auto_xdp.tui.handlers import (
-    HandlerCache, HandlerInventory, HandlerRow, collect_handlers, draw_handlers, handler_capacity,
+    HANDLER_REFRESH_INTERVAL, HandlerCache, HandlerInventory, HandlerRow, collect_catalog, collect_handlers,
+    draw_handlers, handler_capacity,
 )
 from auto_xdp.admin import handler_catalog
 from auto_xdp.tui.busy import Interrupted
@@ -125,7 +126,7 @@ class TuiSnapshot:
     network: NetworkMetrics = field(default_factory=NetworkMetrics)
     stats: list[tuple[str, int, int, str]] = field(default_factory=list)
     maps: list[MapUsage] = field(default_factory=list)
-    handlers: HandlerInventory = field(default_factory=HandlerInventory)
+    handlers: HandlerInventory = field(default_factory=lambda: HandlerInventory(pending=True))
     ports: list[tuple[str, int, str, str, str]] = field(default_factory=list)
     excluded: tuple[int, int] = (0, 0)
     under_attack: bool = False
@@ -692,8 +693,8 @@ def _handler_inventory(
         settings = _load_toml(args.config)
     inventory = collect_handlers(args.bpf_pin_dir, settings, cache, generation=map_id,
                                  context=handler_catalog.Context.from_args(args))
-    if backend != "xdp" and "XDP backend inactive" not in inventory.status:
-        inventory.status = "XDP backend inactive · " + inventory.status
+    if backend not in {"xdp", "-"}:
+        return replace(inventory, status="XDP backend inactive · " + inventory.status)
     return inventory
 
 
@@ -865,60 +866,108 @@ class SnapshotWorker:
         self._first_collect = True
         self._include_approvals = False
         self._include_handlers = False
-        self._handler_cache = HandlerCache()
-        # Counts requests for a newer handler list than a collection already under way can give.
+        self._handler_wakeup = threading.Event()
+        self._handler_thread = threading.Thread(target=self._run_handlers, name="auto-xdp-tui-handlers", daemon=True)
+        self._handler_due: float | None = 0.0
+        # An observation started before a refresh or an Apply must not replace its result.
         self._handler_epoch = 0
         graph_interval = getattr(args, "graph_interval", None)
         self.network = NetworkMonitor(self._interval if graph_interval is None else graph_interval)
 
     def start(self) -> None:
         self.network.start()
+        self._handler_thread.start()
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
         self._wakeup.set()
+        self._handler_wakeup.set()
         self.network.stop()
         self._thread.join(timeout=1.0)
+        self._handler_thread.join(timeout=1.0)
 
     def wakeup(self) -> None:
         self._wakeup.set()
 
     def show_approvals(self, enabled: bool) -> None:
         with self._lock:
+            if self._include_approvals == enabled:
+                return
             self._include_approvals = enabled
         self.wakeup()
 
     def show_handlers(self, enabled: bool) -> None:
         with self._lock:
             self._include_handlers = enabled
-        self.wakeup()
+        self._handler_wakeup.set()
+
+    def _invalidate_handlers(self) -> None:
+        # Caller holds _lock. Leave the last usable list on screen.
+        self._handler_epoch += 1
+        self._handler_due = 0.0
+        self._handler_wakeup.set()
 
     def refresh_handlers(self) -> None:
         with self._lock:
-            self._handler_cache.refreshed_at = None
-            self._handler_epoch += 1
-        self.wakeup()
+            self._invalidate_handlers()
+
+    def _publish_handlers(self, inventory: HandlerInventory, epoch: int) -> None:
+        with self._lock:
+            if epoch != self._handler_epoch:
+                return
+            self._snapshot = replace(self._snapshot, handlers=inventory)
+            self._handler_due = time.monotonic() + HANDLER_REFRESH_INTERVAL
 
     def observe_handlers(self) -> HandlerInventory:
-        """Read the handler list now and show it at once; for the thread that has just changed a handler.
-
-        The collector shows a change a cycle later at best, and a cycle
-        already under way may have read the kernel before the change.
-        """
+        """Read back an Apply immediately, superseding any background check."""
         with self._lock:
             backend, map_id = self._snapshot.backend, self._snapshot.map_id
-            # Whether or not this reading succeeds, a cycle under way read before
-            # the change: it must not show its list, and the next one reads again.
-            self._handler_cache.refreshed_at = None
             self._handler_epoch += 1
-        inventory = _handler_inventory(self._args, backend, map_id, HandlerCache())
-        with self._lock:
-            # Also what a cycle that leaves the list alone goes on showing.
-            self._handler_cache.inventory, self._handler_cache.refreshed_at = inventory, None
-            self._snapshot = replace(self._snapshot, handlers=inventory)
-        self.wakeup()
+            epoch = self._handler_epoch
+            self._handler_due = None  # The Apply worker owns the readback.
+        try:
+            inventory = _handler_inventory(self._args, backend, map_id, HandlerCache())
+        except Exception:
+            self.refresh_handlers()
+            raise
+        self._publish_handlers(inventory, epoch)
+        self._handler_wakeup.set()
         return inventory
+
+    def _run_handlers(self) -> None:
+        # Discovery can complete before the first network/map snapshot. Neither
+        # the UI thread nor the stats collector waits for any bpftool calls.
+        try:
+            catalog = collect_catalog(handler_catalog.Context.from_args(self._args), _load_toml(self._args.config))
+        except Exception as exc:
+            catalog = HandlerInventory(status=f"Catalog unavailable · {exc}", pending=True)
+        with self._lock:
+            if self._snapshot.handlers.pending and not self._snapshot.handlers.rows:
+                self._snapshot = replace(self._snapshot, handlers=catalog)
+
+        while not self._stop.is_set():
+            with self._lock:
+                if self._stop.is_set():
+                    return
+                self._handler_wakeup.clear()
+                epoch, due = self._handler_epoch, self._handler_due
+                backend, map_id = self._snapshot.backend, self._snapshot.map_id
+                # Warm once per backend generation. Hidden views do no periodic polling.
+                check = self._include_handlers or due == 0
+                previous = self._snapshot.handlers
+            if not check or due is None:
+                self._handler_wakeup.wait()
+                continue
+            delay = due - time.monotonic()
+            if delay > 0:
+                self._handler_wakeup.wait(delay)
+                continue
+            try:
+                inventory = _handler_inventory(self._args, backend, map_id, HandlerCache())
+            except Exception as exc:
+                inventory = replace(previous, status=f"Refresh failed · {exc}")
+            self._publish_handlers(inventory, epoch)
 
     def get(self) -> tuple[TuiSnapshot, str]:
         with self._lock:
@@ -932,13 +981,16 @@ class SnapshotWorker:
         with self._lock:
             return self._snapshot.handlers
 
-    def _set_result(self, snapshot: TuiSnapshot, error: str, handler_epoch: int | None = None) -> None:
+    def _set_result(self, snapshot: TuiSnapshot, error: str) -> None:
         with self._lock:
-            if handler_epoch is not None and handler_epoch != self._handler_epoch:
-                # This collection began before a handler change was reported:
-                # keep what is shown and read the list again on the next cycle.
-                snapshot.handlers = self._snapshot.handlers
-                self._handler_cache.inventory, self._handler_cache.refreshed_at = snapshot.handlers, None
+            old = self._snapshot
+            # The startup probe already reads the live pinned tables without
+            # a cache. Learning their first generation is not a replacement.
+            initial_xdp = old.backend == "-" and snapshot.backend == "xdp"
+            if not initial_xdp and (snapshot.backend, snapshot.map_id) != (old.backend, old.map_id):
+                self._invalidate_handlers()
+            # The independently published list can be newer than this collection.
+            snapshot.handlers = old.handlers
             self._snapshot = snapshot
             self._error = error
 
@@ -948,8 +1000,6 @@ class SnapshotWorker:
             try:
                 with self._lock:
                     include_approvals = self._include_approvals
-                    include_handlers = self._include_handlers
-                    handler_epoch = self._handler_epoch
                 snap, self._prev_stats, self._prev_ts = _collect_snapshot(
                     self._args,
                     self._prev_stats,
@@ -957,13 +1007,11 @@ class SnapshotWorker:
                     self._map_cache,
                     fast=self._first_collect,
                     include_approvals=include_approvals,
-                    include_handlers=include_handlers,
-                    handler_cache=self._handler_cache,
                     network_monitor=self.network,
                 )
                 self._first_collect = False
                 snap.status = f"updated {_dt.datetime.now().strftime('%H:%M:%S')}"
-                self._set_result(snap, snap.protection_error, handler_epoch)
+                self._set_result(snap, snap.protection_error)
             except Exception as exc:
                 with self._lock:
                     self._error = str(exc)
@@ -1312,7 +1360,7 @@ def _draw(
     previous_network: NetworkMetrics | None = None,
     chart_frame: int = SCROLL_STEPS,
     map_highlight: str = "",
-    all_handlers: bool = False,
+    all_handlers: bool = True,
 ) -> None:
     stdscr.erase()
     h, w = stdscr.getmaxyx()
@@ -1431,7 +1479,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
     handler_scroll = 0
     handler_cursor = 0
     handler_page_active = False
-    all_handlers = False
+    all_handlers = True
     event_top = 0
     previous_event_visible = 1
     focus = "ports"
@@ -1615,7 +1663,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                     page = target.page
                     worker.show_approvals(page == "approvals")
                     if page == "handlers":
-                        all_handlers = target.index >= 0
+                        all_handlers = True
                         handler_cursor, handler_scroll = index, 0
                     elif page == "audit":
                         audit_cursor = index
@@ -1843,7 +1891,8 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                                                 _tui_prompt, observe=worker.observe_handlers, shown=worker.handlers)
                     except (OSError, RuntimeError, ValueError) as exc:
                         ui_error = str(exc)
-                    worker.refresh_handlers()
+                    if ui_error:
+                        worker.refresh_handlers()
                     # An Apply in the form has already published the list it read back.
                     snap, worker_error = worker.get()
                     last_error = ui_error or worker_error
@@ -1986,6 +2035,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
             last_error = selection_notice or last_error
             draw_state = (
                 snap.collected_at,
+                id(snap.handlers),
                 last_error,
                 relay.events_offset,
                 relay.events_end,

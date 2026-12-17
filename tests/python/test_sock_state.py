@@ -304,7 +304,6 @@ class TestSyncerDrainRelayLines(unittest.TestCase):
 
 
 import auto_xdp.tui.app as tui_mod
-import threading
 
 
 class TestTuiPortsDirty(unittest.TestCase):
@@ -327,12 +326,7 @@ class TestTuiPortsDirty(unittest.TestCase):
 class TestSnapshotWorkerWakeup(unittest.TestCase):
 
     def _make_worker(self):
-        worker = tui_mod.SnapshotWorker.__new__(tui_mod.SnapshotWorker)
-        worker._lock = threading.Lock()
-        worker._stop = threading.Event()
-        worker._wakeup = threading.Event()
-        worker._include_approvals = False
-        return worker
+        return tui_mod.SnapshotWorker(mock.Mock(interval=30, graph_interval=None, iface="lo"))
 
     def test_wakeup_sets_event(self):
         worker = self._make_worker()
@@ -347,28 +341,32 @@ class TestSnapshotWorkerWakeup(unittest.TestCase):
         self.assertTrue(worker._wakeup.is_set())
 
     def test_stop_also_sets_wakeup(self):
-        worker = tui_mod.SnapshotWorker.__new__(tui_mod.SnapshotWorker)
-        worker._stop = threading.Event()
-        worker._wakeup = threading.Event()
+        worker = self._make_worker()
         worker._thread = mock.MagicMock()
-        # The worker also owns the interface sampler behind the traffic graph.
+        worker._handler_thread = mock.MagicMock()
         worker.network = mock.MagicMock()
         worker.stop()
         self.assertTrue(worker._wakeup.is_set())
+        self.assertTrue(worker._handler_wakeup.is_set())
         self.assertTrue(worker._stop.is_set())
         worker.network.stop.assert_called_once_with()
         worker._thread.join.assert_called_once()
+        worker._handler_thread.join.assert_called_once()
 
-    def test_a_real_worker_stops_both_of_its_threads(self):
-        args = mock.Mock(interval=30, graph_interval=None, iface="lo")
-        with mock.patch.object(tui_mod, "_collect_snapshot", side_effect=RuntimeError("no kernel here")):
-            worker = tui_mod.SnapshotWorker(args)
+    def test_a_real_worker_stops_all_of_its_threads(self):
+        with (mock.patch.object(tui_mod, "_collect_snapshot", side_effect=RuntimeError("no kernel here")),
+              mock.patch.object(tui_mod, "_handler_inventory", return_value=tui_mod.HandlerInventory()),
+              mock.patch.object(tui_mod, "collect_catalog", return_value=tui_mod.HandlerInventory()),
+              mock.patch.object(tui_mod.handler_catalog.Context, "from_args"),
+              mock.patch.object(tui_mod, "_load_toml", return_value={})):
+            worker = self._make_worker()
+            threads = worker._thread, worker.network._thread, worker._handler_thread
             worker.start()
             try:
-                self.assertTrue(worker._thread.is_alive() and worker.network._thread.is_alive())
+                self.assertTrue(all(thread.is_alive() for thread in threads))
             finally:
                 worker.stop()
-        self.assertFalse(worker._thread.is_alive() or worker.network._thread.is_alive())
+        self.assertFalse(any(thread.is_alive() for thread in threads))
 
 
 if __name__ == "__main__":
