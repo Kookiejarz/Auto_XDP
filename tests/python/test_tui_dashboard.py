@@ -10,6 +10,7 @@ from auto_xdp.telemetry.relay_client import RelayClient
 from auto_xdp.tui.app import (
     MapUsage, TuiSnapshot, _draw, _draw_maps, _draw_ports, _initial_tui_page, _make_win_set,
 )
+from auto_xdp.tui.layout import header_rows
 from auto_xdp.tui.metrics import NetworkMetrics, NetworkSampler
 from auto_xdp.tui.traffic import _draw_events, _event_bottom_top, _resize_event_top
 from auto_xdp.tui.traffic import _event_capacity, _event_columns, _events_suppressed
@@ -98,7 +99,7 @@ def _snapshot():
         backend="xdp", policy_mode="enforce", iface="enp1s0", attach_mode="xdp native", attach_target="enp1s0",
         attach_targets=[("enp1s0", "xdp native")], status="updated 12:34:56",
         rates={"XDP_TOTAL": (1500000, None), "XDP_DROP_TOTAL": (1400000, None)},
-        hostname="perf",
+        hostname="perf", system="RHEL 10.3",
         network=NetworkMetrics(
             iface="enp1s0", rx_bytes=10**10, tx_bytes=10**9,
             rx_bytes_rate=10**8, tx_bytes_rate=10**7, rx_packets_rate=1500000,
@@ -124,25 +125,31 @@ def test_all_pages_fit_supported_terminal_sizes(width, height, page):
     with mock.patch("curses.color_pair", side_effect=lambda pair: pair << 8):
         _draw(screen, snap, relay, "", 0, 0, "ports", {}, wins, "all", page=page)
     rendered = "\n".join(call[2] for call in screen.calls)
-    assert "AUTO XDP" in rendered
+    top = header_rows(width)
+    status, tabs = screen.shown()[:2]
+    assert "AUTO XDP" not in rendered
+    assert "enp1s0" in status and "ENFORCE | filtering" in status
+    if width >= 140:
+        assert "RHEL 10.3 | perf | enp1s0" in status
+    assert ("o Home" if width < 90 else "o Overview") in tabs and "c Health" in tabs
     if page == "maps":
         for column in ("TYPE", "USED", "MAX", "MEMORY"):
             assert column in rendered
     if page == "overview":
-        for title in ("Network", "Protection", "ports / services", "BPF maps", "Recent events", "perf"):
+        for title in ("Network", "Protection", "ports / services", "BPF maps", "Recent events"):
             assert title in rendered
         assert "Host resources" not in rendered
-        assert wins.network.getbegyx() == (2, 0)
+        assert wins.network.getbegyx() == (top, 0)
         top_h, left_w = wins.network.getmaxyx()
         middle_h, _ = wins.ports.getmaxyx()
-        assert wins.summary.getbegyx() == (2, left_w + 1)
-        assert wins.ports.getbegyx() == (2 + top_h, 0)
-        assert wins.maps.getbegyx() == (2 + top_h, left_w + 1)
-        assert wins.events.getbegyx() == (2 + top_h + middle_h, 0)
-        assert wins.events.getmaxyx() == (height - 3 - top_h - middle_h, width)
+        assert wins.summary.getbegyx() == (top, left_w + 1)
+        assert wins.ports.getbegyx() == (top + top_h, 0)
+        assert wins.maps.getbegyx() == (top + top_h, left_w + 1)
+        assert wins.events.getbegyx() == (top + top_h + middle_h, 0)
+        assert wins.events.getmaxyx() == (height - top - top_h - middle_h, width)
         assert len(screen.rects) == 5
         for index, (y, x, h, w) in enumerate(screen.rects):
-            assert y >= 2 and y + h <= height - 1
+            assert y >= top and y + h <= height
             for other_y, other_x, other_h, other_w in screen.rects[index + 1:]:
                 assert y + h <= other_y or other_y + other_h <= y or x + w <= other_x or other_x + other_w <= x
 
@@ -233,7 +240,7 @@ def test_scroll_requires_one_contiguous_sample_and_resets_when_hidden():
     assert scroll.frame(sample((None, 8.), "eth1"), 17.) == SCROLL_STEPS
 
 
-def test_ascii_mode_draws_distinct_traffic_levels_and_border_hints(monkeypatch):
+def test_ascii_mode_draws_distinct_traffic_levels_and_sample_count(monkeypatch):
     from auto_xdp.tui import widgets
     from auto_xdp.tui.dashboard import _draw_network
     snap = _snapshot()
@@ -243,7 +250,8 @@ def test_ascii_mode_draws_distinct_traffic_levels_and_border_hints(monkeypatch):
     assert all(line.isascii() for _, _, line, _ in screen.calls)
     assert any("#" in line for _, _, line, _ in screen.calls)
     assert any("." in line and set(line) <= set(" .:=#") for _, _, line, _ in screen.calls)
-    assert any(y == 11 and line == " v " for y, _, line, _ in screen.calls)
+    assert any(y == 11 and "samples" in line for y, _, line, _ in screen.calls)
+    assert " v " not in screen.shown()[-1]
 
 
 def test_overview_keeps_selection_on_a_monochrome_terminal(monkeypatch):
@@ -363,9 +371,9 @@ def test_compact_map_panel_shows_each_map_memory_when_it_fits():
 ])
 def test_compact_map_footer_shows_the_whole_memory_total_or_none_of_it(memory, total):
     rows = [MapUsage(f"map{index}", "hash", 0, 20, 0.0, map_id=index, memlock=size) for index, size in enumerate(memory)]
-    position = f" 1-{min(len(rows), 5)}/{len(rows)} · m expand"
+    position = f" 1-{min(len(rows), 5)}/{len(rows)}"
     shown = set()
-    for width in range(30, 50):     # the Overview panel is 30 columns wide on an 80-column terminal
+    for width in range(12, 50):
         screen = Canvas(8, width)
         _draw_maps(screen, rows, 0, False)
         footer, = [text for y, x, text, _ in screen.calls if (y, x) == (7, 2)]
@@ -373,7 +381,7 @@ def test_compact_map_footer_shows_the_whole_memory_total_or_none_of_it(memory, t
         fits = 2 + len(f"{position} · {total}") < width     # up to the corner of the frame
         assert footer == (f"{position} · {total}" if fits else position)
         shown.add(fits)
-    assert shown == ({True} if total == "--" else {False, True})
+    assert shown == {False, True}
 
 
 def _longest_whole(parts, width):
@@ -385,29 +393,26 @@ def _longest_whole(parts, width):
 def test_expanded_map_footer_ends_with_a_whole_reading():
     rows = [MapUsage(f"map{index}", "hash", 0, 20, 0.0, map_id=index, memlock=None if index < 2 else 107374182)
             for index in range(123)]
-    parts = [" 101-117/123 · m back", " · b units", " · reported ≥12.10 GiB", " (12,992,276,022 B)", " + 2 unknown"]
+    parts = [" 101-117/123", " · reported ≥12.10 GiB", " (12,992,276,022 B)", " + 2 unknown"]
     shown = set()
-    for width in range(80, 112):
+    for width in range(len("".join(parts[:3])) + 3, 112):
         screen = Canvas(20, width)
         _draw_maps(screen, rows, 100, True, expanded=True, exact_bytes=True)
         footer, = [text for y, x, text, _ in screen.calls if (y, x) == (19, 2)]
-        # At 80 columns the old line ended "(12,992,276,022 B) + 2 ": two of what?
         assert footer == _longest_whole(parts, width)
         shown.add(footer)
-    assert shown == {"".join(parts[:4]), "".join(parts)}
+    assert shown == {"".join(parts[:3]), "".join(parts)}
 
 
 @pytest.mark.parametrize("focused", [False, True])
 @pytest.mark.parametrize("observed", [False, True])
-def test_port_footer_shows_each_hint_whole_or_not_at_all(focused, observed):
+def test_port_footer_shows_each_status_whole_or_not_at_all(focused, observed):
     rows = [("TCP", port, "https", "server", "syn 100/s") for port in range(443, 460)]
     shown = set()
     for width in range(46, 170):
-        parts = [" 1-5/17 · t TCP / u UDP "]
+        parts = [" 1-5/17 "]
         if observed:
-            parts += ["· not filtering ", "· a audit "]
-        if focused:
-            parts += ["· enter events "] + ["· double-click details "] * (width >= 78)
+            parts += ["· not filtering "]
         if width >= 100:
             parts += ["  excluded: 12 ports, 34 src CIDRs", "  (axdp exclude list)"]
         screen = Canvas(8, width)
@@ -859,7 +864,7 @@ def test_event_tables_show_the_same_fields_and_right_align_headers_and_values(pa
     screen = Canvas(30, width)
     wins = _make_win_set(screen)
     _draw(screen, _service_snapshot(), relay, "", 0, 0, "events", {}, wins, "all", page=page, geoip=geoip)
-    top = wins.events.getbegyx()[0] if page == "overview" else 2
+    top = wins.events.getbegyx()[0] if page == "overview" else header_rows(width)
     header, row, second = [text for y, x, text, _ in screen.calls if x == 2 and top < y <= top + 3]
     fields = dict(zip(header.split(), row.split(), strict=True))
     expected = {"CC": "CA", "ASN": "AS64500", "BYTES": "74", "DESTINATION": "192.0.2.10"}
@@ -1027,7 +1032,7 @@ def test_expanded_events_show_ipv6_endpoints_and_recorded_details_at_minimum_wid
     assert f"dst=[{dst}]:22  service(current)=ssh" in rows
     assert "Source network  Canada · AS64500 · 2001:db8::/32 · Example Net" in rows
     assert "Reason  Recorded policy explanation" in rows
-    assert rows[-1].startswith("d one line · 1 retained matches")
+    assert rows[-1].startswith("1 retained matches · ")
     geoip.lookup.assert_called_once_with(src)
 
 
@@ -1086,7 +1091,7 @@ def test_copy_mode_resumes_live_tail_after_events_arrive_while_paused(mouse_main
     draw = mouse_main(TuiSnapshot(), poll_callback=packets,
                       keys_override=[ord("e"), curses.KEY_F2, -1, -1, curses.KEY_F2])
     assert draw.call_count == 3
-    visible = _event_capacity(39)
+    visible = _event_capacity(40)
     assert draw.call_args.args[5] == _event_bottom_top(draw.relay, visible)
 
 
@@ -1096,7 +1101,7 @@ def test_copy_mode_keeps_manual_event_scroll_when_resuming(mouse_main):
             relay._append(dict(proto="TCP", dport=22, verdict="ALLOW", reason="TCP_NEW_ALLOW"))
     draw = mouse_main(TuiSnapshot(), poll_callback=packets,
                       keys_override=[ord("e"), curses.KEY_UP, curses.KEY_F2, -1, curses.KEY_F2])
-    assert draw.call_args.args[5] < _event_bottom_top(draw.relay, _event_capacity(39))
+    assert draw.call_args.args[5] < _event_bottom_top(draw.relay, _event_capacity(40))
 
 
 def test_copy_mode_ignores_approval_actions_and_quit_still_works(mouse_main, monkeypatch):
@@ -1162,6 +1167,44 @@ def test_handler_page_keyboard_requests_inventory_and_scrolls_it(mouse_main):
     assert draw.call_args.args[10] == "handlers"
     assert draw.call_args.kwargs["handler_cursor"] == 1
     assert draw.call_args.kwargs["handler_scroll"] == 0
+
+
+@pytest.mark.parametrize("width,height", [(80, 20), (157, 42)])
+def test_health_keeps_handlers_tab_without_active_modules(width, height):
+    snap = _snapshot()
+    snap.preview = True
+    snap.cookie_runtime = (0, 90, 200, 1000, 0)
+    snap.cookie_configured = False
+    snap.handlers = HandlerInventory([HandlerRow("AVAILABLE", 0, None, "disabled-module", "available")],
+                                     status="Live dispatch + local module catalog")
+    screen = Canvas(height, width)
+    relay = RelayClient("/unused")
+    relay.status = "relay: connected"
+    for page in ("cookie", "handlers"):
+        _draw(screen, snap, relay, "", 0, 0, "ports", {}, _make_win_set(screen), "all", page=page)
+        rows = screen.shown()
+        assert "h Handlers" in rows[1]
+        assert "disabled-module" not in "".join(rows)
+        if page == "cookie":
+            assert "Handlers" not in "".join(rows[header_rows(width):])
+            assert "PgUp" not in "".join(rows)
+        else:
+            assert "No active handlers" in "".join(rows) and "f show all" in "".join(rows)
+    _draw(screen, snap, relay, "", 0, 0, "ports", {}, _make_win_set(screen), "all",
+          page="handlers", all_handlers=True)
+    assert "disabled-module" in "".join(screen.shown())
+
+
+def test_handler_active_filter_opens_the_visible_row_and_keeps_the_catalog(mouse_main, monkeypatch):
+    from auto_xdp.tui import app
+    rows = [HandlerRow("AVAILABLE", 0, None, "inactive", "available"),
+            HandlerRow("TCP", 443, 12, "live", "loaded")]
+    editor = mock.Mock(return_value="")
+    monkeypatch.setattr(app, "edit_handler", editor)
+    draw = mouse_main(TuiSnapshot(handlers=HandlerInventory(rows)),
+                      keys_override=[ord("h"), 10, ord("f"), 10, ord("f"), 10])
+    assert [call.args[1].name for call in editor.call_args_list] == ["live", "inactive", "live"]
+    assert not draw.call_args.kwargs["all_handlers"] and draw.call_args.args[1].handlers.rows == rows
 
 
 def test_handler_selection_opens_editor_and_refreshes_inventory(mouse_main, monkeypatch):
@@ -1393,12 +1436,12 @@ def test_unavailable_metrics_are_unknown_and_history_is_bounded(tmp_path):
 
 
 @pytest.mark.parametrize("mode,backend,expected", [
-    ("audit", "inactive", "Mode AUDIT | not filtering"),
-    ("observe", "inactive", "Mode OBSERVE | not filtering"),
-    ("enforce", "xdp", "Mode ENFORCE | filtering"),
-    ("enforce", "inactive", "Mode ENFORCE | not active"),
-    ("audit", "xdp", "Mode AUDIT | check backend"),
-    ("unknown", "xdp", "Mode UNKNOWN | check config"),
+    ("audit", "inactive", "AUDIT | not filtering"),
+    ("observe", "inactive", "OBSERVE | not filtering"),
+    ("enforce", "xdp", "ENFORCE | filtering"),
+    ("enforce", "inactive", "ENFORCE | not active"),
+    ("audit", "xdp", "AUDIT | check backend"),
+    ("unknown", "xdp", "UNKNOWN | check config"),
 ])
 def test_overview_mode_badge_separates_policy_from_active_backend(mode, backend, expected):
     from auto_xdp.tui.dashboard import _draw_header
@@ -1503,16 +1546,16 @@ def _header_text(snap, relay=None, width=120):
 
 
 def test_header_states_health_once_and_names_the_first_issue():
-    from auto_xdp.tui.widgets import _CP_GREEN, _CP_RED, _CP_YELLOW
+    from auto_xdp.tui.widgets import _CP_BAR_OK, _CP_BAR_ERROR, _CP_BAR_WARN
     relay = RelayClient("/unused")
     relay.status = "relay: connected"
     snap = _snapshot()
     _, (text, attr) = _header_text(snap, relay)
-    assert text == "● OK" and _pair(attr) == _CP_GREEN
+    assert text == "● OK" and _pair(attr) == _CP_BAR_OK
 
     relay.status = "relay: disconnected"
     _, (text, attr) = _header_text(snap, relay)
-    assert text == "▲ relay disconnected" and _pair(attr) == _CP_YELLOW
+    assert text == "▲ relay disconnected" and _pair(attr) == _CP_BAR_WARN
 
     snap.rates["EVENT_LOST"] = (12.0, None)
     snap.cookie_configured, snap.cookie_runtime = True, (0, 50, 80, 1000, 10**9)
@@ -1522,7 +1565,7 @@ def test_header_states_health_once_and_names_the_first_issue():
     # Protection that failed to come up outranks everything and is shown in red.
     snap.protection_error = "Protection inactive: maps missing"
     _, (text, attr) = _header_text(snap, relay)
-    assert text.startswith("▲ Protection inactive: maps missing") and _pair(attr) == _CP_RED
+    assert text.startswith("▲ Protection inactive: maps missing") and _pair(attr) == _CP_BAR_ERROR
 
     # Recording switched off on purpose is one issue, not a lost relay as well.
     quiet = _snapshot()
@@ -1615,24 +1658,48 @@ def test_health_items_only_report_observed_or_expected_bindings():
     assert not health_items(snap)
 
 
-@pytest.mark.parametrize("width", [80, 110, 180])
-@pytest.mark.parametrize("page,mouse", [("overview", False), ("overview", True), ("handlers", True), ("maps", False)])
-def test_health_and_find_hints_fit_beside_long_status_and_wide_characters(width, page, mouse):
-    from auto_xdp.tui.dashboard import _draw_footer
+@pytest.mark.parametrize("width", [80, 110, 127, 128, 132, 157, 180])
+@pytest.mark.parametrize("page,preview", [("overview", False), ("overview", True), ("handlers", True), ("maps", False)])
+def test_header_shortcuts_fit_and_are_clickable_beside_wide_characters(width, page, preview):
+    from auto_xdp.tui.dashboard import _draw_header
     snap = _snapshot()
-    snap.status = "updated " + "状态" * 60
+    snap.preview = preview
     snap.hostname = "主机" * 25
     snap.audit_status = "audit: " + "出错" * 40
     snap.rates["EVENT_LOST"] = (1.0, None)
-    screen, _ = _header_text(snap, width=width)
-    _draw_footer(screen, snap, "", "events", page, mouse_enabled=mouse)
-    header, footer = screen.shown()[0], screen.shown()[-1]
-    assert "(+1 more)" in header and "[!]" in header and "12:34:56" in header
-    assert "/ find" in footer and "! issues" in footer and "F2 copy" in footer and "q quit" in footer
-    assert ("updated " in footer) == (width >= 110)
-    for line in (0, screen.h - 1):
+    screen = Canvas(24, width)
+    _draw_header(screen, snap, page, "12:34:56", focus="events")
+    rows = screen.shown()
+    assert "(+1 more)" in rows[0] and "12:34:56" in rows[0]
+    assert ("PREVIEW" in rows[0]) == preview
+    if preview and width >= 140:
+        assert "RHEL 10.3 | enp1s0 | READ-ONLY PREVIEW" in rows[0]
+        assert "主机" not in rows[0].replace(" ", "")
+    shortcuts = rows[1 if width >= 128 else 2]
+    assert {"overview": "Tab focus", "maps": "b bytes", "handlers": "f show all"}[page] in shortcuts
+    assert all(y < header_rows(width) for y, _, _, _ in screen.calls)
+    for line in range(header_rows(width)):
         spans = sorted((x, x + sum(map(_cell_width, text))) for y, x, text, _ in screen.calls if y == line and text)
         assert all(end <= start for (_, end), (start, _) in zip(spans, spans[1:]))
+    y = 0 if width >= 128 else 2
+    for label, key in (("/ Find", ord("/")), ("! Issues", ord("!")), ("F2 Copy", curses.KEY_F2), ("q Quit", ord("q"))):
+        start = rows[y].index(label)
+        for x in (start, start + len(label) - 1):
+            action = _mouse_action(screen, None, page, x, y, curses.BUTTON1_CLICKED)
+            assert action and action.kind == "shortcut" and action.key == key
+        assert _mouse_action(screen, None, page, start + len(label), y, curses.BUTTON1_CLICKED) is None
+
+
+@pytest.mark.parametrize("width,row", [(80, 2), (128, 0), (157, 0)])
+def test_clicking_copy_then_quit_runs_the_keyboard_actions(mouse_main, width, row):
+    snap = _snapshot()
+    screen, _ = _header_text(snap, width=width)
+    strip = screen.shown()[row]
+    clicks = [(0, strip.index(label), row, 0, curses.BUTTON1_CLICKED) for label in ("F2 Copy", "q Quit")]
+    draw = mouse_main(snap, clicks, size=(24, width),
+                      keys_override=[curses.KEY_MOUSE, curses.KEY_F2, curses.KEY_MOUSE, ord("e")])
+    assert [call.args[18] for call in draw.call_args_list] == [False, True]
+    assert draw.disable_mouse.call_count == 2  # Enter copy mode, then exit cleanup.
 
 
 @pytest.mark.parametrize("width", [80, 81, 96, 120, 240])
@@ -1641,9 +1708,10 @@ def test_header_health_never_overlaps_the_badge_or_the_clock(width):
     snap.protection_error = "Protection inactive: " + "a very long reason " * 12
     snap.hostname = "a-rather-long-hostname.example.internal"
     screen, (text, _) = _header_text(snap, None, width)
-    row = sorted((x, x + len(body)) for y, x, body, _ in screen.calls if y == 0)
+    row = sorted((x, x + sum(map(_cell_width, body))) for y, x, body, _ in screen.calls if y == 0)
     assert all(end <= start for (_, end), (start, _) in zip(row, row[1:])), row
-    assert text.startswith("▲ Protection inactive")
+    assert text.startswith("▲ Protection")
+    assert text.startswith("▲ Protection inactive") or (width < 96 and text.endswith("…"))
 
 
 def test_events_page_shows_one_packet_per_line_until_details_are_asked_for():
@@ -1788,7 +1856,8 @@ def test_issue_jump_and_cancel_preserve_context(mouse_main):
     snap.cookie_runtime = (0, 90, 200, 1000, 0)
     draw = mouse_main(snap, keys_override=[ord("!"), "\n", ord("/"), "q", "\x1b"])
     assert [c.args[10] for c in draw.call_args_list] == ["cookie", "cookie"]
-    assert not draw.worker.show_handlers.call_args.args[0]
+    # Health uses the handler inventory too. Cancelling Find must leave it active.
+    draw.worker.show_handlers.assert_called_once_with(True)
 
 
 @pytest.mark.parametrize("key", [10, ord("x"), ord("d")])

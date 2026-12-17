@@ -9,19 +9,20 @@ from auto_xdp.tui import app
 from auto_xdp.tui.dashboard import page_tabs
 from auto_xdp.tui.handler_editor import draw_form
 from auto_xdp.tui.handlers import HandlerInventory, HandlerRow
-from auto_xdp.tui.layout import wrap_cells
+from auto_xdp.tui.layout import header_rows, wrap_cells
 from auto_xdp.tui.maps import _cells
 from auto_xdp.telemetry.relay_client import RelayClient
 from test_tui_dashboard import Canvas, _snapshot
 
 
 @pytest.mark.parametrize("width", [80, 110, 180, 280, 360])
-@pytest.mark.parametrize("page,header_y", [("handlers", 4), ("events", 3), ("cookie", 6), ("traffic", 3),
-                                         ("audit", 3), ("approvals", 3), ("maps", 3)])
-def test_every_table_distributes_columns_across_actual_terminal_width(width, page, header_y):
+@pytest.mark.parametrize("page,header_offset", [("handlers", 2), ("events", 1), ("cookie", 4), ("traffic", 1),
+                                              ("audit", 1), ("approvals", 1), ("maps", 1)])
+def test_every_table_distributes_columns_across_actual_terminal_width(width, page, header_offset):
     screen = Canvas(50, width)
     snap = _snapshot()
     snap.stats = [("SYN_COOKIE_HANDOFF_SUCCESS", 123456, -1, "123 pps")]
+    snap.cookie_runtime = (1, 90, 200, 1000, 5_000_000_000)
     snap.handlers = HandlerInventory([HandlerRow("TC_SYNCOOKIE", 0, 123456, "handler_" * 80, "loaded")])
     snap.audit_rows = [dict(action="allow", protocol="tcp", bind_scope="exact", address="2001:db8::1", port=443,
                             zone="public", subject="web", attribution="process", reason="reason_" * 80)]
@@ -32,17 +33,39 @@ def test_every_table_distributes_columns_across_actual_terminal_width(width, pag
                        reason="reason_" * 80))
     with mock.patch("curses.color_pair", side_effect=lambda pair: pair << 8):
         app._draw(screen, snap, relay, "", 0, 0, "ports", {}, app._make_win_set(screen), "all", page=page)
+    header_y = header_rows(width) + header_offset
     header = next(text for y, x, text, _ in screen.calls if y == header_y and x == 2)
     assert _cells(header) == width - 4
     # Numeric / final data fields reach the right side rather than stopping
     # at the former fixed 70-120-column layout.
-    data_y = {"handlers": 5, "events": 4, "cookie": 7, "traffic": 4, "audit": 4, "approvals": 4, "maps": 4}[page]
+    data_y = header_y + 1
     data = next(text for y, x, text, _ in screen.calls if y == data_y and x == 2)
     assert _cells(data) == width - 4
     if page != "maps":
         assert _cells(data.rstrip()) >= width - 6
     if page == "handlers":
         assert data.startswith("handler_") and "TC in / SYN" in data
+
+
+@pytest.mark.parametrize("width,height", [(80, 17), (132, 36), (157, 40)])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_health_sections_fit_and_counter_table_only_appears_at_runtime(width, height, enabled):
+    screen = Canvas(height, width)
+    snap = _snapshot()
+    snap.cookie_runtime = (int(enabled), 90, 200, 1000, 5_000_000_000)
+    snap.cookie_configured = not enabled
+    snap.packet_events_enabled = False
+    relay = RelayClient("/unused")
+    relay.status = "relay: connected"
+    with mock.patch("curses.color_pair", side_effect=lambda pair: pair << 8):
+        app._draw_cookie(screen, snap, relay)
+    rendered = "\n".join(screen.shown())
+    for text in ("Runtime", "mismatch", "Packet events", "Counters still active", "Event relay", "CONNECTED",
+                 "Disconnects", "GeoIP", "UNAVAILABLE"):
+        assert text in rendered
+    assert ("Challenges started" in rendered) == enabled
+    assert ("90%" in rendered) == enabled
+    assert "Handlers" not in rendered
 
 
 @pytest.mark.parametrize("width", [80, 140, 280, 360])
@@ -74,6 +97,31 @@ def test_overview_panels_grow_with_both_dimensions():
     assert wins.maps.getmaxyx()[1] > 56
     assert wins.network.getmaxyx()[0] > 13
     assert wins.maps.getmaxyx()[0] > 13
+
+
+@pytest.mark.parametrize("width,top", [(80, 3), (127, 3), (128, 2), (157, 2)])
+def test_header_and_mouse_coordinates_stay_in_sync_across_breakpoint(width, top):
+    screen = Canvas(20, width)
+    wins = app._make_win_set(screen)
+    full = app._make_full_win(screen)
+    assert wins.network.getbegyx() == full.getbegyx() == (top, 0)
+    assert full.getmaxyx() == (20 - top, width)
+    assert wins.events.getbegyx()[0] + wins.events.getmaxyx()[0] == 20
+    def click(page, y):
+        return app._mouse_action(screen, wins, page, 5, y, curses.BUTTON1_CLICKED)
+    assert click("events", top).kind == "clear_filter"
+    if top == 3:
+        assert click("events", 2) is None
+        assert app._mouse_action(screen, wins, "maps", 5, 2, curses.BUTTON4_PRESSED) is None
+    for page in ("audit", "approvals"):
+        assert click(page, top + 1) is None
+        assert click(page, top + 2).index == 0
+        assert click(page, 18).index == 18 - top - 2
+        assert click(page, 19) is None
+    assert click("handlers", top + 2) is None
+    assert click("handlers", top + 3).index == click("handlers", top + 4).index == 0
+    assert click("handlers", top + 14).index == 5
+    assert click("handlers", top + 15) is None
 
 
 @pytest.mark.parametrize("width", [80, 140, 280, 360])

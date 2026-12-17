@@ -16,12 +16,14 @@ from auto_xdp.tui.handlers import (
 )
 from auto_xdp.tui.layout import wrap_cells
 from auto_xdp.tui.maps import _cells, _field
-from auto_xdp.tui.widgets import _add, _box, _clip, _color, _CP_MUTED, _CP_YELLOW, POLL_DELAY_MS, selected_attr, spinner
+from auto_xdp.tui.widgets import (
+    _add, _box, _clip, _color, _CP_CYAN, _CP_MUTED, _CP_YELLOW, POLL_DELAY_MS, selected_attr, spinner,
+)
 
 # The observed state is drawn reversed this long after Apply, to be noticed;
 # keys are read meanwhile.
 SETTLE_SECONDS = 0.4
-_WORKING = " Working · keys are ignored until this finishes "
+_WORKING = "Working · keys are ignored until this finishes"
 _MOVED_ON = "The handler list has changed since Apply; this is what it shows now."
 _MANAGED = frozenset({"minecraft", "syncookie", "icmp"})
 
@@ -76,11 +78,9 @@ class FormBaseline:
         parts = ["Draft saved"] if self.draft else []
         if unsaved:
             parts.append(f"{unsaved} unsaved")
-        if changed:
-            if self.draft:
-                parts.append(f"{changed} changed")
-            parts.extend(("n next" if self.draft else "n next change", "u undo"))
-        elif not self.draft:
+        if self.draft and changed:
+            parts.append(f"{changed} changed")
+        elif not self.draft and not changed:
             parts.append("Config + defaults")
         if row.module and row.module.kind in _MANAGED:
             if self.mode != "enforce":
@@ -121,7 +121,14 @@ def draw_form(screen: Any, row: HandlerRow, fields: tuple[handler_catalog.Field,
     height, width = screen.getmaxyx()
     module = row.module
     _box(screen, f"Handler configuration / {module.name if module else row.name}", focused=True)
-    _add(screen, 1, 2, module.description if module else "Runtime program; no matching local module metadata.", _color(_CP_MUTED))
+    warning = (module.error or module.build_error) if module else ""
+    keys = ["↑↓ select", "Enter edit", "←→ change", "s save", "a apply", "n next", "u undo"] if fields else []
+    if warning or operation_error:
+        keys.append("e errors")
+    keys.append("Esc back")
+    if fields and _cells("  ".join(keys)) > width - 4:
+        keys.remove("←→ change")
+    _add(screen, 1, 2, _WORKING if working else "  ".join(keys), _color(_CP_CYAN))
     _add(screen, 2, 2, f"Source: {module.path if module else row.source or row.pin or 'unavailable'}", _color(_CP_MUTED))
     observed, state_attr = _state(row)
     x = 2
@@ -153,8 +160,7 @@ def draw_form(screen: Any, row: HandlerRow, fields: tuple[handler_catalog.Field,
         _add(screen, y + 1, 4, hint, _color(_CP_YELLOW if changed else _CP_MUTED))
     if not fields:
         _add(screen, 6, 2, row.detail or "Install the original .c/.o or a module manifest to enable configuration.", _color(_CP_YELLOW))
-    warning = (module.error or module.build_error) if module else ""
-    notice = "⚠ Operation failed · e shows full error" if operation_error else message
+    notice = "⚠ Operation failed" if operation_error else message
     if working:
         _add(screen, height - 3, 2, working, _color(_CP_YELLOW) | curses.A_BOLD)
     elif outcome is not None and not operation_error:
@@ -166,11 +172,9 @@ def draw_form(screen: Any, row: HandlerRow, fields: tuple[handler_catalog.Field,
             state_attr | (curses.A_REVERSE if settling else 0))
         _add(screen, height - 2, 2, message, _color(_CP_MUTED))
     else:
-        _add(screen, height - 3, 2, notice or ("⚠ Last check failed · e shows full errors" if warning else "") or "Saved settings are activated only when you choose Apply.", _color(_CP_YELLOW))
-    footer = " ↑↓ select · Enter edit · ←→ change · s save · a apply · Esc back " if fields else " Esc back "
-    if warning or operation_error:
-        footer = " ↑↓ select · Enter edit · s save · a apply · e errors · Esc back " if fields else " e errors · Esc back "
-    _add(screen, height - 1, 2, _WORKING if working else footer, _color(_CP_MUTED))
+        description = module.description if module else "Runtime program without local module metadata."
+        _add(screen, height - 3, 2, notice or ("⚠ Last check failed" if warning else description),
+             _color(_CP_YELLOW if notice or warning else _CP_MUTED))
     screen.refresh()
 
 
@@ -181,14 +185,15 @@ def draw_errors(screen: Any, row: HandlerRow, scroll: int, *, operation_error: s
     module = row.module
     error = operation_error or ((module.error or module.build_error) if module else row.detail)
     _box(screen, f"⚠ Handler diagnostics / {module.name if module else row.name}", focused=True)
-    _add(screen, 1, 2, "Last failed operation; saved configuration may remain. Fix the cause before retrying Apply."
-         if operation_error else "Last failed build/check; retry Apply after fixing the source or settings.", _color(_CP_YELLOW))
+    _add(screen, 1, 2, "↑↓ scroll  PgUp/PgDn  e / Esc back", _color(_CP_CYAN))
+    _add(screen, 2, 2, "The operation failed. Saved configuration may remain."
+         if operation_error else "Build or check failed. Review the source and settings.", _color(_CP_YELLOW))
     lines = wrap_cells(error, max(1, width - 5))
     visible = max(1, height - 5)
     scroll = max(0, min(scroll, max(0, len(lines) - visible)))
     for offset, line in enumerate(lines[scroll:scroll + visible]):
         _add(screen, 3 + offset, 2, line, _color(_CP_MUTED))
-    _add(screen, height - 1, 2, f" {scroll + bool(lines)}-{min(scroll + visible, len(lines))}/{len(lines)} · ↑↓ / PgUp PgDn scroll · e / Esc back ", _color(_CP_MUTED))
+    _add(screen, height - 1, 2, f" {scroll + bool(lines)}-{min(scroll + visible, len(lines))}/{len(lines)} ", _color(_CP_MUTED))
     screen.refresh()
     return scroll
 
@@ -275,10 +280,10 @@ def install_handler(screen: Any, context: handler_catalog.Context, source: Path,
     def page(status: str) -> None:
         screen.erase()
         _box(screen, f"Install handler / {name or source.name}", focused=True)
-        _add(screen, 1, 2, f"Source: {source}", _color(_CP_MUTED))
-        _add(screen, 2, 2, "Copied, built and checked here. Nothing is loaded until you choose Apply.",
+        _add(screen, 1, 2, _WORKING, _color(_CP_CYAN))
+        _add(screen, 2, 2, f"Source: {source}", _color(_CP_MUTED))
+        _add(screen, 3, 2, "Copied, built and checked here. Nothing is loaded until you choose Apply.",
              _color(_CP_MUTED))
-        _add(screen, screen.getmaxyx()[0] - 1, 2, _WORKING, _color(_CP_MUTED))
         draw_busy(screen, status, 4)
 
     def operation(report: Callable[[str], None], cancelled: threading.Event) -> handler_catalog.Module:
@@ -416,8 +421,7 @@ def edit_handler(screen: Any, row: HandlerRow, context: handler_catalog.Context,
                             values[item.name] = item.parse(text)
                     if current != values[item.name]:
                         outcome = None
-                        message = ("Unsaved changes. s saves; a saves and applies."
-                                   if values != baseline.saved else "No unsaved changes.")
+                        message = "" if values != baseline.saved else "No unsaved changes."
                 except (ValueError, TypeError) as exc:
                     outcome = None
                     message = str(exc)

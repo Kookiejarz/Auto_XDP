@@ -7,6 +7,11 @@ from typing import Mapping, Sequence
 from auto_xdp.tui.maps import _cells, _field
 
 
+def header_rows(width: int) -> int:
+    """Narrow terminals put page shortcuts on their own line below the tabs."""
+    return 2 if width >= 128 else 3
+
+
 @dataclass(frozen=True)
 class Column:
     key: str

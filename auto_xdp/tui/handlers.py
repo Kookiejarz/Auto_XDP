@@ -51,6 +51,9 @@ class HandlerInventory:
     tables: list[tuple[str, str, int | None]] = field(default_factory=list)
     status: str = "Waiting for dispatch inventory"
 
+    def visible_rows(self, show_all: bool) -> list[HandlerRow]:
+        return self.rows if show_all else [row for row in self.rows if row.state == "loaded"]
+
 
 @dataclass
 class HandlerCache:
@@ -385,20 +388,26 @@ def handler_labels(row: HandlerRow) -> tuple[str, str]:
     return "Handler", "Not selected"
 
 
-def draw_handlers(win: Any, inventory: HandlerInventory, scroll: int, cursor: int = -1) -> None:
+def draw_handlers(win: Any, inventory: HandlerInventory, scroll: int, cursor: int = -1, *, show_all: bool = True) -> None:
     height, width = win.getmaxyx()
-    active = sum(row.state == "loaded" for row in inventory.rows)
-    drafts = len({row.module.id for row in inventory.rows if row.module and row.draft})
+    rows = inventory.visible_rows(show_all)
+    active = sum(row.state == "loaded" for row in rows)
+    drafts = len({row.module.id for row in rows if row.module and row.draft})
     suffix = f" · {drafts} draft{'s' if drafts != 1 else ''}" if drafts else ""
     _box(win, f"Handlers & slots / {active} loaded{suffix}", focused=True)
-    _add(win, 1, 2, inventory.status, _color(_CP_MUTED))
+    status = inventory.status
+    if not show_all and status in {"Live dispatch + local module catalog", "Kernel dispatch tables · read only"}:
+        status = "Active bindings" if rows else "No active handlers"
+    _add(win, 1, 2, status, _color(_CP_MUTED))
+    if not rows and not show_all:
+        return
     columns = table_columns(width - 4, (
         Column("name", 18, 3), Column("state", 10, 0), Column("binding", 21, 2),
         Column("id", 8, 0, True)))
     _add(win, 2, 2, table_line(columns, dict(name="PROGRAM", state="STATE", binding="HOOK / TARGET", id="PROG ID")), _color(_CP_MUTED))
     visible = handler_capacity(height)
-    scroll = max(0, min(scroll, max(0, len(inventory.rows) - visible)))
-    for index, row in enumerate(inventory.rows[scroll:scroll + visible]):
+    scroll = max(0, min(scroll, max(0, len(rows) - visible)))
+    for index, row in enumerate(rows[scroll:scroll + visible]):
         y = 3 + index * 2
         _, binding = handler_labels(row)
         warning = row.module.error or row.module.build_error if row.module else ""
@@ -409,7 +418,7 @@ def draw_handlers(win: Any, inventory: HandlerInventory, scroll: int, cursor: in
         _add(win, y, 2, table_line(columns, dict(binding=binding, state=row.state,
                                               id=str(row.program_id or "-"), name=row.name)),
              (selected_attr() if selected else _color(color)) | (curses.A_BOLD if row.state == "loaded" else 0))
-        details = (["Last build/check failed · Enter configure, e errors"] if row.module and row.module.build_error else [])
+        details = ["Last build/check failed"] if row.module and row.module.build_error else []
         if row.draft:
             details.insert(0, "Draft saved")
         # File paths matter when acting on a row; elsewhere they only push the description off screen.
@@ -417,8 +426,9 @@ def draw_handlers(win: Any, inventory: HandlerInventory, scroll: int, cursor: in
             details += [f"config={row.source}" if row.source else "", f"pin={row.pin}" if row.pin else ""]
         details.append(row.detail)
         _add(win, y + 1, 4, " · ".join(item for item in details if item) or "active dispatch entry; no ownership pin/config path", _color(_CP_MUTED))
-    if not inventory.rows and visible:
+    if not rows and visible:
         _add(win, 3, 2, "No loaded handlers, pinned candidates or configured slots.", _color(_CP_MUTED))
-    summary = " · ".join(f"{kind.lower()} {count if count is not None else status}" for kind, status, count in inventory.tables)
+    summary = " · ".join(f"{kind.lower()} {count if count is not None else status}" for kind, status, count in inventory.tables
+                         if show_all or count)
     _add(win, height - 2, 2, summary, _color(_CP_MUTED))
-    _add(win, height - 1, 2, f" {scroll + bool(inventory.rows)}-{min(scroll + visible, len(inventory.rows))}/{len(inventory.rows)} · ↑↓ select · Enter configure · i install · r refresh · h back ", _color(_CP_MUTED))
+    _add(win, height - 1, 2, f" {scroll + bool(rows)}-{min(scroll + visible, len(rows))}/{len(rows)} ", _color(_CP_MUTED))

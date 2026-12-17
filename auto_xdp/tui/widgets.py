@@ -24,6 +24,10 @@ _CP_SELECTED = 14
 _CP_GRAPH_RX = 15
 _CP_GRAPH_TX = 16
 _CP_FOCUS = 17
+_CP_BAR = 18
+_CP_BAR_OK = 19
+_CP_BAR_WARN = 20
+_CP_BAR_ERROR = 21
 
 # The main loop waits this long for a key. Python's curses windows cannot report
 # their current delay, so a prompt or editor that changed it restores this value.
@@ -153,7 +157,7 @@ def set_cursor(visibility: int) -> None:
 
 def _init_colors() -> None:
     _MISSING_PAIRS.clear()
-    _MISSING_PAIRS.update(range(_CP_GREEN, _CP_FOCUS + 1))
+    _MISSING_PAIRS.update(range(_CP_GREEN, _CP_BAR_ERROR + 1))
     try:
         if not curses.has_colors():
             return
@@ -167,6 +171,7 @@ def _init_colors() -> None:
     text = 252 if rich else curses.COLOR_WHITE
     surface = 238 if rich else curses.COLOR_BLUE
     badge = 236 if rich else curses.COLOR_BLACK
+    bar = 24 if rich else curses.COLOR_BLUE
     green, red, yellow, cyan, blue = (108, 174, 180, 109, 110) if rich else (
         curses.COLOR_GREEN, curses.COLOR_RED, curses.COLOR_YELLOW, curses.COLOR_CYAN, curses.COLOR_BLUE,
     )
@@ -185,6 +190,10 @@ def _init_colors() -> None:
         _CP_GRAPH_RX: (66 if rich else curses.COLOR_CYAN, background),
         _CP_GRAPH_TX: (67 if rich else curses.COLOR_BLUE, background),
         _CP_FOCUS: (116 if rich else curses.COLOR_CYAN, background),
+        _CP_BAR: (231 if rich else curses.COLOR_WHITE, bar),
+        _CP_BAR_OK: (157 if rich else curses.COLOR_GREEN, bar),
+        _CP_BAR_WARN: (229 if rich else curses.COLOR_YELLOW, bar),
+        _CP_BAR_ERROR: (231 if rich else curses.COLOR_WHITE, 124 if rich else curses.COLOR_RED),
     }
     for pair, (foreground, back) in pairs.items():
         try:
@@ -267,15 +276,19 @@ def _box(win: Any, title: str, *, focused: bool = False, accent: int = _CP_BORDE
         _add(win, 0, 2, _clip(label, w - 4), title_attr)
 
 
-def _panel_footer(win: Any, note: str, *, key: str, action: str, attr: int) -> None:
-    """Keep the status on the left border and fit a complete shortcut on the right."""
+def _panel_footer(win: Any, note: str, *, attr: int) -> None:
+    """Reserve the panel border for data about this panel."""
     height, width = win.getmaxyx()
     label = f" {note} "
     _add(win, height - 1, 2, _clip(label, width - 3), attr)
-    key_x = width - len(key) - len(action) - 5
-    if _clip(label, key_x - 2) == label:
-        _add(win, height - 1, key_x, f" {key} ", _color(_CP_CYAN) | curses.A_BOLD)
-        _add(win, height - 1, key_x + len(key) + 2, action + " ", _color(_CP_MUTED))
+
+
+def bar_end(win: Any, x: int, text: str, attr: int) -> None:
+    """The status strip can use the final column because it is never the last row."""
+    try:
+        win.addstr(0, x, _glyphs(text), attr)
+    except curses.error:
+        pass
 
 
 def _meter(win: Any, y: int, x: int, width: int, value: float | None, color: int = _CP_GREEN) -> None:

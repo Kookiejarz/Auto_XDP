@@ -112,7 +112,6 @@ def _draw_maps(win: Any, rows: list[MapUsage], scroll: int, focused: bool, *, ex
         _add(win, 1, 2, "No pinned BPF maps.", _color(_CP_MUTED))
         if empty_reason:
             _add(win, 2, 2, empty_reason, _color(_CP_MUTED))
-        _add(win, h - 1, 2, " m back" if expanded else " m expand", _color(_CP_MUTED))
         return
     wide = expanded or w >= 90
     available = max(0, w - 4)
@@ -181,10 +180,9 @@ def _draw_maps(win: Any, rows: list[MapUsage], scroll: int, focused: bool, *, ex
     total = ("≥" if unknown else "") + human_bytes(total_mem)
     if not known:
         total = "--"
-    action = "m back" if expanded else "m expand"
-    footer = [f" {scroll + bool(rows)}-{min(scroll + visible, len(rows))}/{len(rows)} · {action}"]
+    footer = [f" {scroll + 1}-{min(scroll + visible, len(rows))}/{len(rows)}"]
     if expanded:
-        footer += [f" · b {'units' if exact_bytes else 'bytes'}", f" · reported {total}"]
+        footer.append(f" · reported {total}")
         if known:
             footer.append(f" ({total_mem:,} B)")
         if unknown:

@@ -10,7 +10,8 @@ from auto_xdp.admin.formatting import human_bytes
 from auto_xdp.telemetry.geoip import GeoIPResolver
 from auto_xdp.telemetry.relay_client import RelayClient
 from auto_xdp.telemetry.events import describe_reason
-from auto_xdp.telemetry.traffic import _collect_top_traffic, _event_bytes, cookie_counters, counter_value, event_time
+from auto_xdp.telemetry.traffic import _collect_top_traffic, _event_bytes, event_time
+from auto_xdp.tui.health import _cookie_capacity as _cookie_capacity, _draw_cookie as _draw_cookie
 from auto_xdp.tui.services import EventServices
 from auto_xdp.tui.layout import Column, table_columns, table_line
 from auto_xdp.tui.widgets import _add, _add_whole, _box, _color, _CP_MUTED, _CP_GREEN, _CP_RED
@@ -251,7 +252,7 @@ def _draw_events(win: Any, relay: RelayClient, snap: Any, top: int, focused: boo
                     and str(ev.get("dport")) == str(dport_filter)]
         start = max(0, min(filter_scroll, max(0, len(filtered) - visible)))
         events = filtered[start:start + visible]
-        footer = f"{len(filtered)} retained matches  enter:clear filter  {relay.status}"
+        footer = f"{len(filtered)} retained matches · {relay.status}"
     else:
         _, start, events = _event_window(relay, visible, top)
         follow = top >= _event_bottom_top(relay, visible)
@@ -274,8 +275,6 @@ def _draw_events(win: Any, relay: RelayClient, snap: Any, top: int, focused: boo
         footer = f"{tag} · packet records OFF · counters live"
     else:
         footer += " · service=current inventory"
-    if not compact and not port_only:
-        footer = ("d one line · " if expanded else "d details · ") + footer
     _add(win, height - 1, 2, footer, _color(_CP_MUTED))
 
 
@@ -294,7 +293,7 @@ def _draw_drop_reasons(win: Any, relay: RelayClient, scroll: int = 0) -> None:
     if not rows:
         _add(win, 2, 1, "No DROP samples retained; this does not establish absence of drops.")
     _add(win, win.getmaxyx()[0] - 1, 2,
-         f"{scroll + bool(rows)}-{min(scroll + visible, len(rows))}/{len(rows)} reasons  arrows:scroll  c:cookie / health",
+         f"{scroll + bool(rows)}-{min(scroll + visible, len(rows))}/{len(rows)} reasons",
          _color(_CP_MUTED))
 
 
@@ -336,57 +335,3 @@ def _draw_top_traffic(win: Any, relay: RelayClient, geoip: Any = None) -> None:
         # The day a database was built tells whether it is stale, and two of them fit 80 columns.
         footer.append("; DB updated: " + _BUILD_TIME.sub(r"\1", db_updated))
     _add_whole(win, h - 1, 2, footer, _color(_CP_MUTED))
-
-
-def _draw_cookie(win: Any, snap: Any, relay: RelayClient, scroll: int = 0,
-                 geoip: Any = None) -> None:
-    """Counters are cumulative diagnostics, not packet totals or accept counts."""
-    _box(win, "SYN cookie / observation health")
-    h, w = win.getmaxyx()
-    configured = getattr(snap, "cookie_configured", None)
-    configured_text = "unknown" if configured is None else "enabled" if configured else "disabled"
-    runtime = getattr(snap, "cookie_runtime", None)
-    actual = "unknown" if runtime is None else "enabled" if runtime[0] else "disabled"
-    _add(win, 1, 1, f"Cookie: runtime={actual}; configured={configured_text}; backend={snap.backend}")
-    if runtime is None:
-        runtime_text = "Runtime map unavailable; configuration does not prove active protection."
-    else:
-        adaptive = getattr(snap, "cookie_adaptive", None)
-        mode = "nominal" if adaptive is None else "adaptive" if adaptive else "static"
-        runtime_text = (f"Auto {mode}  challenge {'<=' if adaptive else ''}{runtime[1]}%  "
-                        f"shed {runtime[2]}%  ACK {runtime[3]}/s  cooldown {runtime[4] / 1e9:g}s")
-    _add(win, 2, 1, runtime_text)
-    _add(win, 3, 1, "VALID != application accept; handoff success = request assigned, not accepted.", _color(_CP_MUTED))
-    columns = table_columns(w - 4, (Column("name", 42, 4), Column("count", 10, 1, True), Column("rate", 12, 1, True)))
-    _add(win, 4, 2, table_line(columns, dict(name="COUNTER (overlapping; do not sum)", count="COUNT", rate="RATE")), _color(_CP_MUTED))
-    rows = cookie_counters(snap.stats)
-    visible = max(0, h - 11)
-    scroll = max(0, min(scroll, max(0, len(rows) - visible)))
-    for idx, (name, count, rate) in enumerate(rows[scroll:scroll + visible], start=5):
-        _add(win, idx, 2, table_line(columns, dict(name=name, count=str(count) if count is not None else "unknown", rate=rate)))
-    def metrics(y: int, prefix: str, items: list[str]) -> None:
-        _add(win, y, 1, prefix, _color(_CP_MUTED))
-        fields = table_columns(w - len(prefix) - 4, [Column(str(index), len(item)) for index, item in enumerate(items)])
-        _add(win, y, len(prefix) + 2, table_line(fields, {str(index): item for index, item in enumerate(items)}))
-    # Drop and allow events have separate per-CPU budgets; this line accounts for both.
-    limited = [counter_value(snap.stats, name) for name in ("EVENT_RATE_LIMITED", "EVENT_ALLOW_RATE_LIMITED")]
-    metrics(h - 6, "BPF events:", [
-        f"{label}={counter_value(snap.stats, name)}" for label, name in (
-            ("emitted", "EVENT_EMITTED"), ("lost", "EVENT_LOST"), ("suppressed", "EVENT_SUPPRESSED"))
-    ] + ["rate-limited=" + ("unknown" if "unknown" in limited else str(sum(map(int, limited))))])
-    health = relay.telemetry_status
-    metrics(h - 5, "Relay:", [
-        f"{label}={health.get(name, 'unknown')}" for label, name in (
-            ("decoded", "decoded_events"), ("queue loss", "queue_dropped"), ("invalid", "invalid_records"))])
-    metrics(h - 4, "Relay:", [
-        f"{label}={health.get(name, 'unknown')}" for label, name in (
-            ("depth", "queue_depth"), ("retained", "retained_events"), ("port loss", "port_events_dropped"),
-            ("disconnects", "client_disconnects"))])
-    note = "packet records OFF; counters remain live" if _events_suppressed(snap) else relay.status
-    history = str(relay.history_available) if relay.history_available is not None else "unknown"
-    replay = "replay truncated" if relay.history_truncated else "bounded sample"
-    _add(win, h - 3, 1, f"{note}; history available={history}; {replay}", _color(_CP_MUTED))
-    _add(win, h - 2, 1, f"GeoIP: {getattr(geoip, 'status', 'unavailable')}; location estimates do not identify attackers.", _color(_CP_MUTED))
-    _add(win, h - 1, 2,
-         f"{scroll + bool(rows)}-{min(scroll + visible, len(rows))}/{len(rows)}  arrows:scroll  v:samples o:overview q:quit",
-         _color(_CP_MUTED))

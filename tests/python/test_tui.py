@@ -30,6 +30,7 @@ from auto_xdp.tui.app import (
     _mark_audit_reviewed,
 )
 from auto_xdp.tui.traffic import _event_window
+from auto_xdp.tui.handlers import HandlerInventory, HandlerRow
 
 
 class DumpCountTests(unittest.TestCase):
@@ -451,8 +452,8 @@ class TuiObservationTests(unittest.TestCase):
             win = FakeWindow(height=19, width=80)
             snap = TuiSnapshot(cookie_runtime=(1, 90, 200, 1000, 5_000_000_000), cookie_adaptive=adaptive)
             _draw_cookie(win, snap, RelayClient("unused"))
-            self.assertIn(text, win.lines[2])
-            self.assertIn("shed 200%", win.lines[2])
+            self.assertIn(text, win.lines[3])
+            self.assertIn("shed 200%", win.lines[3])
 
     def test_cookie_page_uses_unknown_for_missing_counters_and_config_is_not_runtime(self):
         win = FakeWindow(height=19, width=80)
@@ -462,16 +463,17 @@ class TuiObservationTests(unittest.TestCase):
                                                               ("EVENT_RATE_LIMITED", 5, -1, "-")])
         _draw_cookie(win, snapshot, relay)
         # Half of the pair says nothing about how many events were not written.
-        self.assertIn("rate-limited=unknown", "\n".join(win.lines.values()))
+        self.assertRegex("\n".join(win.lines.values()), r"Rate limited +unknown")
         snapshot.stats.append(("EVENT_ALLOW_RATE_LIMITED", 4, -1, "-"))
         win = FakeWindow(height=19, width=80)
         _draw_cookie(win, snapshot, relay)
         rendered = "\n".join(win.lines.values())
-        self.assertIn("runtime=unknown; configured=enabled", rendered)
-        self.assertIn("VALID != application accept", rendered)
-        self.assertIn("suppressed=8", rendered)
-        self.assertIn("rate-limited=9", rendered)
-        self.assertIn("queue loss=7", rendered)
+        self.assertRegex(rendered, r"SYN Cookie +Runtime +UNKNOWN +Config ON")
+        self.assertIn("Runtime unavailable", rendered)
+        self.assertNotIn("Valid ACKs", rendered)
+        self.assertRegex(rendered, r"Suppressed +8")
+        self.assertRegex(rendered, r"Rate limited +9")
+        self.assertRegex(rendered, r"Queue loss +7")
         self.assertIn("unknown", rendered)
         for y, x, text, _ in win.calls:
             self.assertTrue(0 <= y < 19)
@@ -480,11 +482,57 @@ class TuiObservationTests(unittest.TestCase):
 
     def test_cookie_page_scroll_reaches_handoff_result(self):
         win = FakeWindow(height=19, width=80)
-        snapshot = TuiSnapshot(stats=[("SYN_COOKIE_HANDOFF_SUCCESS", 9, -1, "1 pps")])
+        snapshot = TuiSnapshot(cookie_runtime=(1, 90, 200, 1000, 5_000_000_000),
+                               stats=[("SYN_COOKIE_HANDOFF_SUCCESS", 9, -1, "1 pps")])
         _draw_cookie(win, snapshot, RelayClient("unused"), scroll=100)
         rendered = "\n".join(win.lines.values())
-        self.assertIn("SYN_COOKIE_HANDOFF_SUCCESS", rendered)
-        self.assertIn("9", rendered)
+        self.assertRegex(rendered, r"TC handoffs assigned +9 +1 pps")
+        self.assertIn("VALID", rendered)
+        self.assertIn("application accept", rendered)
+
+    def test_cookie_off_hides_thresholds_counters_and_inactive_handlers(self):
+        snap = TuiSnapshot(cookie_configured=False, cookie_runtime=(0, 90, 200, 1000, 5_000_000_000),
+                           handlers=HandlerInventory([
+                               HandlerRow("TCP", 22, None, "disabled-module", "disabled"),
+                               HandlerRow("UDP", 53, None, "optional-module", "available"),
+                               HandlerRow("PROGRAM", 1, 21, "dispatcher", "loaded"),
+                               HandlerRow("SYNCOOKIE", 0, 22, "cookie-program", "loaded"),
+                           ]))
+        for configured in (False, True):
+            snap.cookie_configured = configured
+            win = FakeWindow(height=17, width=80)
+            _draw_cookie(win, snap, RelayClient("unused"))
+            rendered = "\n".join(win.lines.values())
+            self.assertRegex(rendered, r"SYN Cookie +Runtime +OFF")
+            self.assertEqual("Config ON" in rendered, configured)
+            self.assertEqual("mismatch" in rendered, configured)
+            for text in ("Handlers", "module", "dispatcher", "cookie-program", "90%", "TC handoffs", "Valid ACKs"):
+                self.assertNotIn(text, rendered)
+
+    def test_cookie_only_shows_unique_loaded_modules(self):
+        win = FakeWindow(height=17, width=80)
+        snap = TuiSnapshot(handlers=HandlerInventory([
+            HandlerRow("TCP", 22, 1, "secure-shell", "loaded"),
+            HandlerRow("TC_TCP", 22, 2, "secure-shell", "loaded"),
+            HandlerRow("UDP", 53, None, "inactive", "missing"),
+        ]))
+        _draw_cookie(win, snap, RelayClient("unused"))
+        rendered = "\n".join(win.lines.values())
+        self.assertRegex(rendered, r"Handlers +1 LOADED +secure-shell")
+        self.assertEqual(rendered.count("secure-shell"), 1)
+        self.assertNotIn("inactive", rendered)
+
+    def test_cookie_keeps_relay_and_local_geoip_state_separate(self):
+        relay = RelayClient("unused")
+        relay.status = "relay: connected"
+        relay.history_truncated = True
+        geo = SimpleNamespace(status="degraded: country: " + "数据库" * 40)
+        win = FakeWindow(height=17, width=80)
+        _draw_cookie(win, TuiSnapshot(), relay, geoip=geo)
+        rendered = "\n".join(win.lines.values())
+        self.assertRegex(rendered, r"Event relay +CONNECTED +History truncated")
+        self.assertRegex(rendered, r"GeoIP +DEGRADED +country: 数据库")
+        self.assertIn("…", rendered)
 
     def test_reason_panel_explains_only_retained_drop_events(self):
         relay = RelayClient("unused", max_events=1)
@@ -544,14 +592,14 @@ class TuiObservationTests(unittest.TestCase):
         self.assertNotIn("if=3", rendered)
         self.assertIn("SYN_RATE_DROP", rendered)
         self.assertIn("TCP_DROP", rendered)
-        self.assertIn("d details", rendered)
+        self.assertNotIn("d details", rendered)
         # Details take four lines a packet while no GeoIP database names the source network.
         win = FakeWindow(height=11, width=120)
         with mock.patch("auto_xdp.tui.app.curses.color_pair", return_value=0):
             _draw_events(win, relay, TuiSnapshot(), top=0, focused=False, detail=True)
         rendered = "\n".join(win.lines.values())
         self.assertNotIn("Source network", rendered)
-        self.assertIn("d one line", rendered)
+        self.assertNotIn("d one line", rendered)
         self.assertIn("if=3 len=60", rendered)
         self.assertIn("SYN_RATE_DROP", rendered)
         self.assertIn("if=? len=?", rendered)

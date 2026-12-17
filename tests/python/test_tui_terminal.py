@@ -24,7 +24,7 @@ from auto_xdp.admin import handler_catalog as catalog
 from auto_xdp.telemetry.relay_client import RelayClient
 from auto_xdp.tui import app, widgets
 from auto_xdp.tui.app import MapUsage, _draw, _make_win_set
-from auto_xdp.tui.dashboard import _draw_footer, page_tabs
+from auto_xdp.tui.dashboard import _draw_copy_bar, page_tabs
 from auto_xdp.tui.handler_editor import Outcome, busy_text, draw_busy, draw_errors, draw_form
 from auto_xdp.tui.handlers import HandlerInventory, HandlerRow
 from auto_xdp.tui.maps import _cells
@@ -121,7 +121,7 @@ def _editor_screens(width, height):
                      outcome=Outcome(seen, "reason"), settling=True) for seen in (row, pending)),
                  lambda screen: draw_busy(screen, busy_text(3, 61, "Installing demo", "building and checking main.c"), 4),
                  lambda screen: draw_errors(screen, row, 0),
-                 lambda screen: _draw_footer(screen, _snapshot(), "", "ports", "overview", copy_mode=True)):
+                 _draw_copy_bar):
         screen = Canvas(height, width)
         draw(screen)
         calls += screen.calls

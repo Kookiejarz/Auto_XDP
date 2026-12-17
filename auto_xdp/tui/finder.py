@@ -113,13 +113,20 @@ def draw_finder(screen: Any, matches: list[Target], cursor: int, query: str, iss
     count = f"{cursor + 1 if matches else 0} / {len(matches)}"
     _add(screen, 1, w - len(count) - 3, count, _color(_CP_MUTED))
     if issues_only:
-        _add(screen, 1, 3, "Current observations · select an issue to see the next step", _color(_CP_MUTED))
+        _add(screen, 1, 3, "Current observations", _color(_CP_MUTED))
     else:
         available = w - len(count) - 11
         while _cells(query) >= available:
             query = query[1:]
         _add(screen, 1, 3, "/ " + (query + "_" if query else "port, service, handler, draft, map or page"),
              _color(_CP_CYAN) | curses.A_BOLD)
+    keys = ["↑↓ select", "PgUp/PgDn"]
+    if matches:
+        keys.append("Enter → " + _NAMES[matches[cursor].page])
+    if not issues_only:
+        keys.append("Ctrl-U clear")
+    keys.append("Esc back")
+    _add(screen, 2, 3, "  ".join(keys), _color(_CP_CYAN))
     visible = h - 9
     start = max(0, min(cursor - visible // 2, len(matches) - visible))
     for y, item in enumerate(matches[start:start + visible], 3):
@@ -134,18 +141,15 @@ def draw_finder(screen: Any, matches: list[Target], cursor: int, query: str, iss
         _add(screen, y, 3, _field(category, 9) + "  " + line, attr)
     if matches:
         selected = matches[cursor]
-        _add(screen, h - 6, 3, _field("Enter → " + _NAMES[selected.page], w - 6), _color(_CP_CYAN) | curses.A_BOLD)
         description = (selected.detail + " · " + selected.title if issues_only
                        else selected.title + " · " + selected.detail)
-        for y, line in enumerate(wrap_cells(description, w - 6)[:3], h - 5):
+        for y, line in enumerate(wrap_cells(description, w - 6)[:4], h - 6):
             _add(screen, y, 3, line)
     else:
-        empty = "No issues reported in this snapshot." if issues_only else "No matches · shorten the search or press Ctrl-U to clear."
+        empty = "No issues reported in this snapshot." if issues_only else "No matches"
         _add(screen, 3, 3, empty, _color(_CP_MUTED))
     if error:
         _add(screen, h - 2, 3, _field(error, w - 6), _color(_CP_YELLOW))
-    keys = " ↑↓ select · PgUp/PgDn · Enter open · Esc back "
-    _add(screen, h - 1, 2, keys if issues_only else keys + "· Ctrl-U clear ", _color(_CP_MUTED))
     screen.refresh()
 
 

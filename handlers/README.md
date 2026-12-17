@@ -2,13 +2,19 @@
 
 ## Discover, install and configure
 
-Open `axdp tui`, press **h**, and use **↑/↓** or click to select a row. **Enter**
+In `axdp tui`, **h Handlers** is always available, even when no modules are
+loaded. It opens with active bindings only. Press **f** to show the full
+catalog or switch back to active bindings. **!** opens issues in either view.
+On **c Health**, the SYN Cookie badge shows the runtime switch. A separate
+Handlers row appears only when other handlers are loaded.
+
+Use **↑/↓** or click to select a row in Handlers. **Enter**
 or a double click opens its configuration page. **s** saves settings, **a**
 saves and applies them, and **Esc** closes the page without applying unsaved
-edits. **i** installs a local source, BPF object, or package directory; **r**
-refreshes the inventory. Changes require root; discovery and inspection do not.
+edits. **i** installs a local source, BPF object, or package directory. **r**
+refreshes the inventory. Only changes require root.
 
-The list combines live dispatch entries and programs pinned under this
+The full catalog combines live dispatch entries and programs pinned under this
 application's BPF root with bundled modules, files in the configured handlers
 directory, installed packages, and paths referenced by the current config.
 Internal firewall, socket-tracking, TC-dispatch and SYN-handoff programs are

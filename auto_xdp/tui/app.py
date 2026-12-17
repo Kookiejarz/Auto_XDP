@@ -30,7 +30,7 @@ from auto_xdp.policy import resolve_desired_state
 from auto_xdp.telemetry.geoip import GeoIPResolver
 from auto_xdp.telemetry.relay_client import RelayClient
 from auto_xdp.tui.traffic import (
-    _clamp_event_top, _draw_cookie, _draw_drop_reasons,
+    _clamp_event_top, _cookie_capacity, _draw_cookie, _draw_drop_reasons,
     _draw_events, _draw_top_traffic, _event_bottom_top, _event_page_size,
     _resize_event_top, _events_suppressed,
 )
@@ -42,7 +42,8 @@ from auto_xdp.tui.widgets import (
 )
 from auto_xdp.tui.metrics import NetworkMetrics, NetworkMonitor, graph_interval_seconds
 from auto_xdp.tui.maps import _draw_maps, _cells
-from auto_xdp.tui.layout import Column, table_columns, table_line
+from auto_xdp.tui.layout import Column, header_rows, table_columns, table_line
+from auto_xdp.tui.health import cookie_scroll_limit
 from auto_xdp.tui.handlers import (
     HandlerCache, HandlerInventory, HandlerRow, collect_handlers, draw_handlers, handler_capacity,
 )
@@ -52,11 +53,13 @@ from auto_xdp.tui.handler_editor import edit_handler, install_handler
 from auto_xdp.tui.finder import choose
 from auto_xdp.tui.selection import reselect
 from auto_xdp.tui.dashboard import (
-    SCROLL_FRAME_MS, SCROLL_STEPS, TrafficScroll, _draw_network, _draw_header, _draw_footer, _number, health_issues,
+    SCROLL_FRAME_MS, SCROLL_STEPS, TrafficScroll, _draw_network, _draw_header, _draw_copy_bar, _number, health_issues,
+    system_label,
 )
 from auto_xdp.tui.mouse import MouseAction, _enable_mouse, _disable_mouse, _mouse_action, _port_window_start
 
 
+_SYSTEM_LABEL = system_label()
 DEFAULT_SOCKET = "/var/run/auto_xdp/pkt_events.sock"
 DEFAULT_TUI_MAX_EVENTS = 500
 MAP_INFO_INTERVAL = 10.0
@@ -117,6 +120,8 @@ class TuiSnapshot:
     collected_at: float = 0.0
     rates: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
     hostname: str = field(default_factory=socket.gethostname)
+    system: str = _SYSTEM_LABEL
+    preview: bool = False
     network: NetworkMetrics = field(default_factory=NetworkMetrics)
     stats: list[tuple[str, int, int, str]] = field(default_factory=list)
     maps: list[MapUsage] = field(default_factory=list)
@@ -802,6 +807,7 @@ def _collect_snapshot(
     snap = TuiSnapshot(
         backend=backend,
         policy_mode=config.POLICY_MODE,
+        preview=getattr(args, "preview", False),
         protection_error=protection_error,
         iface=iface,
         map_id=map_id,
@@ -851,7 +857,7 @@ class SnapshotWorker:
         self._stop = threading.Event()
         self._wakeup = threading.Event()
         self._thread = threading.Thread(target=self._run, name="auto-xdp-tui-collector", daemon=True)
-        self._snapshot = TuiSnapshot(status="collecting")
+        self._snapshot = TuiSnapshot(status="collecting", preview=getattr(args, "preview", False))
         self._error = ""
         self._prev_stats: dict[str, tuple[int, int]] = {}
         self._prev_ts = time.monotonic()
@@ -989,17 +995,18 @@ def _make_win_set(stdscr: Any) -> _WinSet | None:
     h, w = stdscr.getmaxyx()
     if h < 20 or w < 80:
         return None
-    content_h = h - 3
+    top = header_rows(w)
+    content_h = h - top
     right_w = max(30, w * 34 // 100)
     left_w = w - right_w - 1
     top_h = max(7, content_h // 3)
     middle_h = max(4, (content_h - top_h - 1) // 2)
     bottom_h = content_h - top_h - middle_h
-    middle_y = 2 + top_h
+    middle_y = top + top_h
     return _WinSet(
         h=h, w=w,
-        network=stdscr.derwin(top_h, left_w, 2, 0),
-        summary=stdscr.derwin(top_h, right_w, 2, left_w + 1),
+        network=stdscr.derwin(top_h, left_w, top, 0),
+        summary=stdscr.derwin(top_h, right_w, top, left_w + 1),
         ports=stdscr.derwin(middle_h, left_w, middle_y, 0),
         maps=stdscr.derwin(middle_h, right_w, middle_y, left_w + 1),
         events=stdscr.derwin(bottom_h, w, middle_y + middle_h, 0),
@@ -1010,7 +1017,8 @@ def _make_full_win(stdscr: Any) -> Any | None:
     h, w = stdscr.getmaxyx()
     if h < 20 or w < 80:
         return None
-    return stdscr.derwin(h - 3, w, 2, 0)
+    top = header_rows(w)
+    return stdscr.derwin(h - top, w, top, 0)
 
 
 def _draw_summary(win: Any, snap: TuiSnapshot) -> None:
@@ -1038,11 +1046,12 @@ def _draw_summary(win: Any, snap: TuiSnapshot) -> None:
         _add(win, 6, 2, table_line(columns, dict(label="Discovered" if snap.backend == "inactive" else "Ports",
                                               value=f"{tcp} TCP / {udp} UDP")), _color(_CP_MUTED))
     if h >= 10:
-        cookie = "unknown" if snap.cookie_runtime is None else "on" if snap.cookie_runtime[0] else "off"
-        _add(win, 7, 2, table_line(columns, dict(label="SYN cookie" if w < 42 else "SYN cookie runtime", value=cookie)), _color(_CP_MUTED))
+        cookie = "UNKNOWN" if snap.cookie_runtime is None else "ON" if snap.cookie_runtime[0] else "OFF"
+        cookie_color = _CP_GREEN if cookie == "ON" else _CP_MUTED if cookie == "OFF" else _CP_YELLOW
+        _add(win, 7, 2, table_line(columns, dict(label="SYN Cookie", value=cookie)), _color(cookie_color) | curses.A_BOLD)
     suppressed = _events_suppressed(snap)
     note = "packet records OFF" if suppressed else f"backend: {snap.backend}"
-    _panel_footer(win, note, key="c", action="health", attr=_color(_CP_YELLOW if suppressed else _CP_MUTED))
+    _panel_footer(win, note, attr=_color(_CP_YELLOW if suppressed else _CP_MUTED))
 
 
 def _draw_audit_page(stdscr: Any, snap: TuiSnapshot, cursor: int, last_error: str) -> None:
@@ -1071,13 +1080,9 @@ def _draw_audit_page(stdscr: Any, snap: TuiSnapshot, cursor: int, last_error: st
                                         zone=str(row["zone"]), subject=str(row["subject"]),
                                         attribution=str(row["attribution"]), reason=str(row["reason"])))
         _add(win, idx, 2, line, attr)
-    footer = "↑↓ select  Enter:approve  p:requests  o:overview  q:quit" if os.geteuid() == 0 else "↑↓ select  root required to approve  p:requests  o:overview  q:quit"
     if len(snap.audit_rows) > visible:
-        footer = f"{scroll + 1}-{min(scroll + visible, len(snap.audit_rows))}/{len(snap.audit_rows)}  " + footer
-    _add(win, win.getmaxyx()[0] - 1, 2, footer, _color(_CP_MUTED))
-    error = last_error or snap.audit_status
-    if error:
-        _add(stdscr, stdscr.getmaxyx()[0] - 1, 0, _clip(error, stdscr.getmaxyx()[1]), _color(_CP_RED) | curses.A_BOLD)
+        _add(win, win.getmaxyx()[0] - 1, 2,
+             f" {scroll + 1}-{min(scroll + visible, len(snap.audit_rows))}/{len(snap.audit_rows)} ", _color(_CP_MUTED))
     stdscr.refresh()
 
 
@@ -1087,7 +1092,7 @@ def _draw_approvals_page(stdscr: Any, snap: TuiSnapshot, cursor: int, scroll: in
         _add(stdscr, 0, 0, "terminal too small; need at least 80x20")
         stdscr.refresh()
         return
-    privileged = os.geteuid() == 0
+    privileged = not snap.preview and os.geteuid() == 0
     _box(win, f"approval workflow  {'root actions enabled' if privileged else 'read-only'}")
     columns = table_columns(win.getmaxyx()[1] - 4, (
         Column("id", 4, 0, True), Column("status", 8), Column("protocol", 5, 0),
@@ -1115,12 +1120,9 @@ def _draw_approvals_page(stdscr: Any, snap: TuiSnapshot, cursor: int, scroll: in
         line = table_line(columns, dict(id=str(row["id"]), status=status, protocol=str(row["protocol"]).upper(),
                                         subject=str(row["subject"]), zone=str(row["zone"]), ports=ports, reason=str(row.get("reason", "-"))))
         _add(win, idx, 2, line, attr)
-    footer = "↑↓ select  n:new  enter:approve  d:reject  x:revoke  a:audit  o:overview  q:quit"
-    if not privileged:
-        footer = "↑↓ select  root required for changes  a:audit  o:overview  q:quit"
-    _add(win, win.getmaxyx()[0] - 1, 2, footer, _color(_CP_MUTED))
-    if last_error:
-        _add(stdscr, stdscr.getmaxyx()[0] - 1, 0, _clip(last_error, stdscr.getmaxyx()[1]), _color(_CP_RED) | curses.A_BOLD)
+    if len(rows) > visible:
+        _add(win, win.getmaxyx()[0] - 1, 2,
+             f" {scroll + 1}-{min(scroll + visible, len(rows))}/{len(rows)} ", _color(_CP_MUTED))
     stdscr.refresh()
 
 
@@ -1153,7 +1155,7 @@ def _tui_prompt(stdscr: Any, label: str) -> str:
                     occupied += cells
                     start -= 1
                 _add(stdscr, 3, 2, _clip(value[start:], available + 1), selected_attr())
-                _add(stdscr, h - 1, 2, " Enter confirm · Esc cancel · ←→ move · Ctrl-U clear ", _color(_CP_MUTED))
+                _add(stdscr, 2, 2, "Enter confirm · Esc cancel · ←→ move · Ctrl-U clear", _color(_CP_MUTED))
                 stdscr.move(3, min(w - 2, 2 + _cells(value[start:cursor])))
             stdscr.refresh()
             try:
@@ -1275,13 +1277,9 @@ def _draw_ports(
         excl_parts.append(f"{excl_ports} port{'s' if excl_ports != 1 else ''}")
     if excl_cidrs:
         excl_parts.append(f"{excl_cidrs} src CIDR{'s' if excl_cidrs != 1 else ''}")
-    footer = [f" {start + bool(display_rows)}-{min(start + visible, len(display_rows))}/{len(display_rows)} · t TCP / u UDP "]
+    footer = [f" {start + bool(display_rows)}-{min(start + visible, len(display_rows))}/{len(display_rows)} "]
     if observed:
-        footer += ["· not filtering ", "· a audit "]
-    if focused:
-        footer.append("· enter events ")
-        if w >= 78:
-            footer.append("· double-click details ")
+        footer.append("· not filtering ")
     if w >= 100 and excl_parts:
         footer += [f"  excluded: {', '.join(excl_parts)}", "  (axdp exclude list)"]
     _add_whole(win, h - 1, 2, footer, _color(_CP_MUTED))
@@ -1314,6 +1312,7 @@ def _draw(
     previous_network: NetworkMetrics | None = None,
     chart_frame: int = SCROLL_STEPS,
     map_highlight: str = "",
+    all_handlers: bool = False,
 ) -> None:
     stdscr.erase()
     h, w = stdscr.getmaxyx()
@@ -1321,8 +1320,13 @@ def _draw(
         _add(stdscr, 0, 0, "Auto XDP · resize to at least 80x20")
         stdscr.refresh()
         return
-    _draw_header(stdscr, snap, page, _dt.datetime.now().strftime("%H:%M:%S"), health_issues(snap, relay))
-    _draw_footer(stdscr, snap, last_error, focus, page, mouse_enabled=mouse_enabled)
+    message = last_error if last_error != snap.protection_error else ""
+    if not message and page == "audit":
+        message = snap.audit_status
+    timestamp = snap.status.removeprefix("updated ") if snap.status.startswith("updated ") else ""
+    _draw_header(stdscr, snap, page, timestamp if len(timestamp) == 8 else _dt.datetime.now().strftime("%H:%M:%S"),
+                 health_issues(snap, relay), focus=focus, filtered=event_dport_filter is not None,
+                 detail=event_detail, map_bytes=map_bytes, all_handlers=all_handlers, message=message)
     maps_empty_reason = (f"{snap.policy_mode.upper()} mode: XDP inactive."
                          if snap.backend == "inactive" and snap.policy_mode in {"audit", "observe"} else "")
     if page == "audit":
@@ -1359,8 +1363,6 @@ def _draw(
         top_h = max(8, int(fh * 0.60))
         bot_h = fh - top_h
         top_win = full_win.derwin(top_h, fw, 0, 0)
-        if last_error:
-            _add(stdscr, h - 1, 0, _clip(last_error, w), _color(_CP_RED) | curses.A_BOLD)
         _draw_top_traffic(top_win, relay, geoip)
         if bot_h >= 4:
             bot_win = full_win.derwin(bot_h, fw, top_h, 0)
@@ -1382,7 +1384,7 @@ def _draw(
     if page == "handlers":
         full_win = _make_full_win(stdscr)
         if full_win is not None:
-            draw_handlers(full_win, snap.handlers, handler_scroll, handler_cursor)
+            draw_handlers(full_win, snap.handlers, handler_scroll, handler_cursor, show_all=all_handlers)
         stdscr.refresh()
         return
     if wins is None:
@@ -1429,6 +1431,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
     handler_scroll = 0
     handler_cursor = 0
     handler_page_active = False
+    all_handlers = False
     event_top = 0
     previous_event_visible = 1
     focus = "ports"
@@ -1476,6 +1479,18 @@ def _curses_main(stdscr: Any, args: Any) -> int:
             ch = stdscr.getch()
             if ch != -1:
                 selection_notice = ""
+                if ch == 27 and not copy_mode:
+                    ui_error, graph_error = "", None
+                    ui_dirty = True
+            if ch == curses.KEY_MOUSE and mouse_enabled:
+                ui_dirty = _refresh_wins() or ui_dirty
+                try:
+                    _, mouse_x, mouse_y, _, mouse_state = curses.getmouse()
+                    mouse = _mouse_action(stdscr, wins, page, mouse_x, mouse_y, mouse_state)
+                except curses.error:
+                    pass
+                if mouse is not None and mouse.kind == "shortcut":
+                    ch = mouse.key
             if ch in (ord("q"), ord("Q")):
                 return 0
             if ch == curses.KEY_F2:
@@ -1512,12 +1527,6 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 ui_dirty = True
                 _refresh_wins()
             if ch == curses.KEY_MOUSE and mouse_enabled:
-                ui_dirty = _refresh_wins() or ui_dirty
-                try:
-                    _, mouse_x, mouse_y, _, mouse_state = curses.getmouse()
-                    mouse = _mouse_action(stdscr, wins, page, mouse_x, mouse_y, mouse_state)
-                except curses.error:
-                    pass
                 ch = -1
                 if mouse is not None:
                     ui_dirty = True
@@ -1591,6 +1600,11 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 page = "traffic" if page != "traffic" else "overview"
                 worker.show_approvals(False)
                 ui_dirty = True
+            if page == "handlers" and ch in (ord("f"), ord("F")):
+                all_handlers = not all_handlers
+                handler_scroll = handler_cursor = 0
+                displayed = None
+                ui_dirty = True
             snap, worker_error = worker.get()
             if choice is not None:
                 target, shown = choice
@@ -1601,6 +1615,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                     page = target.page
                     worker.show_approvals(page == "approvals")
                     if page == "handlers":
+                        all_handlers = target.index >= 0
                         handler_cursor, handler_scroll = index, 0
                     elif page == "audit":
                         audit_cursor = index
@@ -1618,8 +1633,8 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                         focus = "events"
                     elif page in {"traffic", "cookie"}:
                         reasons_scroll = 0
-            if (page == "handlers") != handler_page_active:
-                handler_page_active = page == "handlers"
+            if (page in {"handlers", "cookie"}) != handler_page_active:
+                handler_page_active = page in {"handlers", "cookie"}
                 worker.show_handlers(handler_page_active)
             if page == "overview" and ch in (ord("g"), ord("G")):
                 answer = _tui_prompt(stdscr, f"Graph sample interval in seconds (currently {snap.network.interval:g}s)")
@@ -1667,14 +1682,16 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 previous_port_rows = current_port_rows
                 last_ports_snapshot_at = snap.collected_at
                 ui_dirty = True
+            content_height = wins.h - header_rows(wins.w) if wins is not None else 0
+            table_visible = max(1, content_height - 3)
             if wins is not None:
-                map_visible = max(1, wins.h - 6) if page == "maps" else max(1, wins.maps.getmaxyx()[0] - 3)
-                event_height = wins.h - 3 if page == "events" else wins.events.getmaxyx()[0]
+                map_visible = table_visible if page == "maps" else max(1, wins.maps.getmaxyx()[0] - 3)
+                event_height = content_height if page == "events" else wins.events.getmaxyx()[0]
                 event_visible = max(1, _event_page_size(event_height, relay, compact=page != "events",
                     suppressed=_events_suppressed(snap), detail=event_detail, dport_filter=event_dport_filter,
                     geoip=geoip))
                 if page in {"audit", "approvals"}:
-                    event_visible = max(1, wins.h - 6)
+                    event_visible = table_visible
             else:
                 map_visible = 1
                 event_visible = 1
@@ -1698,7 +1715,8 @@ def _curses_main(stdscr: Any, args: Any) -> int:
             if displayed is not None and page == displayed_page and choice is None:
                 changed = False
                 if page == "handlers" and displayed.handlers is not snap.handlers:
-                    idx = reselect("handlers", displayed.handlers.rows, snap.handlers.rows, handler_cursor)
+                    idx = reselect("handlers", displayed.handlers.visible_rows(all_handlers),
+                                   snap.handlers.visible_rows(all_handlers), handler_cursor)
                     changed = idx < 0
                     if not changed:
                         handler_cursor = idx
@@ -1737,13 +1755,11 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                         page, focus = "events", "events"
                         worker.show_approvals(False)
             elif mouse is not None and mouse.kind == "audit":
-                visible = max(1, stdscr.getmaxyx()[0] - 6)
-                clicked = _port_window_start(audit_cursor, len(snap.audit_rows), visible) + mouse.index
+                clicked = _port_window_start(audit_cursor, len(snap.audit_rows), table_visible) + mouse.index
                 if 0 <= clicked < len(snap.audit_rows):
                     audit_cursor = clicked
             elif mouse is not None and mouse.kind == "approval":
-                visible = max(1, stdscr.getmaxyx()[0] - 6)
-                clicked = _port_window_start(approval_cursor, len(snap.approval_rows), visible) + mouse.index
+                clicked = _port_window_start(approval_cursor, len(snap.approval_rows), table_visible) + mouse.index
                 if 0 <= clicked < len(snap.approval_rows):
                     approval_cursor = clicked
             if page == "audit" and ch in (10, 13, curses.KEY_ENTER):
@@ -1812,17 +1828,18 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                     event_dport_filter = None
                     ui_dirty = True
             if page == "handlers":
-                visible = max(1, handler_capacity((wins.h if wins is not None else 20) - 3))
-                limit = max(0, len(snap.handlers.rows) - visible)
+                handler_rows = snap.handlers.visible_rows(all_handlers)
+                visible = max(1, handler_capacity(content_height))
+                limit = max(0, len(handler_rows) - visible)
                 if ch in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
                     step = visible if ch in (curses.KEY_PPAGE, curses.KEY_NPAGE) else scroll_step
                     handler_cursor += -step if ch in (curses.KEY_UP, curses.KEY_PPAGE) else step
                     ui_dirty = True
-                handler_cursor = max(0, min(max(0, len(snap.handlers.rows) - 1), handler_cursor))
+                handler_cursor = max(0, min(max(0, len(handler_rows) - 1), handler_cursor))
                 handler_scroll = max(0, min(limit, max(handler_cursor - visible + 1, min(handler_scroll, handler_cursor))))
-                if ch in (10, 13, curses.KEY_ENTER) and snap.handlers.rows:
+                if ch in (10, 13, curses.KEY_ENTER) and handler_rows:
                     try:
-                        ui_error = edit_handler(stdscr, snap.handlers.rows[handler_cursor], handler_catalog.Context.from_args(args),
+                        ui_error = edit_handler(stdscr, handler_rows[handler_cursor], handler_catalog.Context.from_args(args),
                                                 _tui_prompt, observe=worker.observe_handlers, shown=worker.handlers)
                     except (OSError, RuntimeError, ValueError) as exc:
                         ui_error = str(exc)
@@ -1835,6 +1852,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                     try:
                         path = _tui_prompt(stdscr, "Install local .c/.o or package directory: ")
                         if path:
+                            all_handlers = True
                             name = _tui_prompt(stdscr, "Module name (blank uses package/file name): ")
                             context = handler_catalog.Context.from_args(args)
                             module = install_handler(stdscr, context, Path(path), name, worker.observe_handlers)
@@ -1880,8 +1898,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                     approval_cursor = min(len(snap.approval_rows) - 1, approval_cursor + max(1, event_visible))
                     ui_dirty = True
             elif page in {"traffic", "cookie"}:
-                content_height = stdscr.getmaxyx()[0] - 3
-                reasons_visible = (max(1, content_height - 11) if page == "cookie" else
+                reasons_visible = (max(1, _cookie_capacity(content_height)) if page == "cookie" else
                                    max(1, (content_height - max(8, int(content_height * 0.60)) - 3) // 2))
                 if ch == curses.KEY_UP:
                     reasons_scroll = max(0, reasons_scroll - scroll_step)
@@ -1895,6 +1912,8 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 elif ch == curses.KEY_NPAGE:
                     reasons_scroll += reasons_visible
                     ui_dirty = True
+                if page == "cookie":
+                    reasons_scroll = min(reasons_scroll, cookie_scroll_limit(snap, content_height))
             elif focus == "ports":
                 if ch == curses.KEY_UP:
                     port_cursor = max(0, port_cursor - scroll_step)
@@ -1906,7 +1925,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 event_step = event_visible
                 if (page == "events" and event_detail and event_dport_filter is None and wins is not None
                         and ch in (curses.KEY_PPAGE, curses.KEY_NPAGE)):
-                    event_step = max(1, _event_page_size(wins.h - 3, relay, suppressed=_events_suppressed(snap),
+                    event_step = max(1, _event_page_size(content_height, relay, suppressed=_events_suppressed(snap),
                         detail=True, edge=event_top - relay.events_offset, backward=ch == curses.KEY_PPAGE,
                         geoip=geoip))
                 if ch == curses.KEY_UP:
@@ -1951,7 +1970,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
             if (relay.events_offset, relay.events_end, relay.status) != relay_state_before:
                 ui_dirty = True
                 if page == "events" and event_detail and event_dport_filter is None and wins is not None:
-                    event_visible = max(1, _event_page_size(wins.h - 3, relay, detail=True,
+                    event_visible = max(1, _event_page_size(content_height, relay, detail=True,
                                                            suppressed=_events_suppressed(snap), geoip=geoip))
                     previous_event_visible = event_visible
             if relay.ports_dirty:
@@ -2005,10 +2024,10 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 _draw(stdscr, snap, relay, last_error, map_scroll, event_top, focus, port_marks, wins, port_filter, page, reasons_scroll, port_cursor, event_dport_filter, event_filter_scroll, audit_cursor, approval_cursor, geoip, mouse_enabled,
                       handler_scroll=handler_scroll, map_bytes=map_bytes, handler_cursor=handler_cursor,
                       event_detail=event_detail, previous_network=traffic_scroll.previous, chart_frame=chart_frame,
-                      map_highlight=map_highlight)
+                      map_highlight=map_highlight, all_handlers=all_handlers)
                 displayed, displayed_page, displayed_filter = snap, page, port_filter
                 if copy_mode:
-                    _draw_footer(stdscr, snap, "", focus, page, copy_mode=True)
+                    _draw_copy_bar(stdscr)
                     stdscr.refresh()
                 last_draw_at = now
                 last_draw_state = draw_state

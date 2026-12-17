@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import curses
+import os
+import platform
 from dataclasses import dataclass
 from typing import Any, Sequence
 
 from auto_xdp.admin.formatting import human_bytes
+from auto_xdp.tui.health import cookie_scroll_limit
+from auto_xdp.tui.layout import header_rows
 from auto_xdp.tui.maps import _cells, _field
 from auto_xdp.tui.metrics import NETWORK_HISTORY_SAMPLES, NetworkMetrics
 from auto_xdp.tui.traffic import _events_suppressed
 from auto_xdp.tui.widgets import (
     _add, _box, _clip, _color, _panel_footer, _CP_BLUE, _CP_BORDER, _CP_CYAN, _CP_GREEN,
+    _CP_BAR, _CP_BAR_OK, _CP_BAR_WARN, _CP_BAR_ERROR, bar_end,
     _CP_MUTED, _CP_RED, _CP_YELLOW, graph_cell, selected_attr, _CP_GRAPH_RX, _CP_GRAPH_TX,
 )
 
@@ -153,8 +158,8 @@ def _draw_network(win: Any, network: NetworkMetrics, snap: Any, *,
             label_peak = f"peak {_bits(peak)}"
             _add(win, y, w - 2 - len(label_peak), label_peak, _color(_CP_MUTED))
     samples = min(max(len(network.rx_history), len(network.tx_history)), NETWORK_HISTORY_SAMPLES, width * 2)
-    note = f"g interval {network.interval:g}s · {samples} {'sample' if samples == 1 else 'samples'}"
-    _panel_footer(win, note, key="v", action="sources", attr=_color(_CP_MUTED))
+    note = f"{network.interval:g}s · {samples} {'sample' if samples == 1 else 'samples'}"
+    _panel_footer(win, note, attr=_color(_CP_MUTED))
 
 
 _PAGES = (
@@ -275,58 +280,139 @@ def health_issues(snap: Any, relay: Any = None) -> list[str]:
     return [item.text for item in health_items(snap, relay)]
 
 
-def _draw_header(stdscr: Any, snap: Any, page: str, clock: str, issues: Sequence[str] | None = None) -> None:
-    _, w = stdscr.getmaxyx()
-    _add(stdscr, 0, 1, "AUTO XDP", _color(_CP_CYAN) | curses.A_BOLD)
-    badge, badge_color = _policy_badge(snap)
-    _add(stdscr, 0, 12, badge, _color(badge_color) | curses.A_BOLD)
-    identity = snap.hostname or snap.attach_target or snap.iface
-    identity_x = 14 + len(badge)
-    right = w - len(clock) - 4
+def system_label() -> str:
+    """Identify the machine running the TUI, even outside a terminal multiplexer."""
+    try:
+        release = platform.freedesktop_os_release()
+    except OSError:
+        return platform.system() or "Host"
+    name = "RHEL" if release.get("ID") == "rhel" else release.get("NAME", "Linux")
+    return f"{name} {release.get('VERSION_ID', '')}".strip()
+
+
+_ACTIONS = (("/ Find", ord("/")), ("! Issues", ord("!")), ("F2 Copy", curses.KEY_F2), ("q Quit", ord("q")))
+_ACTION_TEXT = "  ".join(label for label, _ in _ACTIONS)
+
+
+def action_position(width: int) -> tuple[int, int]:
+    """Share hit boxes with the mouse handler. Wide terminals fit a clock to the right."""
+    wide = header_rows(width) == 2
+    return (0 if wide else 2), width - len(_ACTION_TEXT) - (11 if wide else 2)
+
+
+def action_key(width: int, x: int, y: int) -> int | None:
+    row, start = action_position(width)
+    if y == row:
+        for text, key in _ACTIONS:
+            if start <= x < start + len(text):
+                return key
+            start += len(text) + 2
+    return None
+
+
+def _shortcuts(page: str, focus: str, filtered: bool, detail: bool, map_bytes: bool,
+               all_handlers: bool, readonly: bool) -> tuple[str, ...]:
+    if page == "overview":
+        action = "Enter clear" if filtered else "Enter events"
+        if focus == "ports":
+            return ("Tab focus", "↑↓", action, "t/u TCP/UDP", "g interval")
+        if focus == "events" and filtered:
+            return ("Tab focus", "↑↓ scroll", "Enter clear", "g interval")
+        return ("Tab focus", "↑↓ scroll", "g interval")
+    if page == "handlers":
+        return ("f active" if all_handlers else "f show all", "Enter open", "r refresh",
+                "" if readonly else "i install", "↑↓ select")
+    if page == "approvals":
+        if readonly:
+            return ("Read-only", "↑↓ select", "PgUp/PgDn")
+        return ("Enter approve", "d reject", "x revoke", "n new")
+    if page == "audit":
+        return ("Read-only" if readonly else "Enter approve", "↑↓ select", "PgUp/PgDn")
+    if page == "events":
+        return ("d compact" if detail else "d details", "Enter clear" if filtered else "", "↑↓ scroll", "PgUp/PgDn")
+    if page == "maps":
+        return ("b units" if map_bytes else "b bytes", "↑↓ scroll", "PgUp/PgDn")
+    return ("↑↓ scroll", "PgUp/PgDn")
+
+
+def _draw_header(stdscr: Any, snap: Any, page: str, clock: str, issues: Sequence[str] | None = None,
+                 *, focus: str = "ports", filtered: bool = False, detail: bool = False, map_bytes: bool = False,
+                 all_handlers: bool = False, message: str = "") -> None:
+    """One status strip, one navigation row, and a separate key row only on narrow terminals."""
+    h, w = stdscr.getmaxyx()
+    action_y, action_x = action_position(w)
+    preview = getattr(snap, "preview", False)
+    readonly = preview or os.geteuid() != 0
+    bar = _color(_CP_BAR)
+    badge, color = _policy_badge(snap)
     if issues is None:
         issues = health_issues(snap)
-    # One place answers "is anything wrong?": the first issue and how many there are.
-    # "OK" is claimed only next to a green badge; a host that is not filtering
-    # (by design in audit mode, or by fault) is not described as fine.
-    health = "● OK" if badge_color == _CP_GREEN else ""
-    if issues:
-        _add(stdscr, 0, right - 3, "[!]", _color(_CP_CYAN) | curses.A_BOLD)
-        right -= 4
-        more = f" (+{len(issues) - 1} more)" if len(issues) > 1 else ""
-        room = max(0, right - identity_x - len(more))
-        first = _field(f"▲ {issues[0]}", room).rstrip() if issues[0] != badge else ""
-        health = first + more
-    health_x = right - _cells(health)
-    if health:
-        serious = bool(getattr(snap, "protection_error", "")) or badge_color == _CP_RED
-        color = _CP_GREEN if not issues else _CP_RED if serious else _CP_YELLOW
-        _add(stdscr, 0, health_x, health, _color(color) | (curses.A_BOLD if issues else 0))
-    _add(stdscr, 0, identity_x, _clip(identity, health_x - 1 - identity_x), _color(_CP_MUTED))
-    _add(stdscr, 0, max(0, w - len(clock) - 2), clock, _color(_CP_MUTED))
-    for x, text, target in page_tabs(w):
+    more = f" (+{len(issues) - 1} more)" if len(issues) > 1 else ""
+    problem = (f"▲ {issues[0]}" if issues and issues[0] != badge else "")
+    health = problem or ("● OK" if color == _CP_GREEN and not issues else "")
+    badge = badge.removeprefix("Mode ")
+    # Keep the interface and read-only marker visible before optional host details.
+    end = action_x - 2 if action_y == 0 else w - 11
+    host = snap.hostname.split(".")[0] if not preview and w >= 140 else ""
+    iface = _field(snap.iface or "-", 15).rstrip()
+    identity = [getattr(snap, "system", "") or "Linux", iface]
+    if host:
+        identity.insert(1, host)
+    label = " | ".join(identity)
+    suffix = " | READ-ONLY PREVIEW" if preview else " | READ-ONLY" if readonly else ""
+    budget = end - len(badge) - len(suffix) - len(more) - 6
+    reserve = min(21 if problem else 5, _cells(health))
+    if preview and budget < _cells(iface) + reserve:
+        suffix = " | RO PREVIEW"
+        budget += 7
+    if host and _cells(label) > budget - reserve:
+        label = " | ".join((identity[0], iface))
+    if _cells(label) > budget - reserve:
+        label = iface
+    label = _field(label, max(1, budget - min(9, reserve))).rstrip() + suffix
+    colors = {_CP_GREEN: _CP_BAR_OK, _CP_YELLOW: _CP_BAR_WARN, _CP_RED: _CP_BAR_ERROR}
+    x = 0
+
+    def segment(text: str, attr: int = bar) -> None:
+        nonlocal x
+        if text:
+            _add(stdscr, 0, x, text, attr)
+            x += _cells(text)
+
+    segment(f" {label}  ", bar | curses.A_BOLD)
+    segment(badge, _color(colors[color]) | curses.A_BOLD)
+    segment("  ")
+    health = _field(health, max(0, end - x - len(more))).rstrip() + more
+    tint = _CP_BAR_ERROR if getattr(snap, "protection_error", "") or color == _CP_RED else _CP_BAR_WARN if issues else _CP_BAR_OK
+    segment(health, _color(tint) | curses.A_BOLD)
+    if action_y == 0:
+        segment(" " * (action_x - x))
+        segment(_ACTION_TEXT, bar | curses.A_BOLD)
+    segment(" " * (w - 9 - x))
+    bar_end(stdscr, w - 9, clock + " ", bar)
+    tabs = page_tabs(w)
+    for start, text, target in tabs:
         active = target == page
-        _add(stdscr, 1, x, text, (selected_attr() | curses.A_BOLD) if active else _color(_CP_MUTED))
-
-
-def _draw_footer(stdscr: Any, snap: Any, error: str, focus: str, page: str, *,
-                 mouse_enabled: bool = False, copy_mode: bool = False) -> None:
-    h, w = stdscr.getmaxyx()
-    if copy_mode:
-        text = " COPY MODE · screen paused · drag to select · F2 resume · q quit"
-        _add(stdscr, h - 1, 0, text.ljust(max(0, w - 1)), selected_attr())
+        _add(stdscr, 1, start, text, (selected_attr() | curses.A_BOLD) if active else _color(_CP_MUTED))
+    start = 1 if action_y else tabs[-1][0] + len(tabs[-1][1]) + 1
+    right = action_x - 2 if action_y else w - 1
+    if action_y:
+        _add(stdscr, action_y, action_x, _ACTION_TEXT, _color(_CP_CYAN) | curses.A_BOLD)
+    if page == "cookie" and not message and not cookie_scroll_limit(snap, h - header_rows(w)):
         return
-    if error:
-        _add(stdscr, h - 1, 1, error, _color(_CP_RED) | curses.A_BOLD)
-        return
-    if page == "overview":
-        text = f" tab focus: {focus}  ↑↓ scroll  enter filter  F2 copy  q quit"
+    hints = ""
+    for label in _shortcuts(page, focus, filtered, detail, map_bytes, all_handlers, readonly):
+        candidate = (hints + "  " + label).strip()
+        if _cells(candidate) <= right - start:
+            hints = candidate
+    if message:
+        _add(stdscr, action_y or 1, start, _field(message, right - start), _color(_CP_YELLOW) | curses.A_BOLD)
     else:
-        text = " ↑↓ scroll  PgUp/PgDn page  F2 copy  o overview  q quit"
-    if mouse_enabled:
-        text = (f" tab focus: {focus}  click tabs  wheel/↑↓  F2 copy  q quit" if page == "overview"
-                else " click tabs  wheel/↑↓  F2 copy  o overview  q quit")
-    text += "  / find  ! issues"
-    _add(stdscr, h - 1, 0, text, _color(_CP_MUTED))
-    if w >= 110:
-        status = _field(snap.status or "collecting", w - _cells(text) - 4).rstrip()
-        _add(stdscr, h - 1, w - _cells(status) - 2, status, _color(_CP_MUTED))
+        _add(stdscr, action_y or 1, start if action_y else right - _cells(hints), hints, _color(_CP_CYAN))
+
+
+def _draw_copy_bar(stdscr: Any) -> None:
+    width = stdscr.getmaxyx()[1]
+    text = " COPY MODE · screen paused · drag to select · F2 resume · q quit"
+    if width >= 80:
+        bar_end(stdscr, 0, text.ljust(width), selected_attr())

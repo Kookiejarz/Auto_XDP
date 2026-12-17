@@ -36,6 +36,8 @@ def test_jump_cycles_through_a_draft_across_pages_without_writing(cookie):
     path, edit = cookie
     before = config_file.read_snapshot(path)
     screen = edit([ord("n")] * 3)
+    assert all(key in screen.line(1) for key in ("Enter edit", "n next", "u undo", "a apply", "Esc back"))
+    assert "n next" not in screen.line(4) and screen.line(19) == ""
     assert "Draft saved · 2 changed" in screen.line(4)
     assert "Try live update" in screen.line(4)
     assert any("Port SYN/s by service" in text and "400" in text for text, _ in screen.adds(13))

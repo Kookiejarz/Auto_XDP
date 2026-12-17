@@ -86,7 +86,7 @@ def main(root, iface, repository):
                 "env", "TERM=xterm-256color", "LANG=C.UTF-8", "PYTHONPATH=" + str(repository),
                 *command, "tui", "--interval", "0.1", "--socket", str(base / "missing.sock")])
             tmux("new-session", "-d", "-s", "live", "-x", "140", "-y", "42", shell)
-            wait(lambda s: "Ports" in s or "Auto XDP" in s, "TUI started")
+            wait(lambda s: "Handlers" in s and "/ Find" in s, "TUI started")
             keys("h")
             wait(lambda s: "Handlers & slots" in s, "handler catalog opened")
             install(package, "TUI demo")

@@ -194,9 +194,9 @@ def test_apply_animates_with_its_phase_and_elapsed_time_and_repaints_only_the_st
     assert texts[-1] == f"{SPINNER[(len(texts) - 1) % 8]} Applying ICMP · checking what is loaded… {len(texts) - 1}s"
     assert f"Applying ICMP · loading programs and syncing policy… {seconds[10]}s" in texts[10]
     first, last = frames[0][0], frames[-1][0]
-    # The form was painted once, with the footer saying why keys do nothing ...
-    footer = [event[3] for event in screen.log[:last] if event[0] == "add" and event[1] == 23]
-    assert footer[-1] == " Working · keys are ignored until this finishes "
+    # The form was painted once, with the controls replaced by the reason keys do nothing ...
+    controls = [event[3] for event in screen.log[:last] if event[0] == "add" and event[1] == 1]
+    assert controls[-1] == "Working · keys are ignored until this finishes"
     assert not any(event[0] == "erase" for event in screen.log[first:last])
     # ... and after that a frame is the status line alone, cleared to its end and never past the frame.
     painted = first + screen.log[first:].index(("refresh",))
@@ -630,7 +630,7 @@ def test_editing_after_apply_drops_the_stale_result_line(form):
     screen = Screen(24, 80, [ord("a"), ord(" "), 27])
     form.configure(Slow(screen))
     form.edit(screen)
-    assert screen.line(21) == "Unsaved changes. s saves; a saves and applies."
+    assert "1 unsaved" in screen.line(4) and "● loaded" not in screen.line(21)
     assert screen.line(22) == ""
     assert screen.line(3).endswith("observed ● loaded · program 57")     # still what was last observed
 
@@ -753,7 +753,7 @@ def test_an_apply_that_failed_after_saving_is_followed_in_the_header_too(form, m
     form.configure(Slow(screen, error=catalog.ActivationError(RuntimeError("exit 1"), "rev-2")))
     _follow(form, monkeypatch, screen, [loaded(module, 58)], _row("ICMP", 1, None, "configured")(module))
     assert _headers(screen) == ["available · program -", "▲ configured · program -", "● loaded · program 58"]
-    assert screen.adds(21)[-1][0] == "⚠ Operation failed · e shows full error"      # the notice stays
+    assert screen.adds(21)[-1][0] == "⚠ Operation failed"      # the notice stays
 
 
 def test_a_published_list_that_cannot_be_searched_leaves_the_form_as_it_is(form, monkeypatch):
@@ -941,8 +941,8 @@ def test_an_apply_that_failed_after_saving_shows_the_state_read_back_in_the_head
     assert "Applying ICMP · checking what is loaded… " in working(screen)[-1][1]
     # Everything else about a failure is as it was.
     notice, attr = screen.adds(21)[-1]
-    assert notice == "⚠ Operation failed · e shows full error" and _pair(attr) == _CP_YELLOW
-    assert screen.line(22) == "" and " e errors · Esc back " in screen.line(23)
+    assert notice == "⚠ Operation failed" and _pair(attr) == _CP_YELLOW
+    assert screen.line(22) == "" and "e errors  Esc back" in screen.line(1)
 
 
 def test_a_failed_apply_whose_readback_fails_too_reports_the_failure(form):
@@ -952,7 +952,7 @@ def test_a_failed_apply_whose_readback_fails_too_reports_the_failure(form):
     form.configure(Slow(screen, error=catalog.ActivationError(RuntimeError("exit 1"), "rev-2")))
     assert form.edit(screen, row=loaded(module)) == "Configuration saved, but activation failed: exit 1"
     assert screen.line(3).endswith("observed ▲ unknown · program -")
-    assert screen.adds(21)[-1][0] == "⚠ Operation failed · e shows full error"
+    assert screen.adds(21)[-1][0] == "⚠ Operation failed"
 
 
 def test_a_failed_apply_whose_saved_configuration_cannot_be_read_back_reports_the_failure(form, monkeypatch):
@@ -970,7 +970,7 @@ def test_the_failure_notice_is_never_covered_by_an_observed_state(form):
     screen = Screen(24, 80)
     handler_editor.draw_form(screen, loaded(module), catalog.fields_for(module), {"enabled": True}, 0, "exit 1",
                              operation_error="exit 1", outcome=handler_editor.Outcome(loaded(module)))
-    assert screen.line(21) == "⚠ Operation failed · e shows full error" and screen.line(22) == ""
+    assert screen.line(21) == "⚠ Operation failed" and screen.line(22) == ""
 
 
 def test_keys_typed_during_an_operation_that_fails_are_discarded_too(form, monkeypatch):
@@ -982,18 +982,19 @@ def test_keys_typed_during_an_operation_that_fails_are_discarded_too(form, monke
     assert form.edit(screen) == "load failed"
     assert flushed == [27, ord("q")] and screen.read == [ord("a"), curses.KEY_DOWN, 27]
     # The failure notice was on screen when the next key was read, not skipped by a typed Esc.
-    assert any(text == "⚠ Operation failed · e shows full error" for text, _ in screen.adds(21))
+    assert any(text == "⚠ Operation failed" for text, _ in screen.adds(21))
 
 
-def test_the_failure_notice_and_footer_are_unchanged(form):
+def test_the_failure_notice_keeps_diagnostic_controls_at_the_top(form):
     form.setup(rows=[])
     screen = Screen(24, 80, [ord("a"), 27])
     form.configure(Slow(screen, error=RuntimeError("Runtime command failed (exit 1): bash auto_xdp_start.sh")))
     assert form.edit(screen) == "Runtime command failed (exit 1): bash auto_xdp_start.sh"
     notice, attr = screen.adds(21)[-1]
-    assert notice == "⚠ Operation failed · e shows full error" and _pair(attr) == _CP_YELLOW
+    assert notice == "⚠ Operation failed" and _pair(attr) == _CP_YELLOW
     assert screen.line(22) == ""
-    assert screen.line(23).endswith(" ↑↓ select · Enter edit · s save · a apply · e errors · Esc back ")
+    assert screen.line(1).endswith("e errors  Esc back") and "a apply" in screen.line(1)
+    assert screen.line(23) == ""
     assert screen.line(3).endswith("observed available · program -")
     assert form.observer_threads == []           # nothing was saved: the state from before still holds
 
@@ -1073,7 +1074,8 @@ def test_install_is_animated_in_its_own_panel_and_refreshes_the_list_off_the_ui_
     assert frames[-1].startswith(f"{SPINNER[(len(frames) - 1) % 8]} Installing main.c · refreshing the handler list… ")
     drawn = "\n".join(event[3] for event in screen.log if event[0] == "add")
     assert " Install handler / main.c " in drawn and "Source: /src/demo/main.c" in drawn
-    assert "Nothing is loaded until you choose Apply." in drawn and "Working · keys are ignored" in drawn
+    assert "Nothing is loaded until you choose Apply." in drawn
+    assert "Working · keys are ignored" in screen.line(1) and screen.line(23) == ""
     assert frames[-1].endswith("s") and "refreshing the handler list" in frames[-1]
     assert sum(event[0] == "erase" for event in screen.log) == 1
     assert screen.threads == {MAIN} and len(set(threads)) == 1 and MAIN not in threads
@@ -1170,8 +1172,8 @@ def test_the_list_shows_the_new_state_in_the_first_frame_after_the_form_closes(m
         assert shown() is after
         return APPLIED
     monkeypatch.setattr(app, "edit_handler", editor)
-    draw = _dashboard(monkeypatch, tmp_path, [10, ord("q")], worker)
-    first = draw.call_args_list[0]
+    draw = _dashboard(monkeypatch, tmp_path, [ord("f"), 10, ord("q")], worker)
+    first = draw.call_args_list[1]
     assert first.args[1].handlers is after and first.args[3] == APPLIED
     assert worker.calls.index("observe_handlers") < worker.calls.index("refresh_handlers")
     # The page itself then draws the row as loaded, in green.
@@ -1216,8 +1218,9 @@ def test_a_resize_made_in_the_form_or_during_the_operation_is_adopted_by_the_das
         return module if key == ord("i") else ""
     monkeypatch.setattr(app, "install_handler", resized)
     monkeypatch.setattr(app, "edit_handler", resized if key == 10 else lambda *args, **kwargs: "")
-    draw = _dashboard(monkeypatch, tmp_path, [key, ord("q")], Worker(TuiSnapshot(handlers=listed), listed))
-    wins = draw.call_args_list[0].args[8]
+    keys = [ord("f"), key] if key == 10 else [key]
+    draw = _dashboard(monkeypatch, tmp_path, [*keys, ord("q")], Worker(TuiSnapshot(handlers=listed), listed))
+    wins = draw.call_args_list[-1].args[8]
     assert (wins.h, wins.w) == (50, 160)
 
 

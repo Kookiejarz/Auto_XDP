@@ -30,11 +30,14 @@ def test_wide_input_and_no_results_stay_within_borders(width, height):
     row = finder.Target("handlers", "Handler", "数据库" * 40, "Draft · TCP/443")
     finder.draw_finder(screen, [row], 0, "服务" * 64, False)
     text = "\n".join(screen.shown())
-    assert "Enter → Handlers" in text and "1 / 1" in text and "Ctrl-U clear" in text
+    assert "1 / 1" in text and "Enter → Handlers" in screen.shown()[2]
+    assert "Ctrl-U clear" in screen.shown()[2] and "Esc back" in screen.shown()[2]
+    assert not any("Enter" in line or "Esc" in line for line in screen.shown()[3:])
     finder.draw_finder(screen, [], 0, "unmatched", False)
     assert "No matches" in "\n".join(screen.shown())
     finder.draw_finder(screen, [], 0, "", True)
     assert "No issues reported" in "\n".join(screen.shown())
+    assert "Esc back" in screen.shown()[2] and "Ctrl-U" not in screen.shown()[2]
 
 
 def test_issue_resolves_module_in_new_inventory_and_fails_closed_if_removed():

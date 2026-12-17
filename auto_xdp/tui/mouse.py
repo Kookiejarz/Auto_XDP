@@ -5,7 +5,9 @@ import curses
 from dataclasses import dataclass
 from typing import Any
 
-from auto_xdp.tui.dashboard import page_tabs
+from auto_xdp.tui.dashboard import action_key, page_tabs
+from auto_xdp.tui.handlers import handler_capacity
+from auto_xdp.tui.layout import header_rows
 
 
 @dataclass(frozen=True)
@@ -46,12 +48,15 @@ def _mouse_action(screen: Any, wins: Any, page: str, x: int, y: int, state: int)
     wheel_up = bool(state & curses.BUTTON4_PRESSED)
     wheel_down = bool(state & getattr(curses, "BUTTON5_PRESSED", 0))
     key = curses.KEY_UP if wheel_up else curses.KEY_DOWN
+    if click and (shortcut := action_key(width, x, y)) is not None:
+        return MouseAction("shortcut", key=shortcut)
     if y == 1 and click:
         for start, text, target in page_tabs(width):
             end = start + len(text)
             if start <= x < min(end, width - 1):
                 return MouseAction("page", target)
-    if page == "events" and y == 2 and click:
+    top = header_rows(width)
+    if page == "events" and y == top and click:
         return MouseAction("clear_filter")
     if page == "overview" and wins is not None:
         for target in ("ports", "maps", "events"):
@@ -69,13 +74,15 @@ def _mouse_action(screen: Any, wins: Any, page: str, x: int, y: int, state: int)
                 if target == "ports" and 2 <= row < h - 1:
                     return MouseAction("port_events" if double else "port", target, row - 2)
                 return MouseAction("focus", target)
-    elif 2 <= y < height - 1:
+    elif y >= top:
         if wheel_up or wheel_down:
             return MouseAction("scroll", page, key=key)
-        if click and page == "approvals" and 4 <= y < height - 2:
-            return MouseAction("approval", index=y - 4)
-        if click and page == "audit" and 4 <= y < height - 2:
-            return MouseAction("audit", index=y - 4)
-        if click and page == "handlers" and 5 <= y < height - 3:
-            return MouseAction("handler", index=(y - 5) // 2, key=curses.KEY_ENTER if double else -1)
+        if click and page == "approvals" and top + 2 <= y < height - 1:
+            return MouseAction("approval", index=y - top - 2)
+        if click and page == "audit" and top + 2 <= y < height - 1:
+            return MouseAction("audit", index=y - top - 2)
+        if click and page == "handlers":
+            index = (y - top - 3) // 2
+            if 0 <= index < handler_capacity(height - top):
+                return MouseAction("handler", index=index, key=curses.KEY_ENTER if double else -1)
     return None
