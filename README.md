@@ -190,6 +190,12 @@ Auto XDP now synchronizes allow rules for approved listeners as they appear and
 disappear. You can check the effective policy with `sudo axdp ports` and open
 the live dashboard with `sudo axdp tui`.
 
+Press **/** to find a port, service, module, map or page. Try `tcp/443`,
+`nginx` or `draft`. In Requests you can also find a request by ID or
+subject. Press **!** to see all reported issues and the suggested next
+step for each. **Enter** in either list opens the destination without
+changing policy. **Esc** returns to the previous view.
+
 XDP drops IP fragments by default. If a service needs fragmented UDP or
 established TCP traffic, set `ip_fragments = "tracked"` in the existing
 `[firewall]` section of `/etc/auto_xdp/config.toml`. Review the

@@ -686,6 +686,9 @@ def mouse_main(monkeypatch, tmp_path):
             def getch(self):
                 return next(keys)
 
+            def get_wch(self):
+                return next(keys)
+
         keys = iter((list(keys_override) if keys_override is not None
                      else [curses.KEY_MOUSE] * len(clicks)) + [ord("q")])
         events = iter(clicks)
@@ -1561,6 +1564,77 @@ def test_health_says_when_the_event_list_is_only_a_sample():
     assert health_issues(busy, relay) == []
 
 
+def test_health_items_have_specific_destinations_and_keep_the_header_order():
+    from auto_xdp.admin.handler_catalog import Module
+    from auto_xdp.tui.dashboard import health_items, health_issues
+    snap = _snapshot()
+    snap.attach_targets += [("eth1", "xdp off"), ("eth2", "unknown")]
+    failed = Module("demo", "Demo", "/demo.c", build_error="bad object")
+    cookie = Module("syncookie", "SYN Cookie", "/guard.c", kind="syncookie")
+    snap.handlers.rows = [
+        HandlerRow("TCP", 80, 2, "web", "loaded", module=failed),
+        HandlerRow("TC_TCP", 80, 3, "web", "loaded", module=failed),
+        HandlerRow("SYNCOOKIE", 0, 5, "guard", "incomplete", module=cookie),
+    ]
+    snap.audit_status = "audit: cannot read listeners"
+    snap.rates["EVENT_LOST"] = (3.0, None)
+    relay = SimpleNamespace(status="relay: disconnected")
+    items = health_items(snap, relay)
+    assert [(item.page, item.module_id) for item in items] == [
+        ("overview", ""), ("handlers", "demo"), ("handlers", "syncookie"),
+        ("audit", ""), ("cookie", ""), ("events", ""),
+    ]
+    assert "eth1 (xdp off)" in items[0].text and "eth2 (unknown)" in items[0].text
+    assert "enp1s0" not in items[0].text
+    assert all(item.hint.strip() for item in items)
+    assert health_issues(snap, relay) == [item.text for item in items]
+    snap.protection_error = "Protection inactive: missing maps"
+    snap.audit_status = "approvals: request store unreadable"
+    refreshed = health_items(snap, relay)
+    assert refreshed[0].text == snap.protection_error and len(refreshed) == len(items)
+    assert refreshed[3].page == "approvals"
+
+
+def test_health_items_only_report_observed_or_expected_bindings():
+    from auto_xdp.admin.handler_catalog import Module
+    from auto_xdp.tui.dashboard import health_items
+    snap = _snapshot()
+    module = Module("local", "Local", "/local.c")
+    snap.handlers.rows = [
+        HandlerRow("AVAILABLE", 0, None, "local", "available", module=module),
+        HandlerRow("PROGRAM", 23, 23, "orphan", "pin only"),
+    ]
+    assert not health_items(snap)
+    snap.handlers.rows.append(HandlerRow("TCP", 1234, None, "local", "configured", module=module))
+    assert [item.module_id for item in health_items(snap)] == ["local"]
+    snap.backend, snap.attach_targets = "nftables", []
+    assert not health_items(snap)
+    snap.backend = "inactive"
+    assert [item.page for item in health_items(snap)] == ["overview"]
+    snap.policy_mode = "audit"
+    assert not health_items(snap)
+
+
+@pytest.mark.parametrize("width", [80, 110, 180])
+@pytest.mark.parametrize("page,mouse", [("overview", False), ("overview", True), ("handlers", True), ("maps", False)])
+def test_health_and_find_hints_fit_beside_long_status_and_wide_characters(width, page, mouse):
+    from auto_xdp.tui.dashboard import _draw_footer
+    snap = _snapshot()
+    snap.status = "updated " + "状态" * 60
+    snap.hostname = "主机" * 25
+    snap.audit_status = "audit: " + "出错" * 40
+    snap.rates["EVENT_LOST"] = (1.0, None)
+    screen, _ = _header_text(snap, width=width)
+    _draw_footer(screen, snap, "", "events", page, mouse_enabled=mouse)
+    header, footer = screen.shown()[0], screen.shown()[-1]
+    assert "(+1 more)" in header and "[!]" in header and "12:34:56" in header
+    assert "/ find" in footer and "! issues" in footer and "F2 copy" in footer and "q quit" in footer
+    assert ("updated " in footer) == (width >= 110)
+    for line in (0, screen.h - 1):
+        spans = sorted((x, x + sum(map(_cell_width, text))) for y, x, text, _ in screen.calls if y == line and text)
+        assert all(end <= start for (_, end), (start, _) in zip(spans, spans[1:]))
+
+
 @pytest.mark.parametrize("width", [80, 81, 96, 120, 240])
 def test_header_health_never_overlaps_the_badge_or_the_clock(width):
     snap = _snapshot()
@@ -1680,3 +1754,64 @@ def test_the_network_panel_redrawn_alone_leaves_the_other_panels_as_they_were():
     fresh = Canvas(24, 100)
     _draw(fresh, later, relay, "", 0, 0, "ports", {}, _make_win_set(fresh), "all")
     assert screen.shown() == fresh.shown()
+
+
+@pytest.mark.parametrize("query,page", [("tcp/451", "overview"), ("tcp_port_cfg", "maps"),
+                                       ("nginx", "audit"), ("#29", "approvals"), ("draft", "handlers")])
+def test_find_selects_without_activating(mouse_main, monkeypatch, query, page):
+    from auto_xdp.tui import app
+    from auto_xdp.admin.handler_catalog import Module
+    snap = _snapshot()
+    snap.handlers = HandlerInventory([
+        HandlerRow("UDP", 80, 4, "old", "loaded"),
+        HandlerRow("SYNCOOKIE", 0, 5, "guard", "loaded", module=Module("syncookie", "SYN Cookie", "", "syncookie"),
+                   draft=True)])
+    snap.audit_rows = [dict(subject="nginx", address="::", port=451, protocol="tcp", zone="public")]
+    snap.approval_rows = [dict(id=29, subject="web", status="pending", zone="public", protocol="tcp", ports=[451])]
+    for name in ("edit_handler", "_approve_tui_request", "_approve_audit_row", "_tui_prompt"):
+        monkeypatch.setattr(app, name, mock.Mock(side_effect=AssertionError(name)))
+    draw = mouse_main(snap, initial="approvals" if page == "approvals" else "overview",
+                      keys_override=[ord("/"), *query, "\n"])
+    assert draw.call_count == 1 and draw.call_args.args[10] == page
+    if page == "handlers":
+        assert draw.call_args.kwargs["handler_cursor"] == 1
+    elif page == "maps":
+        assert draw.call_args.kwargs["map_highlight"] == "tcp_port_cfg"
+    elif page == "overview":
+        assert draw.call_args.args[12:14] == (8, 451)
+    assert draw.relay.poll.call_count >= len(query)
+
+
+def test_issue_jump_and_cancel_preserve_context(mouse_main):
+    snap = _snapshot()
+    snap.cookie_configured = True
+    snap.cookie_runtime = (0, 90, 200, 1000, 0)
+    draw = mouse_main(snap, keys_override=[ord("!"), "\n", ord("/"), "q", "\x1b"])
+    assert [c.args[10] for c in draw.call_args_list] == ["cookie", "cookie"]
+    assert not draw.worker.show_handlers.call_args.args[0]
+
+
+@pytest.mark.parametrize("key", [10, ord("x"), ord("d")])
+def test_request_refresh_cannot_change_target_under_keystroke(mouse_main, monkeypatch, key):
+    from auto_xdp.tui import app
+    selected = dict(id=1, subject="web", status="pending")
+    other = dict(id=2, subject="db", status="approved" if key == ord("x") else "pending")
+    snapshots = iter([TuiSnapshot(approval_rows=[selected]), TuiSnapshot(approval_rows=[other])])
+    monkeypatch.setattr(app.os, "geteuid", lambda: 0)
+    for owner, action in ((app, "_approve_tui_request"), (app, "_tui_prompt"), (app.approvals, "revoke_request")):
+        monkeypatch.setattr(owner, action, mock.Mock(side_effect=AssertionError(action)))
+    draw = mouse_main(None, initial="approvals", keys_override=[-1, key], get_snapshot=lambda: next(snapshots))
+    assert "Selection changed" in draw.call_args.args[3]
+
+
+def test_handler_reordering_keeps_the_editor_on_the_visible_target(mouse_main, monkeypatch):
+    from auto_xdp.tui import app
+    rows = [HandlerRow("UDP", port, port, "demo", "loaded") for port in (4000, 4001)]
+    old = TuiSnapshot(handlers=HandlerInventory(rows))
+    new = TuiSnapshot(handlers=HandlerInventory(rows[::-1]))
+    snapshots = iter([old, new, new])
+    editor = mock.Mock(return_value="")
+    monkeypatch.setattr(app, "edit_handler", editor)
+    draw = mouse_main(old, initial="handlers", keys_override=[-1, 10], get_snapshot=lambda: next(snapshots))
+    assert editor.call_args.args[1].key == 4000
+    assert draw.call_args.kwargs["handler_cursor"] == 1

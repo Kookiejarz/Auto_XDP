@@ -433,7 +433,7 @@ def fields_for(module: Module) -> tuple[Field, ...]:
     return (*fields, *module.fields)
 
 
-def settings(module: Module, data: dict[str, Any]) -> dict[str, Any]:
+def settings(module: Module, data: dict[str, Any], *, include_draft: bool = True) -> dict[str, Any]:
     values = {item.name: copy.deepcopy(item.default) for item in fields_for(module)}
     saved = configuration.module_configs(data).get(module.id, {})
     if module.kind in {"syncookie", "icmp"}:
@@ -444,7 +444,8 @@ def settings(module: Module, data: dict[str, Any]) -> dict[str, Any]:
         if len(subjects) == 1:
             values["subject"] = subjects[0]
     values.update({key: value for key, value in saved.items() if key in values})
-    values.update(saved.get("draft", {}))
+    if include_draft:
+        values.update(saved.get("draft", {}))
     return values
 
 

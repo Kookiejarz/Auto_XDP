@@ -109,6 +109,31 @@ def main(root, iface, repository):
             assert config_file.load_toml(config)["modules"]["tui-demo"]["draft"]["verdict"] == 1
             assert handlers.pinned_program_id(live / "prog") == first
             assert run_packet(root, ifindex, packet)[0] == 2
+            draft = config.read_bytes()
+            keys("Escape")
+            wait(lambda s: "Handlers & slots" in s and "Draft saved" in s, "saved draft in inventory")
+            keys("/")
+            text("draft demo")
+            for width, height in ((80, 20), (96, 24), (112, 32), (156, 40)):
+                tmux("resize-window", "-t", "live:0", "-x", str(width), "-y", str(height))
+                def resized(s):
+                    lines = s.splitlines()
+                    return (len(lines) == height and len(lines[0]) == len(lines[-1]) == width and
+                            lines[-1].endswith("╯") and "Find & open" in s and "draft demo_" in s and
+                            "TUI demo" in s and "Draft" in s)
+                rendered = wait(resized, "find a draft at width " + str(width))
+                (captures / f"find-{width}.txt").write_text(rendered)
+            keys("Enter")
+            wait(lambda s: "Handlers & slots" in s, "finder only selects the module")
+            assert config.read_bytes() == draft and handlers.pinned_program_id(live / "prog") == first
+            keys("Enter")
+            wait(lambda s: "Handler configuration / TUI demo" in s and "Draft saved" in s, "open draft")
+            keys("n", "Right")
+            wait(lambda s: "1 unsaved" in s, "jump to the modified field")
+            keys("u")
+            wait(lambda s: "Draft saved" in s and "1 unsaved" not in s, "undo to draft")
+            capture("draft-reopened")
+            assert config.read_bytes() == draft
             keys("a")
             wait(lambda s: "Applied TUI demo" in s, "applied changed parameter")
             second = handlers.pinned_program_id(live / "prog")
@@ -130,6 +155,11 @@ def main(root, iface, repository):
             wait(lambda s: "⚠" in s and "Last build/check failed" in s, "catalog warning after failed rebuild")
             listing = capture("04-loaded-with-warning")
             assert any("⚠" in line and "loaded" in line and str(second) in line for line in listing.splitlines())
+            keys("!")
+            wait(lambda s: "Health issues" in s and "last build or check failed" in s, "all health warnings")
+            capture("issues")
+            keys("Escape")
+            wait(lambda s: "Handlers & slots" in s, "back from issues")
             modules = json.loads(run(*command, "handler", "list", "--json").stdout)["modules"]
             assert "TUI_EXPECTED_COMPILE_FAILURE" in next(m for m in modules if m["id"] == "tui-demo")["build_error"]
             source.write_text(SOURCE)

@@ -23,6 +23,7 @@ from auto_xdp.tui.widgets import _add, _box, _clip, _color, _CP_MUTED, _CP_YELLO
 SETTLE_SECONDS = 0.4
 _WORKING = " Working · keys are ignored until this finishes "
 _MOVED_ON = "The handler list has changed since Apply; this is what it shows now."
+_MANAGED = frozenset({"minecraft", "syncookie", "icmp"})
 
 
 @dataclass(frozen=True)
@@ -38,16 +39,58 @@ def format_value(value: Any) -> str:
     return str(value)
 
 
-def form_values(row: HandlerRow, data: dict[str, Any]) -> dict[str, Any]:
+def form_values(row: HandlerRow, data: dict[str, Any], *, include_draft: bool = True) -> dict[str, Any]:
     if row.module is None:
         return {}
-    values = handler_catalog.settings(row.module, data)
+    values = handler_catalog.settings(row.module, data, include_draft=include_draft)
     kind = row.kind.removeprefix("TC_")
     if kind in {"TCP", "UDP", "SLOT"}:
         values["target"] = row.key
         if row.module.kind == "custom":
             values["kind"] = "slot" if kind == "SLOT" else kind.lower()
     return values
+
+
+@dataclass(frozen=True)
+class FormBaseline:
+    """The two versions on disk at the editor's revision. Neither is kernel readback."""
+    config: dict[str, Any]
+    saved: dict[str, Any]
+    draft: bool
+    mode: str
+
+    @classmethod
+    def read(cls, row: HandlerRow, data: dict[str, Any], values: dict[str, Any]) -> FormBaseline:
+        section = data.get("modules", {}).get(row.module.id, {}) if row.module else {}
+        return cls(form_values(row, data, include_draft=False) if "draft" in section else values.copy(),
+                   values.copy(), "draft" in section, str(data.get("policy", {}).get("mode", "audit")).lower())
+
+    def changed(self, key: str, value: Any) -> bool:
+        return value != self.config[key] or value != self.saved[key]
+
+    def summary(self, row: HandlerRow, values: dict[str, Any]) -> str:
+        unsaved = sum(value != self.saved[key] for key, value in values.items())
+        # A draft can still contain fields removed from a custom manifest.
+        # Only count fields that the editor can actually navigate to.
+        changed = sum(self.changed(key, values[key]) for key in self.config)
+        parts = ["Draft saved"] if self.draft else []
+        if unsaved:
+            parts.append(f"{unsaved} unsaved")
+        if changed:
+            if self.draft:
+                parts.append(f"{changed} changed")
+            parts.extend(("n next" if self.draft else "n next change", "u undo"))
+        elif not self.draft:
+            parts.append("Config + defaults")
+        if row.module and row.module.kind in _MANAGED:
+            if self.mode != "enforce":
+                parts.append(f"{self.mode.upper()} only")
+            elif (row.module.kind == "syncookie" and row.state == "loaded" and
+                  self.config["enabled"] and values["enabled"]):
+                parts.append("Try live update")
+            else:
+                parts.append("Normal activation")
+        return " · ".join(parts)
 
 
 def _state(row: HandlerRow) -> tuple[str, int]:
@@ -72,7 +115,8 @@ def draw_busy(screen: Any, text: str, y: int | None = None) -> None:
 
 def draw_form(screen: Any, row: HandlerRow, fields: tuple[handler_catalog.Field, ...],
               values: dict[str, Any], cursor: int, message: str = "", *, operation_error: str = "",
-              outcome: Outcome | None = None, settling: bool = False, working: str = "") -> None:
+              outcome: Outcome | None = None, settling: bool = False, working: str = "",
+              baseline: FormBaseline | None = None) -> None:
     screen.erase()
     height, width = screen.getmaxyx()
     module = row.module
@@ -86,7 +130,8 @@ def draw_form(screen: Any, row: HandlerRow, fields: tuple[handler_catalog.Field,
         _add(screen, 3, x, text, attr)
         x += _cells(text)
     if fields:
-        _add(screen, 4, 2, "Saved settings below may differ from the running program until Apply succeeds.", _color(_CP_MUTED))
+        summary = baseline.summary(row, values) if baseline else "Saved settings may differ from the running program."
+        _add(screen, 4, 2, summary, _color(_CP_MUTED))
     visible = max(1, (height - 9) // 2)
     start = max(0, min(cursor - visible + 1, max(0, len(fields) - visible)))
     label_width = max(18, (width - 6) * 2 // 5)
@@ -98,7 +143,14 @@ def draw_form(screen: Any, row: HandlerRow, fields: tuple[handler_catalog.Field,
                             "true / false" if item.type == "bool" else
                             f"{item.type}" + (f" · minimum {item.minimum}" if item.minimum is not None else "") +
                             (f" · maximum {item.maximum}" if item.maximum is not None else ""))
-        _add(screen, y + 1, 4, hint, _color(_CP_MUTED))
+        changed = baseline is not None and baseline.changed(item.name, values[item.name])
+        if changed and baseline is not None:
+            _add(screen, y, 1, "*", _color(_CP_YELLOW))
+            previous = "Config " + format_value(baseline.config[item.name])
+            if baseline.draft and baseline.saved[item.name] not in (baseline.config[item.name], values[item.name]):
+                previous += " · Draft " + format_value(baseline.saved[item.name])
+            hint = previous + " · " + hint
+        _add(screen, y + 1, 4, hint, _color(_CP_YELLOW if changed else _CP_MUTED))
     if not fields:
         _add(screen, 6, 2, row.detail or "Install the original .c/.o or a module manifest to enable configuration.", _color(_CP_YELLOW))
     warning = (module.error or module.build_error) if module else ""
@@ -175,9 +227,6 @@ def _animated(screen: Any, action: str, operation: Callable[[Callable[[str], Non
         # loading an object. Repaint from a known cursor position.
         if hasattr(screen, "clearok"):
             screen.clearok(True)
-
-
-_MANAGED = frozenset({"minecraft", "syncookie", "icmp"})
 
 
 def _binding(module: handler_catalog.Module, data: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -267,6 +316,7 @@ def edit_handler(screen: Any, row: HandlerRow, context: handler_catalog.Context,
     fields = tuple(replace(item, choices=tuple(sorted(data.get("subjects", {}))))
                    if item.name == "subject" else item for item in fields)
     values = form_values(row, data)
+    baseline = FormBaseline.read(row, data, values)
     cursor = 0
     result = ""
     diagnostics = False
@@ -316,7 +366,7 @@ def edit_handler(screen: Any, row: HandlerRow, context: handler_catalog.Context,
                 error_scroll = draw_errors(screen, row, error_scroll, operation_error=operation_error)
             else:
                 draw_form(screen, row, fields, values, cursor, message, operation_error=operation_error,
-                          outcome=outcome, settling=settling)
+                          outcome=outcome, settling=settling, baseline=baseline)
             ch = screen.getch()
             if diagnostics:
                 if ch in (27, ord("q"), ord("h"), ord("e")):
@@ -336,24 +386,40 @@ def edit_handler(screen: Any, row: HandlerRow, context: handler_catalog.Context,
                 cursor = max(0, min(len(fields) - 1, cursor + (-1 if ch == curses.KEY_UP else 1)))
             elif ch in (curses.KEY_PPAGE, curses.KEY_NPAGE):
                 cursor = max(0, min(len(fields) - 1, cursor + (-5 if ch == curses.KEY_PPAGE else 5)))
-            elif ch in (10, 13, curses.KEY_ENTER, ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT):
+            elif ch == ord("n"):
+                for offset in range(1, len(fields) + 1):
+                    index = (cursor + offset) % len(fields)
+                    name = fields[index].name
+                    if baseline.changed(name, values[name]):
+                        cursor = index
+                        break
+            elif ch in (10, 13, curses.KEY_ENTER, ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT, ord("u")):
                 item = fields[cursor]
-                outcome = None
                 if item.readonly:
+                    outcome = None
                     message = "This value is fixed by the module."
                     continue
                 current = values[item.name]
                 try:
                     choices = (False, True) if item.type == "bool" else item.choices
-                    if choices:
+                    if ch == ord("u"):
+                        # Undo an edit first. On a saved draft, restore this field
+                        # to its configured value without touching the file.
+                        saved = baseline.saved[item.name]
+                        values[item.name] = baseline.config[item.name] if current == saved else saved
+                    elif choices:
                         index = choices.index(current) if current in choices else -1
                         values[item.name] = choices[(index + (-1 if ch == curses.KEY_LEFT else 1)) % len(choices)]
                     else:
                         text = prompt(screen, f"{item.name} (blank keeps current): ")
                         if text:
                             values[item.name] = item.parse(text)
-                    message = "Unsaved changes. s saves; a saves and applies."
+                    if current != values[item.name]:
+                        outcome = None
+                        message = ("Unsaved changes. s saves; a saves and applies."
+                                   if values != baseline.saved else "No unsaved changes.")
                 except (ValueError, TypeError) as exc:
+                    outcome = None
                     message = str(exc)
             elif ch in (ord("s"), ord("a")) and module is not None:
                 applying = ch == ord("a")
@@ -400,10 +466,11 @@ def edit_handler(screen: Any, row: HandlerRow, context: handler_catalog.Context,
                 try:
                     result, document, outcome, seen_in = _animated(
                         screen, ("Applying " if applying else "Saving ") + module.name, operation,
-                        lambda status: draw_form(screen, row, fields, values, cursor, working=status),
+                        lambda status: draw_form(screen, row, fields, values, cursor, working=status, baseline=baseline),
                         said=lambda ended: str(ended[0]))
                     revision = document.revision
                     values = handler_catalog.settings(module, document.data)
+                    baseline = FormBaseline.read(row, document.data, values)
                     fields = tuple(replace(item, choices=tuple(sorted(document.data.get("subjects", {}))))
                                    if item.name == "subject" else item for item in fields)
                     message = result
@@ -416,6 +483,9 @@ def edit_handler(screen: Any, row: HandlerRow, context: handler_catalog.Context,
                 except (OSError, RuntimeError, ValueError) as exc:
                     if isinstance(exc, handler_catalog.ActivationError):
                         revision = exc.revision
+                        # The failed activation already promoted these settings.
+                        # A later readback can belong to another editor's revision.
+                        baseline = FormBaseline(values.copy(), values.copy(), False, baseline.mode)
                         if failed:
                             # Only the header changes: it must not go on showing the state from before.
                             applied, after, seen_in = failed[0]

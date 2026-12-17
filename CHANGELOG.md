@@ -5,6 +5,10 @@ All notable changes to this project are documented in this file.
 ## Unreleased
 
 ### Added
+- In `axdp tui`, **/** finds services, modules, maps and pages. **!** opens
+  health issues with suggested next steps. Handler forms now flag drafts,
+  show changed values and support **n** for next change and **u** for undo.
+  Refreshed lists follow the selected object when rows move.
 - Apply SYN Cookie parameters from Handlers or `axdp handler apply syncookie`
   without restarting a running XDP controller or replacing its hooks. The
   controller verifies kernel readback and keeps unrelated file edits pending.

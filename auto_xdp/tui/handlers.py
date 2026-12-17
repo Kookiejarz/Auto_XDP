@@ -42,6 +42,7 @@ class HandlerRow:
     detail: str = ""
     module: handler_catalog.Module | None = None
     binding_kind: str = ""
+    draft: bool = False
 
 
 @dataclass
@@ -306,6 +307,11 @@ def _include_catalog(inventory: HandlerInventory, context: handler_catalog.Conte
                                          state, source=module.path,
                                          detail=module.error or f"{module.id} · {module.hooks}", module=module,
                                          binding_kind=str(values.get("kind", module.kind))))
+    drafts = {name for name, section in config.get("modules", {}).items()
+              if isinstance(section, dict) and section.get("draft")}
+    if drafts:
+        inventory.rows = [replace(row, draft=True) if row.module and row.module.id in drafts else row
+                          for row in inventory.rows]
     inventory.status = inventory.status.replace("Kernel dispatch tables · read only", "Live dispatch + local module catalog")
 
 
@@ -382,7 +388,9 @@ def handler_labels(row: HandlerRow) -> tuple[str, str]:
 def draw_handlers(win: Any, inventory: HandlerInventory, scroll: int, cursor: int = -1) -> None:
     height, width = win.getmaxyx()
     active = sum(row.state == "loaded" for row in inventory.rows)
-    _box(win, f"Handlers & slots / {active} loaded", focused=True)
+    drafts = len({row.module.id for row in inventory.rows if row.module and row.draft})
+    suffix = f" · {drafts} draft{'s' if drafts != 1 else ''}" if drafts else ""
+    _box(win, f"Handlers & slots / {active} loaded{suffix}", focused=True)
     _add(win, 1, 2, inventory.status, _color(_CP_MUTED))
     columns = table_columns(width - 4, (
         Column("name", 18, 3), Column("state", 10, 0), Column("binding", 21, 2),
@@ -402,6 +410,8 @@ def draw_handlers(win: Any, inventory: HandlerInventory, scroll: int, cursor: in
                                               id=str(row.program_id or "-"), name=row.name)),
              (selected_attr() if selected else _color(color)) | (curses.A_BOLD if row.state == "loaded" else 0))
         details = (["Last build/check failed · Enter configure, e errors"] if row.module and row.module.build_error else [])
+        if row.draft:
+            details.insert(0, "Draft saved")
         # File paths matter when acting on a row; elsewhere they only push the description off screen.
         if selected or cursor < 0:
             details += [f"config={row.source}" if row.source else "", f"pin={row.pin}" if row.pin else ""]

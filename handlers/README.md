@@ -98,6 +98,15 @@ offer compiler parameters. Private map state still follows the declared
 state contract: a parameter change that alters its ABI must not reuse an
 incompatible schema.
 
+In `axdp tui`, press **/** and type `draft` to find modules with saved
+edits. **Enter** selects the matching row in Handlers. Press **Enter**
+again to edit it. The form marks changes with `*` and shows the previous
+configuration value below each changed field. **n** moves to the next
+change. **u** restores the last saved value for the current field. On a
+saved draft, press **u** again to return to the configured value. These
+edits stay in the form until **s** saves a draft or **a** applies it.
+The observed program state is shown separately from configuration values.
+
 Module switches and parameters are stored in `[modules.<id>]`.
 Save writes pending values to `[modules.<id>.draft]`; Apply publishes those
 values to the module table and removes the draft. Applying a slot or

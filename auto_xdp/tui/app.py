@@ -49,6 +49,8 @@ from auto_xdp.tui.handlers import (
 from auto_xdp.admin import handler_catalog
 from auto_xdp.tui.busy import Interrupted
 from auto_xdp.tui.handler_editor import edit_handler, install_handler
+from auto_xdp.tui.finder import choose
+from auto_xdp.tui.selection import reselect
 from auto_xdp.tui.dashboard import (
     SCROLL_FRAME_MS, SCROLL_STEPS, TrafficScroll, _draw_network, _draw_header, _draw_footer, _number, health_issues,
 )
@@ -1311,6 +1313,7 @@ def _draw(
     event_detail: bool = False,
     previous_network: NetworkMetrics | None = None,
     chart_frame: int = SCROLL_STEPS,
+    map_highlight: str = "",
 ) -> None:
     stdscr.erase()
     h, w = stdscr.getmaxyx()
@@ -1373,7 +1376,7 @@ def _draw(
         full_win = _make_full_win(stdscr)
         if full_win is not None:
             _draw_maps(full_win, snap.maps, map_scroll, True, expanded=True, exact_bytes=map_bytes,
-                       empty_reason=maps_empty_reason)
+                       empty_reason=maps_empty_reason, highlight=map_highlight)
         stdscr.refresh()
         return
     if page == "handlers":
@@ -1421,6 +1424,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
     worker.start()
     map_scroll = 0
     map_bytes = False
+    map_highlight = ""
     event_detail = False
     handler_scroll = 0
     handler_cursor = 0
@@ -1447,6 +1451,10 @@ def _curses_main(stdscr: Any, args: Any) -> int:
     last_draw_at = 0.0
     last_draw_state: tuple[Any, ...] | None = None
     last_reviewed_fingerprint = ""
+    displayed: TuiSnapshot | None = None
+    displayed_page = ""
+    displayed_filter = ""
+    selection_notice = ""
 
     def _refresh_wins() -> bool:
         nonlocal wins, traffic_scroll
@@ -1466,6 +1474,8 @@ def _curses_main(stdscr: Any, args: Any) -> int:
             scroll_step = 1
             mouse: MouseAction | None = None
             ch = stdscr.getch()
+            if ch != -1:
+                selection_notice = ""
             if ch in (ord("q"), ord("Q")):
                 return 0
             if ch == curses.KEY_F2:
@@ -1491,6 +1501,16 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                     relay.ports_dirty = False
                     worker.wakeup()
                 continue
+            choice = None
+            if ch in (ord("/"), ord("!")) and not copy_mode:
+                if not handler_page_active:
+                    worker.show_handlers(True)
+                    handler_page_active = True
+                choice = choose(stdscr, worker, relay, issues_only=ch == ord("!"))
+                # Enter accepts a destination only. Never forward it to a form or approval.
+                ch = -1
+                ui_dirty = True
+                _refresh_wins()
             if ch == curses.KEY_MOUSE and mouse_enabled:
                 ui_dirty = _refresh_wins() or ui_dirty
                 try:
@@ -1571,10 +1591,36 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 page = "traffic" if page != "traffic" else "overview"
                 worker.show_approvals(False)
                 ui_dirty = True
+            snap, worker_error = worker.get()
+            if choice is not None:
+                target, shown = choice
+                index = target.locate(shown, snap)
+                if index < 0:
+                    selection_notice = "Result changed during refresh. Search again."
+                else:
+                    page = target.page
+                    worker.show_approvals(page == "approvals")
+                    if page == "handlers":
+                        handler_cursor, handler_scroll = index, 0
+                    elif page == "audit":
+                        audit_cursor = index
+                    elif page == "approvals":
+                        approval_cursor = index
+                    elif page == "maps":
+                        focus, map_scroll = "maps", index
+                        map_highlight = target.title if target.index >= 0 else ""
+                    elif page == "overview":
+                        focus = "ports"
+                        if target.index >= 0:
+                            port_filter, port_cursor = "all", index
+                            event_dport_filter, event_filter_scroll = snap.ports[index][1], 0
+                    elif page == "events":
+                        focus = "events"
+                    elif page in {"traffic", "cookie"}:
+                        reasons_scroll = 0
             if (page == "handlers") != handler_page_active:
                 handler_page_active = page == "handlers"
                 worker.show_handlers(handler_page_active)
-            snap, worker_error = worker.get()
             if page == "overview" and ch in (ord("g"), ord("G")):
                 answer = _tui_prompt(stdscr, f"Graph sample interval in seconds (currently {snap.network.interval:g}s)")
                 if answer:
@@ -1647,6 +1693,35 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                     focus = "maps"
                 ui_dirty = True
             display_port_rows = _filter_port_rows(snap.ports, port_filter)
+            # Reconcile with the last rendered frame, not an intermediate
+            # collector sample. A keystroke belongs to what the operator saw.
+            if displayed is not None and page == displayed_page and choice is None:
+                changed = False
+                if page == "handlers" and displayed.handlers is not snap.handlers:
+                    idx = reselect("handlers", displayed.handlers.rows, snap.handlers.rows, handler_cursor)
+                    changed = idx < 0
+                    if not changed:
+                        handler_cursor = idx
+                elif page == "approvals" and displayed.approval_rows is not snap.approval_rows:
+                    idx = reselect("approvals", displayed.approval_rows, snap.approval_rows, approval_cursor)
+                    changed = idx < 0
+                    if not changed:
+                        approval_cursor = idx
+                elif page == "audit" and displayed.audit_rows is not snap.audit_rows:
+                    idx = reselect("audit", displayed.audit_rows, snap.audit_rows, audit_cursor)
+                    changed = idx < 0
+                    if not changed:
+                        audit_cursor = idx
+                elif page == "overview" and port_filter == displayed_filter and displayed.ports is not snap.ports:
+                    idx = reselect("ports", _filter_port_rows(displayed.ports, port_filter), display_port_rows, port_cursor)
+                    changed = idx < 0 and focus == "ports"
+                    if idx >= 0:
+                        port_cursor = idx
+                if changed and (ch in (10, 13, curses.KEY_ENTER) or
+                                page == "approvals" and ch in (ord("d"), ord("D"), ord("x"), ord("X"))):
+                    selection_notice = "Selection changed during refresh. Review the new row and try again."
+                    ch = -1
+                    ui_dirty = True
             port_cursor = max(0, min(port_cursor, len(display_port_rows) - 1))
             approval_cursor = max(0, min(approval_cursor, len(snap.approval_rows) - 1)) if snap.approval_rows else -1
             audit_cursor = max(0, min(audit_cursor, len(snap.audit_rows) - 1)) if snap.audit_rows else -1
@@ -1690,8 +1765,8 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                     ui_error = "approval changes require root"
                 elif ch in (ord("n"), ord("N")):
                     try:
-                        target = _tui_prompt(stdscr, "new request (subject zone proto port): ")
-                        subject, zone, protocol, raw_port = target.split()
+                        request_text = _tui_prompt(stdscr, "new request (subject zone proto port): ")
+                        subject, zone, protocol, raw_port = request_text.split()
                         reason = _tui_prompt(stdscr, "request reason: ")
                         approvals.create_request(
                             approvals.store_path(args.run_state_dir), args.config,
@@ -1889,6 +1964,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                 event_top = _event_bottom_top(relay, event_visible)
             else:
                 event_top = _clamp_event_top(relay, event_visible, event_top)
+            last_error = selection_notice or last_error
             draw_state = (
                 snap.collected_at,
                 last_error,
@@ -1928,7 +2004,9 @@ def _curses_main(stdscr: Any, args: Any) -> int:
             if ui_dirty or draw_state != last_draw_state or now - last_draw_at >= TUI_IDLE_REDRAW_INTERVAL:
                 _draw(stdscr, snap, relay, last_error, map_scroll, event_top, focus, port_marks, wins, port_filter, page, reasons_scroll, port_cursor, event_dport_filter, event_filter_scroll, audit_cursor, approval_cursor, geoip, mouse_enabled,
                       handler_scroll=handler_scroll, map_bytes=map_bytes, handler_cursor=handler_cursor,
-                      event_detail=event_detail, previous_network=traffic_scroll.previous, chart_frame=chart_frame)
+                      event_detail=event_detail, previous_network=traffic_scroll.previous, chart_frame=chart_frame,
+                      map_highlight=map_highlight)
+                displayed, displayed_page, displayed_filter = snap, page, port_filter
                 if copy_mode:
                     _draw_footer(stdscr, snap, "", focus, page, copy_mode=True)
                     stdscr.refresh()

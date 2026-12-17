@@ -7,7 +7,7 @@ from typing import Any, TYPE_CHECKING
 
 from auto_xdp.admin.formatting import human_bytes
 from auto_xdp.tui.widgets import (
-    _add, _add_whole, _box, _clip, _color, _meter, _CP_MUTED, _CP_RED, _CP_YELLOW, _CP_GRAPH_RX,
+    _add, _add_whole, _box, _clip, _color, _meter, _CP_MUTED, _CP_RED, _CP_YELLOW, _CP_GRAPH_RX, selected_attr,
 )
 
 if TYPE_CHECKING:
@@ -105,7 +105,7 @@ def _short_count(value: int | None) -> str:
 
 
 def _draw_maps(win: Any, rows: list[MapUsage], scroll: int, focused: bool, *, expanded: bool = False,
-               exact_bytes: bool = False, empty_reason: str = "") -> None:
+               exact_bytes: bool = False, empty_reason: str = "", highlight: str = "") -> None:
     h, w = win.getmaxyx()
     _box(win, f"BPF maps / {len(rows)} pinned", focused=focused)
     if not rows:
@@ -135,6 +135,8 @@ def _draw_maps(win: Any, rows: list[MapUsage], scroll: int, focused: bool, *, ex
         attr = _color(_CP_RED) | curses.A_BOLD if not fixed and row.pct is not None and row.pct >= 80 else curses.A_NORMAL
         if wide:
             fields = []
+            if highlight and row.name == highlight:
+                attr = selected_attr() | curses.A_BOLD
             for key, width in columns:
                 text = _field(value[key], 6, True).ljust(width) if key == "usage" else _field(value[key], width, key in _RIGHT)
                 fields.append(text)

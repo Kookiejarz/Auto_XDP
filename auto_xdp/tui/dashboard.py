@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 from auto_xdp.admin.formatting import human_bytes
+from auto_xdp.tui.maps import _cells, _field
 from auto_xdp.tui.metrics import NETWORK_HISTORY_SAMPLES, NetworkMetrics
 from auto_xdp.tui.traffic import _events_suppressed
 from auto_xdp.tui.widgets import (
@@ -175,6 +176,13 @@ def page_tabs(width: int) -> list[tuple[int, str, str]]:
     return result
 
 
+_ATTACHED_MODES = {"xdp native", "xdp generic", "xdp offload"}
+_BINDING_ISSUES = {
+    "incomplete": "incomplete binding", "unverified": "unverified binding", "unknown": "binding state unknown",
+    "configured": "configured without a live binding", "no map": "dispatch map missing",
+}
+
+
 def _policy_badge(snap: Any) -> tuple[str, int]:
     mode = snap.policy_mode
     if mode in {"audit", "observe"}:
@@ -184,44 +192,87 @@ def _policy_badge(snap: Any) -> tuple[str, int]:
     if mode == "enforce":
         active = snap.backend == "nftables" or (
             snap.backend == "xdp" and bool(snap.attach_targets)
-            and all(value in {"xdp native", "xdp generic", "xdp offload"} for _, value in snap.attach_targets)
+            and all(value in _ATTACHED_MODES for _, value in snap.attach_targets)
         )
         return ("Mode ENFORCE | filtering", _CP_GREEN) if active else ("Mode ENFORCE | not active", _CP_RED)
     return "Mode UNKNOWN | check config", _CP_RED
 
 
-def health_issues(snap: Any, relay: Any = None) -> list[str]:
-    """What an operator should look at, most serious first. Empty means nothing known is wrong.
+@dataclass(frozen=True)
+class HealthItem:
+    text: str
+    page: str
+    hint: str
+    module_id: str = ""
 
-    The mode badge already says whether filtering is active; this covers what
-    it cannot: protection that failed to come up, and views that are blind.
-    """
-    issues: list[str] = []
+
+def health_items(snap: Any, relay: Any = None) -> list[HealthItem]:
+    """Rank observations from the current snapshot. Each destination is a read-only first step."""
+    issues: list[HealthItem] = []
+    backend = snap.backend
+    mode = getattr(snap, "policy_mode", "unknown")
     if getattr(snap, "protection_error", ""):
-        issues.append(snap.protection_error)
+        issues.append(HealthItem(snap.protection_error, "overview", "Check the backend and interfaces in Protection."))
+    elif mode == "enforce" and backend == "xdp":
+        targets = getattr(snap, "attach_targets", ())
+        uncertain = [f"{name} ({state})" for name, state in targets if state not in _ATTACHED_MODES]
+        if uncertain or not targets:
+            detail = ", ".join(uncertain) or "no interfaces reported"
+            issues.append(HealthItem(f"XDP attachment unconfirmed: {detail}", "overview",
+                                     "Check the attachment mode on each managed interface."))
+    elif mode == "enforce" and backend == "inactive":
+        issues.append(HealthItem(_policy_badge(snap)[0], "overview", "Check the controller and configured interfaces."))
+    elif mode in {"audit", "observe"} and backend in {"xdp", "nftables"}:
+        issues.append(HealthItem(f"{backend} detected in {mode} mode", "overview",
+                                 "Compare the configured mode with the backend in Protection."))
+
+    # One module may have several bindings. An available module, an unbound
+    # program pin or an inactive backend alone does not imply a failed load.
+    reported: set[str] = set()
     for row in getattr(getattr(snap, "handlers", None), "rows", ()):
         module = getattr(row, "module", None)
-        if module is not None and (module.error or module.build_error):
-            issues.append(f"module {row.name}: last build or check failed")
+        if module is None or module.id in reported:
+            continue
+        if module.error or module.build_error:
+            issues.append(HealthItem(f"module {module.name}: last build or check failed", "handlers",
+                                     "Open the module and press e to read the error.", module.id))
+        elif backend == "xdp" and mode == "enforce" and row.state in _BINDING_ISSUES:
+            issues.append(HealthItem(f"{module.name}: {_BINDING_ISSUES[row.state]}", "handlers",
+                                     "Refresh with r and check the hook and program ID.", module.id))
+        else:
+            continue
+        reported.add(module.id)
     runtime = getattr(snap, "cookie_runtime", None)
     if getattr(snap, "cookie_configured", None) and runtime is not None and not runtime[0]:
-        issues.append("SYN cookie configured but not active")
+        issues.append(HealthItem("SYN cookie configured but not active", "cookie",
+                                 "Compare the runtime and saved settings, then check both hooks in Handlers."))
     if getattr(snap, "audit_status", ""):
-        issues.append(snap.audit_status)
-    if _events_suppressed(snap):
-        issues.append("packet events off")
-    elif snap.backend == "xdp":
+        if snap.audit_status.startswith("approvals:"):
+            issues.append(HealthItem(snap.audit_status, "approvals", "Check access to the request store."))
+        else:
+            issues.append(HealthItem(snap.audit_status, "audit", "Check listener discovery and workload identity."))
+    if backend == "xdp" and _events_suppressed(snap):
+        issues.append(HealthItem("packet events off", "events",
+                                 "Check the packet recording setting and under-attack mode."))
+    elif backend == "xdp":
         lost = snap.rates.get("EVENT_LOST", (None, None))[0]
         if lost:
-            issues.append("packet events are being lost")
+            issues.append(HealthItem("packet events are being lost", "cookie",
+                                     "Compare BPF event loss and relay queue loss."))
         # Counters stay exact under a flood; the drop list is then a sample.
         # Sampled allow events are normal on a busy server and not reported.
         if snap.rates.get("EVENT_RATE_LIMITED", (None, None))[0]:
-            issues.append("packet events are rate-limited")
+            issues.append(HealthItem("packet events are rate-limited", "cookie",
+                                     "Use packet counters for totals during sampling."))
         status = getattr(relay, "status", "relay: connected")
         if status != "relay: connected":
-            issues.append("relay " + status.removeprefix("relay: "))
+            issues.append(HealthItem("relay " + status.removeprefix("relay: "), "events",
+                                     "Check the event relay and its socket connection."))
     return issues
+
+
+def health_issues(snap: Any, relay: Any = None) -> list[str]:
+    return [item.text for item in health_items(snap, relay)]
 
 
 def _draw_header(stdscr: Any, snap: Any, page: str, clock: str, issues: Sequence[str] | None = None) -> None:
@@ -237,15 +288,20 @@ def _draw_header(stdscr: Any, snap: Any, page: str, clock: str, issues: Sequence
     # One place answers "is anything wrong?": the first issue and how many there are.
     # "OK" is claimed only next to a green badge; a host that is not filtering
     # (by design in audit mode, or by fault) is not described as fine.
-    health = (f"▲ {issues[0]}" + (f" (+{len(issues) - 1} more)" if len(issues) > 1 else "") if issues
-              else "● OK" if badge_color == _CP_GREEN else "")
-    health = _clip(health, max(0, right - identity_x) + 1)
-    health_x = right - len(health)
+    health = "● OK" if badge_color == _CP_GREEN else ""
+    if issues:
+        _add(stdscr, 0, right - 3, "[!]", _color(_CP_CYAN) | curses.A_BOLD)
+        right -= 4
+        more = f" (+{len(issues) - 1} more)" if len(issues) > 1 else ""
+        room = max(0, right - identity_x - len(more))
+        first = _field(f"▲ {issues[0]}", room).rstrip() if issues[0] != badge else ""
+        health = first + more
+    health_x = right - _cells(health)
     if health:
-        serious = bool(getattr(snap, "protection_error", ""))
+        serious = bool(getattr(snap, "protection_error", "")) or badge_color == _CP_RED
         color = _CP_GREEN if not issues else _CP_RED if serious else _CP_YELLOW
         _add(stdscr, 0, health_x, health, _color(color) | (curses.A_BOLD if issues else 0))
-    _add(stdscr, 0, identity_x, identity[:max(0, health_x - 2 - identity_x)], _color(_CP_MUTED))
+    _add(stdscr, 0, identity_x, _clip(identity, health_x - 1 - identity_x), _color(_CP_MUTED))
     _add(stdscr, 0, max(0, w - len(clock) - 2), clock, _color(_CP_MUTED))
     for x, text, target in page_tabs(w):
         active = target == page
@@ -269,7 +325,8 @@ def _draw_footer(stdscr: Any, snap: Any, error: str, focus: str, page: str, *,
     if mouse_enabled:
         text = (f" tab focus: {focus}  click tabs  wheel/↑↓  F2 copy  q quit" if page == "overview"
                 else " click tabs  wheel/↑↓  F2 copy  o overview  q quit")
+    text += "  / find  ! issues"
     _add(stdscr, h - 1, 0, text, _color(_CP_MUTED))
     if w >= 110:
-        status = snap.status or "collecting"
-        _add(stdscr, h - 1, max(0, w - len(status) - 2), status, _color(_CP_MUTED))
+        status = _field(snap.status or "collecting", w - _cells(text) - 4).rstrip()
+        _add(stdscr, h - 1, w - _cells(status) - 2, status, _color(_CP_MUTED))
