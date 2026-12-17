@@ -79,6 +79,8 @@ class NotificationReceiver:
         self._monotonic = monotonic
         self._condition = threading.Condition()
         self._pending: Notification | None = None
+        self._control_listener: socket.socket | None = None
+        self._control_ready = False
         self._error: Exception | None = None
         self._stop = threading.Event()
         self._wake_reader, self._wake_writer = socket.socketpair()
@@ -119,9 +121,15 @@ class NotificationReceiver:
             )
             self._condition.notify()
 
+    def arm_control(self, listener: socket.socket | None) -> None:
+        """Wake the watch loop once for an incoming request, without requesting a policy sync."""
+        with self._condition:
+            self._control_listener = listener
+            self._control_ready = False
+
     def wait(self, timeout: float) -> Notification | None:
         with self._condition:
-            if self._pending is None and self._error is None:
+            if self._pending is None and self._error is None and not self._control_ready:
                 self._condition.wait(timeout)
             if self._error is not None:
                 raise RuntimeError("listener notification receiver failed") from self._error
@@ -149,6 +157,10 @@ class NotificationReceiver:
                         self._notify(immediate=True)
 
                 readers = [self._wake_reader, *[sock for sock in (nl, relay) if sock is not None]]
+                with self._condition:
+                    control = self._control_listener
+                if control is not None:
+                    readers.append(control)
                 try:
                     ready, _, _ = select.select(readers, [], [], 0.2)
                 except OSError as exc:
@@ -162,6 +174,14 @@ class NotificationReceiver:
                     self._notify(immediate=True)
                     continue
 
+                if control is not None and control in ready:
+                    # Only the watch thread accepts clients. Disarm until it has
+                    # polled the socket so a queued client cannot spin select().
+                    with self._condition:
+                        if self._control_listener is control:
+                            self._control_listener = None
+                            self._control_ready = True
+                            self._condition.notify()
                 if self._wake_reader in ready:
                     self._wake_reader.recv(4096)
                     self._notify(immediate=True)

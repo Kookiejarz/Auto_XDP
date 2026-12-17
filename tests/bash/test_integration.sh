@@ -2065,7 +2065,10 @@ test_syncookie_guard() (
     # from the exact guard transition and counter checks.
     ip link set dev "$_VETH" xdpgeneric off || return 1
     ip link set lo up || return 1
-    python3 "$REPO_ROOT/tests/python/kernel_syncookie_guard.py" "$_PIN_DIR" "$_VETH"
+    python3 "$REPO_ROOT/tests/python/kernel_syncookie_guard.py" "$_PIN_DIR" "$_VETH" || return 1
+    ip link set dev "$_VETH" xdpgeneric pinned "$_PIN_DIR/prog" || return 1
+    ip netns exec "$_NS" sysctl -q -w net.ipv4.tcp_timestamps=1 || return 1
+    python3 "$REPO_ROOT/tests/python/kernel_syncookie_guard.py" "$_PIN_DIR" "$_VETH" "$_NS" "$_HOST_IP"
 )
 
 test_syncookie_listener_handoff() (

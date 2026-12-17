@@ -124,15 +124,43 @@ existing policy modes, thresholds and per-port/process/service overrides.
 ICMP exposes one Enabled switch for IPv4 and IPv6 Echo Reply checks together,
 stored in `[modules.icmp]`. Its sources live beside SCTP and GRE; `axdp_icmp.c` is the
 kernel dependency of `icmp_handler.c`, not a second configurable handler.
-These managed modules apply through the installed runtime's normal
-reconciliation; observe/audit mode is reported as non-active. When the matching
-installed controller is running, Apply stops that watcher, performs one sync,
-and restarts it with the saved configuration. Existing BPF attachments remain
-active during this operation. This avoids concurrent writers using different
-policies. A running systemd event relay is also restored, because the service
-manager stops it with its controller; an inactive relay stays inactive.
-A failed sync also attempts to restart the controller, and reports
-both failures if recovery fails. Unrelated controllers are left alone.
+
+### Live SYN Cookie parameters
+
+With SYN Cookie already enabled and both hooks healthy, use **Apply** in
+Handlers or run an edit such as
+
+```sh
+sudo axdp handler apply syncookie --set activation_percent=75
+```
+
+**Save** keeps a draft. **Apply** promotes the module settings, including
+any draft, and asks the running XDP controller in enforce mode to apply that
+revision over its root-only `RUN_STATE_DIR/module.sock`. The controller
+reads only the active SYN Cookie parameters into its live configuration.
+Other edits on disk stay pending. Default mode, adaptive thresholds, rate
+limits, cooldown and per-port, process and service overrides all use this
+path. The controller checks the runtime and TCP policy maps and both hook
+IDs before confirming success. It keeps the same process, relay and BPF
+programs. A change to a port's policy can briefly withdraw that port's
+admission during reconciliation.
+
+If verification fails, the controller tries to restore the previous live
+policy and schedules reconciliation if recovery cannot be confirmed.
+The saved settings remain on disk and can take effect on a full reload or
+restart. A lost reply or timeout leaves activation uncertain. Check the
+current settings and retry **Apply**. The client never starts a second
+activation after sending a request.
+
+Enabling, disabling, repairing hooks, applying ICMP or Minecraft changes and
+using an older controller without the socket still use normal activation.
+This stops the matching watcher, performs one sync and restarts it with the
+saved configuration. Existing BPF attachments remain active during the
+controller restart. A running systemd event relay is restored. An inactive
+relay stays inactive. A failed sync also attempts to restart the controller
+and reports both failures if recovery fails. Unrelated controllers are left
+alone. Observe and audit modes report protection as inactive.
+
 Activation errors, including both subprocess output streams, can be inspected
 with **e** in the configuration page; **PgUp/PgDn** scrolls the full error.
 Saving a draft retains the last activation error; a successful Apply clears it.

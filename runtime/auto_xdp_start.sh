@@ -232,8 +232,8 @@ _auto_xdp_optional_step() {
 run_sync_script() {
     local mode="$1"
     shift || true
-    # The controller verifies the SYN cookie TC companion on every managed link.
-    export IFACES
+    # Verify TC on every managed link and serve module updates in this run directory.
+    export IFACES RUN_STATE_DIR
     local backend
     backend=$(cat "${RUN_STATE_DIR}/backend" 2>/dev/null || resolve_preferred_backend)
 

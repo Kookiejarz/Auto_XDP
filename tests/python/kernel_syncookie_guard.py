@@ -1,4 +1,4 @@
-"""Check SYN cookie guard transitions on the private, detached XDP fixture.
+"""Check guard transitions on detached XDP, then live updates on the private veth.
 
 Each invocation uses a fresh test-run frame. A SYN challenge rewrites its
 input in place, so repeating it within a single syscall would test the reply.
@@ -12,12 +12,14 @@ import os
 from pathlib import Path
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from unittest import mock
 
+from auto_xdp.admin import config_file, handler_catalog, module_runtime
 from auto_xdp.backends.xdp import XdpBackend
 from auto_xdp.bpf.maps import (
     BpfPortPolicyMap, BpfRuntimeConfigMap, BpfSyncookieRuntimeMap, XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE,
@@ -25,6 +27,7 @@ from auto_xdp.bpf.maps import (
 from auto_xdp.bpf.syscall import bpf, map_value_size, obj_get
 from auto_xdp.config import parse_toml_config
 from auto_xdp.discovery.listener_check import listening_sockets
+from auto_xdp.discovery.listeners import _pid_systemd_unit
 from auto_xdp.state import DesiredState, EndpointPolicy
 from kernel_conntrack import update
 from kernel_flood_paths import BPF_PROG_TEST_RUN, Counters, Map, Program, XDP_DROP, XDP_PASS, header_constants, pin_to
@@ -286,6 +289,132 @@ def check_admission(pin: Path, iface: str) -> None:
     print("Live XDP/TC readback closed and restored only the protected TCP port")
 
 
+def check_live_update(pin: Path, iface: str, namespace: str, host: str) -> None:
+    """Apply through the same catalog as the CLI and TUI, with a real controller."""
+    with ExitStack() as stack:
+        run = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(mock.patch.dict(os.environ, RUN_STATE_DIR=str(run), IFACES=iface, XDP_OBJ_PATH=""))
+        stack.enter_context(mock.patch.object(handler_catalog, "_refresh_managed_runtime",
+                                              side_effect=AssertionError("unexpected controller restart")))
+        listener = stack.enter_context(socket.socket())
+        listener.bind(("", 0))
+        listener.listen()
+        listener.settimeout(3)
+        port = listener.getsockname()[1]
+        comm = Path("/proc/self/comm").read_text().strip()
+        unit = _pid_systemd_unit(os.getpid())
+        owner = {"systemd_unit": unit} if unit else {"process_name": comm}
+        config = run / "config.toml"
+        config_file.write_toml(config, {
+            "policy": {"mode": "enforce"},
+            "firewall": {"bogon_filter": False},
+            "xdp": {"bpf_pin_dir": str(pin), "runtime": {"icmp_burst_packets": 137}},
+            "subjects": {"fixture": {"resolve": owner, "exposure": {"public": {"tcp": {"ports": [port]}}}}},
+            "modules": {"syncookie": {"enabled": True, "default_mode": "always",
+                                      "activation_percent": 87, "port_rate_default": 1234}},
+        })
+        (run / "backend").write_text("xdp\n")
+        (run / "auto_xdp.env").write_text(
+            f'TOML_CONFIG="{config}"\nBPF_PIN_DIR="{pin}"\nIFACES="{iface}"\nRUN_STATE_DIR="{run}"\n')
+        (run / "auto_xdp_start.sh").touch()
+        # Keep discovery and notifications off host container tools and relay sockets.
+        script = run / "xdp_port_sync.py"
+        script.write_text(
+            "from auto_xdp import cli, config, syncer\n"
+            "from auto_xdp.discovery import listeners\n"
+            "listeners._CONTAINER_RUNTIMES = ()\n"
+            f"config._DEFAULT_SETTINGS['RINGBUF_SOCKET_PATH'] = {str(run / 'events.sock')!r}\n"
+            # Simulate another editor after the test revision has reached the maps.
+            "confirm = syncer._confirm_module_update\n"
+            "def race(report):\n"
+            "    confirm(report)\n"
+            "    if report['config'].SYNCOOKIE_ACTIVATION_PERCENT == 67:\n"
+            f"        with open({str(config)!r}, 'a') as out:\n"
+            "            out.write('# competing edit\\n')\n"
+            "syncer._confirm_module_update = race\n"
+            "cli.main()\n")
+        context = handler_catalog.Context(config, run, run / "handlers", pin, run, iface)
+        module = handler_catalog.select(context, "syncookie")
+        binding = module_runtime.syncookie_binding(pin)
+        assert binding is not None
+        runtime = stack.enter_context(closing(BpfRuntimeConfigMap(str(pin / "xdp_runtime_cfg"))))
+        cookie = stack.enter_context(closing(BpfSyncookieRuntimeMap(str(pin / "sync_run_cfg"))))
+        policies = stack.enter_context(closing(BpfPortPolicyMap(str(pin / "tcp_port_cfg"))))
+        watcher = subprocess.Popen([sys.executable, str(script), "--config", str(config), "--watch", "--backend", "xdp"])
+        try:
+            (run / "backend_settled").write_text(f"{watcher.pid}\n")
+            deadline = time.monotonic() + 15
+            while True:
+                assert watcher.poll() is None, watcher.returncode
+                policies.verify()
+                record = policies.active_structs().get(port)
+                if (run / "module.sock").is_socket() and record and record[6] == 1234 and cookie.get()[1] == 87:
+                    break
+                assert time.monotonic() < deadline, (port, record, cookie.get())
+                time.sleep(0.05)
+            peer = """
+import socket, sys
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=15) as conn:
+    for _ in range(4):
+        data = conn.recv(1)
+        if not data:
+            break
+        conn.sendall(data)
+"""
+            client = stack.enter_context(subprocess.Popen(
+                ["ip", "netns", "exec", namespace, sys.executable, "-c", peer, host, str(port)]))
+            server = stack.enter_context(listener.accept()[0])
+            server.settimeout(3)
+            server.sendall(b"0")
+            assert server.recv(1) == b"0"
+            check_listener_feedback(pin, port, 1, 1)
+            # An unrelated edit on disk must stay pending through both applies.
+            doc = config_file.read_snapshot(config)
+            doc.data["xdp"]["runtime"]["icmp_burst_packets"] = 321
+            doc.save()
+            for rate, percent, adaptive in ((3456, 73, False), (1234, 81, True)):
+                started = time.monotonic()
+                message = handler_catalog.configure(context, module, {
+                    "activation_percent": percent, "adaptive": adaptive,
+                    "port_rate_by_port": {str(port): rate} if rate != 1234 else {},
+                }, apply=True)
+                assert message.startswith("SYN Cookie parameters updated live"), message
+                assert watcher.poll() is None and module_runtime.syncookie_binding(pin) == binding
+                policies.verify()
+                assert policies.active_structs()[port][6] == rate and cookie.get()[1] == percent
+                assert bool(runtime.get_cfg_flags() & XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE) == adaptive
+                assert runtime.get()[3] == 137
+                server.sendall(b"x")
+                assert server.recv(1) == b"x"
+                print(f"Verified activation={percent}% port_rate={rate} adaptive={adaptive} ICMP=137 "
+                      f"in {time.monotonic() - started:.3f}s")
+            try:
+                handler_catalog.configure(context, module, {
+                    "activation_percent": 67, "port_rate_by_port": {str(port): 5555}, "adaptive": False,
+                }, apply=True)
+            except handler_catalog.ActivationError as exc:
+                assert "Previous live policy restored" in str(exc), exc
+            else:
+                raise AssertionError("A superseded revision was published")
+            policies.verify()
+            assert config.read_text().endswith("# competing edit\n")
+            assert policies.active_structs()[port][6] == 1234 and cookie.get()[1] == 81
+            assert runtime.get_cfg_flags() & XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE and runtime.get()[3] == 137
+            assert watcher.poll() is None and module_runtime.syncookie_binding(pin) == binding
+            server.sendall(b"r")
+            assert server.recv(1) == b"r"
+            print("A concurrent edit survived and the controller restored all three live maps")
+            assert client.wait(timeout=3) == 0
+            print(f"Live SYN Cookie updates kept PID {watcher.pid}, programs {binding} and TCP through {iface}")
+        finally:
+            watcher.terminate()
+            try:
+                watcher.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                watcher.kill()
+                watcher.wait()
+
+
 def check(pin: Path, iface: str) -> None:
     with ExitStack() as stack:
         program = Program(pin, socket.if_nametoindex(iface))
@@ -319,4 +448,7 @@ def check(pin: Path, iface: str) -> None:
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]), sys.argv[2])
+    if len(sys.argv) == 5:
+        check_live_update(Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4])
+    else:
+        check(Path(sys.argv[1]), sys.argv[2])

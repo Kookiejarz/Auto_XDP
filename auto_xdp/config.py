@@ -908,6 +908,11 @@ def apply_toml_config(raw: dict) -> ConfigSnapshot:
     """Publish a fully validated candidate; retain legacy container aliases."""
     values = _normalize_config(raw)
     candidate = ConfigSnapshot(values)
+    _publish_settings(values)
+    return candidate
+
+
+def _publish_settings(values: Mapping[str, Any]) -> None:
     with _CONFIG_LOCK:
         for name, value in values.items():
             original = globals()[name]
@@ -921,7 +926,6 @@ def apply_toml_config(raw: dict) -> ConfigSnapshot:
                 original.update(value)
             else:
                 globals()[name] = value
-    return candidate
 
 
 _SETTING_NAMES = tuple(name for name in globals() if name.isupper() and name != "_CONFIG_LOCK")
@@ -939,3 +943,25 @@ SYNCOOKIE_INTEGER_LIMITS = {
     "invalid_ack_rate_pps": (1, UINT32_MAX),
     "port_rate_default": (0, UINT32_MAX),
 }
+
+# A module update cannot change enablement, map paths or other runtime settings.
+_COOKIE_PARAMETERS = (
+    "SYNCOOKIE_DEFAULT_MODE", "SYNCOOKIE_ADAPTIVE", "SYNCOOKIE_CHALLENGE_COOLDOWN_SECONDS",
+    *(f"SYNCOOKIE_{name.upper()}" for name in SYNCOOKIE_INTEGER_LIMITS),
+    "_SYNCOOKIE_BY_PORT", "_SYNCOOKIE_BY_PROC", "_SYNCOOKIE_BY_SERVICE",
+    "_SYNCOOKIE_PORT_RATE_BY_PORT", "_SYNCOOKIE_PORT_RATE_BY_PROC", "_SYNCOOKIE_PORT_RATE_BY_SERVICE",
+)
+
+
+def syncookie_candidate(current: ConfigSnapshot, section: dict) -> ConfigSnapshot:
+    """Overlay the saved active module on live settings, resetting deleted overrides."""
+    _, values = _parse_modules({"modules": {"syncookie": section}})
+    if not current.SYNCOOKIE_ENABLED or not values.get("SYNCOOKIE_ENABLED"):
+        raise ValueError("Changing SYN Cookie enablement requires normal module activation")
+    params = {name: values.get(name, _DEFAULT_SETTINGS[name]) for name in _COOKIE_PARAMETERS}
+    return ConfigSnapshot({**current.values, **params})
+
+
+def publish_syncookie(candidate: ConfigSnapshot) -> None:
+    """Called by the single policy writer after kernel readback."""
+    _publish_settings({name: candidate.values[name] for name in _COOKIE_PARAMETERS})

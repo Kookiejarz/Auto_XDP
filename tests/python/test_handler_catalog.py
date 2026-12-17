@@ -336,6 +336,104 @@ def test_managed_module_save_keeps_current_settings_until_apply(context, monkeyp
     refresh.assert_called_once_with(context)
 
 
+@pytest.fixture
+def cookie_controller(context, monkeypatch):
+    (context.install_dir / "auto_xdp_start.sh").touch()
+    (context.config.parent / "auto_xdp.env").write_text(
+        f'TOML_CONFIG="{context.config}"\nBPF_PIN_DIR="{context.bpf_pin_dir}"\nIFACES="veth0 veth1"\n')
+    context.run_state_dir.mkdir()
+    (context.run_state_dir / "backend").write_text("xdp\n")
+    (context.run_state_dir / "backend_settled").write_text("123\n")
+    config_file.write_toml(context.config, {"policy": {"mode": "Enforce"},
+                                            "modules": {"syncookie": {"enabled": True}}})
+    matches = mock.Mock(return_value=True)
+    verify = mock.Mock(return_value=17)
+    request = mock.Mock(return_value="SYN Cookie parameters updated")
+    refresh = mock.Mock(return_value={"IFACES": "veth0 veth1"})
+    monkeypatch.setattr(catalog, "_daemon_matches", matches)
+    monkeypatch.setattr(catalog.module_runtime, "verify_syncookie", verify)
+    monkeypatch.setattr(catalog.module_control, "request", request)
+    monkeypatch.setattr(catalog, "_refresh_managed_runtime", refresh)
+    return catalog.select(context, "syncookie"), request, refresh
+
+
+def test_cookie_apply_updates_running_controller_and_promotes_draft(context, cookie_controller):
+    module, request, refresh = cookie_controller
+    catalog.configure(context, module, {"activation_percent": "75", "port_rate_by_port": '{"443": 0}'})
+    request.assert_not_called()
+    steps = []
+    with catalog.progress_to(steps.append):
+        message = catalog.configure(context, module, {"adaptive": "false"}, apply=True)
+    saved = config_file.read_snapshot(context.config)
+    cookie = saved.data["modules"]["syncookie"]
+    assert cookie["activation_percent"] == 75 and cookie["adaptive"] is False
+    assert cookie["port_rate_by_port"] == {"443": 0} and "draft" not in cookie
+    catalog._daemon_matches.assert_called_once_with(context, 123, watch_only=True)
+    catalog.module_runtime.verify_syncookie.assert_called_once_with(
+        context.bpf_pin_dir, ["veth0", "veth1"], enabled=True)
+    request.assert_called_once_with(context.run_state_dir, 123, saved.revision, context.bpf_pin_dir)
+    assert message == request.return_value
+    assert steps[-1] == "updating SYN Cookie parameters in the running controller"
+    refresh.assert_not_called()
+
+
+def test_cookie_activation_error_keeps_revision_for_retry_without_restart(context, cookie_controller):
+    module, request, refresh = cookie_controller
+    request.side_effect = TimeoutError("controller timed out")
+    with pytest.raises(catalog.ActivationError, match="controller timed out") as failed:
+        catalog.configure(context, module, {"default_mode": "always"}, apply=True)
+    saved = config_file.read_snapshot(context.config)
+    assert saved.revision == failed.value.revision
+    assert saved.data["modules"]["syncookie"]["default_mode"] == "always"
+    request.side_effect = None
+    assert catalog.configure(context, module, {}, apply=True, expected_revision=saved.revision) == request.return_value
+    assert request.call_count == 2
+    refresh.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["enable", "disable", "audit", "nftables", "no_mark", "stale", "degraded",
+                                  "missing_tc", "legacy"])
+def test_cookie_lifecycle_and_unavailable_hot_update_use_full_apply(context, cookie_controller, case):
+    module, request, refresh = cookie_controller
+    if case == "enable":
+        config_file.read_snapshot(context.config).save({"policy": {"mode": "enforce"}, "modules": {
+            "syncookie": {"enabled": False, "draft": {"enabled": True}},
+        }})
+    elif case == "audit":
+        config_file.read_snapshot(context.config).save({"modules": {"syncookie": {"enabled": True}}})
+    elif case == "nftables":
+        (context.run_state_dir / "backend").write_text("nftables\n")
+    elif case == "no_mark":
+        (context.run_state_dir / "backend_settled").unlink()
+    elif case == "stale":
+        catalog._daemon_matches.return_value = False
+    elif case == "degraded":
+        (context.run_state_dir / "syncookie_degraded").write_text("TC unavailable\n")
+    elif case == "missing_tc":
+        catalog.module_runtime.verify_syncookie.side_effect = [RuntimeError("missing TC"), 21]
+    elif case == "legacy":
+        request.return_value = None
+    updates = {"enabled": False} if case == "disable" else {"activation_percent": 75}
+    catalog.configure(context, module, updates, apply=True)
+    assert request.call_count == (1 if case == "legacy" else 0)
+    refresh.assert_called_once_with(context)
+
+
+def test_cookie_apply_honours_launchers_run_directory_and_rejects_foreign_pins(context, cookie_controller, tmp_path):
+    module, request, refresh = cookie_controller
+    elsewhere = tmp_path / "moved-run"
+    context.run_state_dir.rename(elsewhere)
+    env = context.config.parent / "auto_xdp.env"
+    env.write_text(env.read_text() + f'RUN_STATE_DIR="{elsewhere}"\n')
+    catalog.configure(context, module, {"activation_percent": 75}, apply=True)
+    assert request.call_args.args[0] == elsewhere
+    env.write_text(env.read_text().replace(str(context.bpf_pin_dir), "/wrong/root"))
+    with pytest.raises(catalog.ActivationError, match="BPF_PIN_DIR"):
+        catalog.configure(context, module, {"activation_percent": 80}, apply=True)
+    assert request.call_count == 1
+    refresh.assert_not_called()
+
+
 @pytest.mark.parametrize("updates,match", [
     ({"bogus": 2}, "Unknown handler parameters"),
     ({"invalid_ack_rate_pps": 0}, "minimum"),
@@ -499,6 +597,10 @@ def test_controller_identity_requires_the_same_install_and_config(context, tmp_p
     script = str(context.install_dir / "xdp_port_sync.py")
     command("python3", script, "--config", str(context.config), "--watch")
     assert catalog._daemon_matches(context, 123, tmp_path / "proc")
+    assert catalog._daemon_matches(context, 123, tmp_path / "proc", watch_only=True)
+    for extra in (["--dry-run"], ["--backend", "nftables"]):
+        command("python3", script, "--config", str(context.config), "--watch", *extra)
+        assert not catalog._daemon_matches(context, 123, tmp_path / "proc", watch_only=True)
     command("python3", script, "--config", "/other/config.toml", "--watch")
     assert not catalog._daemon_matches(context, 123, tmp_path / "proc")
     command("python3", "/other/xdp_port_sync.py", "--config", str(context.config), "--watch")
@@ -510,6 +612,7 @@ def test_controller_identity_requires_the_same_install_and_config(context, tmp_p
     (proc / "environ").write_bytes(f"CONFIG_FILE={env}\0".encode())
     command("bash", str(context.install_dir / "auto_xdp_start.sh"))
     assert catalog._daemon_matches(context, 123, tmp_path / "proc")
+    assert not catalog._daemon_matches(context, 123, tmp_path / "proc", watch_only=True)
     env.write_text('TOML_CONFIG="/another/config.toml"\n')
     assert not catalog._daemon_matches(context, 123, tmp_path / "proc")
 

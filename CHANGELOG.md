@@ -5,6 +5,11 @@ All notable changes to this project are documented in this file.
 ## Unreleased
 
 ### Added
+- Apply SYN Cookie parameters from Handlers or `axdp handler apply syncookie`
+  without restarting a running XDP controller or replacing its hooks. The
+  controller verifies kernel readback and keeps unrelated file edits pending.
+  Upgrade the launcher and controller together and restart once to enable
+  live updates. Module enable and disable still use normal activation.
 - `[xdp.tcp_cache]` controls established TCP caching, per-CPU capacity
   (256 to 4096 slots in powers of two) and reply hints. The defaults keep
   256 slots and hints enabled. Upgrade the program, maps and controller

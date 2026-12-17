@@ -7686,6 +7686,7 @@ test_runtime_sync_uses_the_selected_toml_for_once_and_watch() (
     source "$REPO_ROOT/runtime/auto_xdp_start.sh"
     local tmpdir output mode
     tmpdir=$(mktemp -d)
+    unset RUN_STATE_DIR
     RUN_STATE_DIR="$tmpdir/run"
     mkdir -p "$RUN_STATE_DIR"
     printf 'xdp\n' > "$RUN_STATE_DIR/backend"
@@ -7696,11 +7697,13 @@ test_runtime_sync_uses_the_selected_toml_for_once_and_watch() (
     SYNC_SCRIPT="$tmpdir/arguments.sh"
     cat > "$SYNC_SCRIPT" <<'SCRIPT'
 printf 'interfaces=%s\n' "$IFACES"
+printf 'run_dir=%s\n' "$RUN_STATE_DIR"
 printf '<%s>\n' "$@"
 SCRIPT
     for mode in once watch; do
         output=$(run_sync_script "$mode" --dry-run) || return 1
         assert_contains "$output" "interfaces=eth0 eth1" || return 1
+        assert_contains "$output" "run_dir=$RUN_STATE_DIR" || return 1
         assert_contains "$output" "<--config>" || return 1
         assert_contains "$output" "<$TOML_CONFIG>" || return 1
         assert_contains "$output" "<--backend>" || return 1

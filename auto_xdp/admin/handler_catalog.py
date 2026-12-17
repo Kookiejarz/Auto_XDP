@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, ContextManager, Iterator
 
 from auto_xdp import config as configuration
+from auto_xdp import module_control
 from auto_xdp.admin import config_file, handlers, module_runtime, kernel_modules
 
 
@@ -602,14 +603,19 @@ def _effective_config(module: Module, values: dict[str, Any], data: dict[str, An
     return result
 
 
-def _daemon_matches(context: Context, pid: int, proc_root: Path = Path("/proc")) -> bool:
-    """Never stop a controller for another install or configuration."""
+def _daemon_matches(context: Context, pid: int, proc_root: Path = Path("/proc"), *, watch_only: bool = False) -> bool:
+    """Only target this install and configuration. Live edits require the watcher itself."""
     try:
         args = (proc_root / str(pid) / "cmdline").read_bytes().decode().strip("\0").split("\0")
         script = context.install_dir / "xdp_port_sync.py"
         if "--watch" in args and any(Path(arg).resolve() == script.resolve() for arg in args if arg.endswith("xdp_port_sync.py")):
+            if watch_only and ("--dry-run" in args or
+                               ("--backend" in args and args[args.index("--backend") + 1] != "xdp")):
+                return False
             config = args[args.index("--config") + 1] if "--config" in args else configuration.TOML_CONFIG_PATH
             return Path(config).resolve() == context.config.resolve()
+        if watch_only:
+            return False
         # Type=simple reports an active service before the shell launcher has
         # exec'd Python. That launcher is already a writer and must be stopped
         # too; otherwise applying immediately after startup races it.
@@ -705,7 +711,7 @@ def _runtime_command(command: list[str], *, env: dict[str, str] | None = None) -
         raise RuntimeError(f"Runtime command failed (exit {result.returncode}): {' '.join(command)}\n{output}".rstrip())
 
 
-def _refresh_managed_runtime(context: Context) -> dict[str, str]:
+def _managed_environment(context: Context) -> tuple[Path, Path, dict[str, str]]:
     launcher = context.install_dir / "auto_xdp_start.sh"
     env_file = context.config.parent / "auto_xdp.env"
     if not launcher.is_file() or not env_file.is_file():
@@ -718,6 +724,11 @@ def _refresh_managed_runtime(context: Context) -> dict[str, str]:
         actual = env_config.get(key)
         if not actual or Path(actual).resolve() != expected.resolve():
             raise ValueError(f"Runtime environment {key} does not match the selected configuration")
+    return launcher, env_file, env_config
+
+
+def _refresh_managed_runtime(context: Context) -> dict[str, str]:
+    launcher, env_file, env_config = _managed_environment(context)
     env = dict(os.environ, CONFIG_FILE=str(env_file), INSTALL_DIR=str(context.install_dir))
     controller = _controller_commands(context)
     if controller is None:
@@ -786,6 +797,29 @@ def _managed_result(context: Context, module: Module, values: dict[str, Any], en
     return f"{module.name} applied; program {program_id} is in the dispatch table."
 
 
+def _update_syncookie(context: Context, module: Module, values: dict[str, Any], revision: str) -> str | None:
+    """Ask a settled XDP controller to reconcile its existing SYN Cookie module."""
+    _, _, env = _managed_environment(context)
+    run_dir = Path(env.get("RUN_STATE_DIR") or context.run_state_dir)
+    try:
+        if (run_dir / "backend").read_text().strip() != "xdp":
+            return None
+        pid = int((run_dir / "backend_settled").read_text().strip())
+        if pid <= 1 or not _daemon_matches(context, pid, watch_only=True):
+            return None
+        # Apply must still install or repair an absent or degraded hook pair.
+        if module_runtime.degraded_reason("syncookie", run_dir):
+            return None
+        _managed_result(context, module, values, env)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+
+    _phase("updating SYN Cookie parameters in the running controller")
+    # An absent listener permits legacy activation. Once sent, a lost reply
+    # must surface as an activation failure, never start a second writer.
+    return module_control.request(run_dir, pid, revision, context.bpf_pin_dir.resolve())
+
+
 class ActivationError(RuntimeError):
     """Live activation failed after this specific configuration revision was saved."""
 
@@ -838,8 +872,15 @@ def configure(context: Context, module: Module, updates: dict[str, Any], *, appl
         try:
             kind = values.get("kind", module.kind)
             if kind in {"minecraft", "syncookie", "icmp"}:
-                env = _refresh_managed_runtime(context)
                 mode = candidate.get("policy", {}).get("mode", "audit")
+                # Compare the active setting, before overlaying any draft. The
+                # saved parameters can already match after an activation failure.
+                if (kind == "syncookie" and str(mode).lower() == "enforce" and values["enabled"]
+                        and data.get("modules", {}).get("syncookie", {}).get("enabled")):
+                    message = _update_syncookie(context, module, values, saved_revision)
+                    if message is not None:
+                        return message
+                env = _refresh_managed_runtime(context)
                 # As the launcher reads it: any letter case.
                 if str(mode).lower() != "enforce":
                     return f"Configuration saved; policy mode {mode} does not activate protection."

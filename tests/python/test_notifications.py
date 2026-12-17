@@ -58,6 +58,28 @@ def test_explicit_wake_is_retained_without_event_sources(monkeypatch, when):
     assert receiver._wake_reader.fileno() == receiver._wake_writer.fileno() == -1
 
 
+def test_control_wakes_once_without_consuming_data_or_queuing_a_sync(monkeypatch):
+    monkeypatch.setattr(events, "open_proc_connector", lambda: None)
+    monkeypatch.setattr(events, "_open_relay_client", lambda path: None)
+    reader, writer = socket.socketpair()
+    receiver = events.NotificationReceiver("unused")
+    with reader, writer:
+        receiver.arm_control(reader)
+        receiver.start()
+        try:
+            for packet in (b"a", b"b"):
+                writer.sendall(packet)
+                assert receiver.wait(2) is None
+                assert receiver._control_ready and receiver._control_listener is None
+                assert reader.recv(1) == packet
+                receiver.arm_control(reader)
+                assert not receiver._control_ready
+            receiver._notify(immediate=True)
+            assert receiver.wait(0).immediate
+        finally:
+            receiver.close()
+
+
 def test_busy_relay_yields_and_ignores_malformed_messages():
     sock = mock.Mock()
     sock.recv.return_value = b'[]\nnull\n\xff\n{broken}\n' + PORT_CHANGE

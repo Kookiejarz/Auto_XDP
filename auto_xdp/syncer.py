@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
+from pathlib import Path
 
-from auto_xdp import config as cfg
+from auto_xdp import config as cfg, module_control
+from auto_xdp.admin import config_file, module_runtime
 from auto_xdp.backends import NftablesBackend, PortBackend, XdpBackend
+from auto_xdp.bpf import syncookie
 from auto_xdp.config import apply_toml_config, load_toml_config
 from auto_xdp.state import ApplyResult, DesiredState
 from auto_xdp.discovery.listener_check import ListenerCheck, listening_sockets
@@ -67,9 +72,12 @@ def sync_once(
     dry_run: bool,
     mode: str | None = None,
     explain: bool = False,
+    *,
+    config: cfg.ConfigSnapshot | None = None,
 ) -> dict[str, object]:
     started = time.monotonic()
-    config = cfg.snapshot_config()
+    if config is None:
+        config = cfg.snapshot_config()
     observed = observe_system_state(config=config)
     desired = resolve_desired_state(observed, config=config)
     result = None
@@ -130,6 +138,69 @@ def sync_once(
         "observed": observed,
         "desired": desired,
     }
+
+
+def _confirm_module_update(report: dict[str, object]) -> None:
+    result = report.get("apply_result")
+    if not isinstance(result, ApplyResult) or not result.successful or result.applied is None:
+        reason = "policy reconciliation failed"
+        if isinstance(result, ApplyResult):
+            reason = next(iter(result.unconfirmed.values()), None) or (
+                result.failures[0].reason if result.failures else
+                next(iter(result.blocked_endpoints.values()), reason))
+        raise RuntimeError(reason)
+    for resource in ("sync_run_cfg", "runtime_config", "_tcp_policy_map"):
+        if result.applied.evidence.get(resource) != "confirmed":
+            raise RuntimeError(f"Missing kernel readback for {resource}")
+
+
+def _update_syncookie(
+    backend: XdpBackend, config_path: Path, revision: str, pin_dir: Path,
+    reconcile: Callable[[cfg.ConfigSnapshot], dict[str, object]],
+    retry: Callable[[], None],
+) -> str:
+    """Apply only this revision's SYN Cookie settings on the watch thread."""
+    live = cfg.snapshot_config()
+    if live.POLICY_MODE != "enforce" or Path(live.BPF_PIN_DIR).resolve() != pin_dir:
+        raise RuntimeError("The selected XDP policy is not active")
+    if backend.is_stale():
+        retry()
+        raise RuntimeError("The selected XDP generation is no longer active")
+    document = config_file.read_snapshot(config_path)
+    if document.revision != revision:
+        raise RuntimeError("Configuration changed before activation. Reload the settings and retry")
+    section = document.data.get("modules", {}).get("syncookie", {})
+    candidate = cfg.syncookie_candidate(live, section)
+    binding = module_runtime.syncookie_binding(pin_dir)
+    if binding is None or syncookie._read_sysctl() != 1:
+        raise RuntimeError("SYN Cookie programs or sysctl are no longer ready")
+    ready, reason = syncookie.probe_reqsk_handoff_environment()
+    if not ready:
+        raise RuntimeError(reason)
+
+    try:
+        _confirm_module_update(reconcile(candidate))
+        if backend.is_stale() or module_runtime.syncookie_binding(pin_dir) != binding:
+            raise RuntimeError("SYN Cookie programs changed during activation")
+        # The file lock is only needed for publication. Never hold it while
+        # doing discovery, taking handler locks or waiting for the kernel.
+        try:
+            with config_file.checked_revision(document.path, revision):
+                cfg.publish_syncookie(candidate)
+        except config_file.ConfigConflictError as conflict:
+            raise RuntimeError("Configuration changed during activation. Reload the settings and retry") from conflict
+    except Exception as error:
+        # An unsuccessful round may already have written some policy maps.
+        # Keep the previous live snapshot, including any CLI-only overrides.
+        try:
+            if backend.is_stale():
+                raise RuntimeError("the active XDP generation changed")
+            _confirm_module_update(reconcile(live))
+        except Exception as rollback:
+            retry()
+            raise RuntimeError(f"{error}. Previous policy could not be confirmed ({rollback}). Retry scheduled") from error
+        raise RuntimeError(f"{error}. Previous live policy restored") from error
+    return f"SYN Cookie parameters updated live (XDP {binding[0]}, TC {binding[1]})."
 
 
 def _format_backend_status(status) -> str:
@@ -212,10 +283,12 @@ def watch(
 
     previous_sighup = signal.signal(signal.SIGHUP, _on_sighup)
 
-    def _sync() -> dict[str, object]:
+    def _sync(config: cfg.ConfigSnapshot | None = None) -> dict[str, object]:
         nonlocal container_refresh_at
         listener_check.reconcile_started()
-        if mode is None and not explain:
+        if config is not None:
+            report = sync_once(backend, dry_run, mode=mode, explain=explain, config=config)
+        elif mode is None and not explain:
             report = sync_once(backend, dry_run)
         else:
             report = sync_once(backend, dry_run, mode=mode, explain=explain)
@@ -255,7 +328,28 @@ def watch(
         finally:
             last_verification_t = monotonic()
 
+    def _apply_module(revision: str, pin_dir: Path) -> str:
+        if dry_run or mode not in (None, "enforce") or not isinstance(backend, XdpBackend):
+            raise RuntimeError("No active XDP policy controller")
+
+        def retry() -> None:
+            nonlocal backend, immediate
+            immediate = True
+            # A map swap cannot wait for the periodic stale-FD check. Reopen
+            # before the next reconciliation writes the last good policy.
+            if isinstance(backend, XdpBackend) and backend.is_stale():
+                backend.close()
+                backend = None
+
+        return _update_syncookie(backend, Path(config_path), revision, pin_dir, _sync, retry)
+
+    resources = ExitStack()
     try:
+        run_dir = os.environ.get("RUN_STATE_DIR")
+        control = resources.enter_context(module_control.listen(
+            Path(run_dir) if run_dir and not dry_run and backend_name != BACKEND_NFTABLES else None))
+        if control is not None:
+            notifications.arm_control(control.listener)
         notifications.start()
         while True:
             now = monotonic()
@@ -329,6 +423,10 @@ def watch(
             if not needs_backend and backend is not None:
                 backend.close()
                 backend = None
+
+            if control is not None and not initial:
+                module_control.poll(control, _apply_module)
+                notifications.arm_control(control.listener if control.pending is None else None)
 
             if monotonic() >= next_listener_check:
                 next_listener_check = monotonic() + LISTENER_CHECK_INTERVAL_SECONDS
@@ -449,5 +547,6 @@ def watch(
     finally:
         signal.signal(signal.SIGHUP, previous_sighup)
         notifications.close()
+        resources.close()
         if backend:
             backend.close()
