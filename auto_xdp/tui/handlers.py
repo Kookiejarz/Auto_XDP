@@ -55,6 +55,19 @@ class HandlerInventory:
     def visible_rows(self, show_all: bool) -> list[HandlerRow]:
         return self.rows if show_all else [row for row in self.rows if row.state == "loaded"]
 
+    def loaded_modules(self) -> list[str]:
+        """Count each live module once, even when it has several dispatch entries."""
+        names: dict[str, str] = {}
+        for row in self.rows:
+            kind = row.kind.removeprefix("TC_")
+            if row.state != "loaded" or kind not in {"TCP", "UDP", "SLOT", "PROFILE", "ICMP", "SYNCOOKIE"}:
+                continue
+            if row.module:
+                names[row.module.id] = row.module.name
+            else:
+                names.setdefault(f"{kind}:{row.key}", row.name)
+        return list(names.values())
+
 
 @dataclass
 class HandlerCache:
@@ -162,9 +175,9 @@ def _pin_key(pin: str) -> tuple[str, int] | None:
 
 
 def runtime_interfaces(context: handler_catalog.Context) -> list[str]:
-    from auto_xdp.admin.runtime import _load_env_file
+    from auto_xdp.admin.runtime import _configured_ifaces, _load_env_file
     env = _load_env_file(context.config.parent / "auto_xdp.env")
-    return env.get("IFACES", env.get("IFACE", context.iface)).split()
+    return _configured_ifaces(env) or context.iface.split()
 
 
 def collect_handlers(bpf_pin_dir: str, config: dict[str, Any], cache: HandlerCache,
@@ -174,7 +187,16 @@ def collect_handlers(bpf_pin_dir: str, config: dict[str, Any], cache: HandlerCac
     token = str(Path(bpf_pin_dir).resolve()) + ":" + generation + ":" + str(context)
     if cache.refreshed_at is not None and cache.generation == token and now - cache.refreshed_at < HANDLER_REFRESH_INTERVAL:
         return cache.inventory
-    root = Path(bpf_pin_dir).resolve()
+    inventory = collect_programs(Path(bpf_pin_dir), config, context=context)
+    if context is not None:
+        _include_catalog(inventory, context, config)
+    cache.inventory, cache.refreshed_at, cache.generation = inventory, now, token
+    return inventory
+
+
+def collect_programs(root: Path, config: dict[str, Any], *, context: handler_catalog.Context | None) -> HandlerInventory:
+    """Read live bindings for both clients before the TUI merges the local catalog."""
+    root = root.resolve()
     programs: dict[int, dict[str, Any]] = {}
     pins: dict[str, int] = {}
     errors = []
@@ -232,20 +254,22 @@ def collect_handlers(bpf_pin_dir: str, config: dict[str, Any], cache: HandlerCac
         detail = f"pin refers to program {pinned_id}" if program_id and pinned_id and program_id != pinned_id else ""
         if kind == "SYNCOOKIE" and program_id:
             tc_id = pins.get("modules/syncookie/ingress")
-            interfaces = runtime_interfaces(context) if context is not None else []
-            if not tc_id:
-                state, detail = "incomplete", "TC ingress companion is missing"
-            elif not interfaces:
-                state, detail = "unverified", f"TC ingress program {tc_id}; interfaces unavailable for attachment check"
-            else:
-                try:
-                    attached = all(module_runtime.tc_program_id(iface) == tc_id for iface in interfaces)
-                    if not attached or program_id != pinned_id:
-                        state, detail = "incomplete", "Module hook does not match its ownership pin"
-                    else:
-                        detail = f"TC ingress program {tc_id} · {', '.join(interfaces)}"
-                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    state, detail = "unknown", str(exc)
+            try:
+                interfaces = runtime_interfaces(context) if context is not None else []
+                if not tc_id:
+                    state, detail = "incomplete", "TC ingress companion is missing"
+                elif program_id != pinned_id:
+                    state, detail = "incomplete", "XDP dispatch entry does not match its ownership pin"
+                elif not interfaces:
+                    state, detail = "unverified", f"TC ingress program {tc_id}; interfaces unavailable for attachment check"
+                else:
+                    detail = f"TC ingress program {tc_id} · {', '.join(interfaces)}"
+                    for iface in interfaces:
+                        if module_runtime.tc_program_id(iface) != tc_id:
+                            state, detail = "incomplete", f"TC ingress on {iface} does not match program {tc_id}"
+                            break
+            except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as exc:
+                state, detail = "unknown", str(exc)
         rows.append(HandlerRow(kind, key, program_id or pinned_id, str(info.get("name") or "-"), state,
                                pin if pinned_id else "", configured.get((kind, key), ""), detail))
     # Runtime infrastructure is not an installable handler. Exclude every pin
@@ -258,11 +282,7 @@ def collect_handlers(bpf_pin_dir: str, config: dict[str, Any], cache: HandlerCac
         rows.append(HandlerRow("PROGRAM", program_id, program_id, str(info.get("name") or "-"), "pin only", pin,
                                detail="Program under this application's pin root; no module binding detected"))
         represented.add(program_id)
-    inventory = HandlerInventory(rows, tables, "; ".join(errors) or "Kernel dispatch tables · read only")
-    if context is not None:
-        _include_catalog(inventory, context, config)
-    cache.inventory, cache.refreshed_at, cache.generation = inventory, now, token
-    return inventory
+    return HandlerInventory(rows, tables, "; ".join(errors) or "Kernel dispatch tables · read only")
 
 
 def collect_catalog(context: handler_catalog.Context, config: dict[str, Any]) -> HandlerInventory:
@@ -399,7 +419,7 @@ def handler_labels(row: HandlerRow) -> tuple[str, str]:
 def draw_handlers(win: Any, inventory: HandlerInventory, scroll: int, cursor: int = -1, *, show_all: bool = True) -> None:
     height, width = win.getmaxyx()
     rows = inventory.visible_rows(show_all)
-    active = sum(row.state == "loaded" for row in rows)
+    active = len(inventory.loaded_modules())
     drafts = len({row.module.id for row in rows if row.module and row.draft})
     suffix = f" · {drafts} draft{'s' if drafts != 1 else ''}" if drafts else ""
     count = f"{len(inventory.rows)} listed" if inventory.pending else f"{active} loaded"

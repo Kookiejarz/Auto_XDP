@@ -496,7 +496,7 @@ class TuiObservationTests(unittest.TestCase):
                                HandlerRow("TCP", 22, None, "disabled-module", "disabled"),
                                HandlerRow("UDP", 53, None, "optional-module", "available"),
                                HandlerRow("PROGRAM", 1, 21, "dispatcher", "loaded"),
-                               HandlerRow("SYNCOOKIE", 0, 22, "cookie-program", "loaded"),
+                               HandlerRow("SYNCOOKIE", 0, 22, "cookie-program", "unverified"),
                            ]))
         for configured in (False, True):
             snap.cookie_configured = configured
@@ -521,6 +521,19 @@ class TuiObservationTests(unittest.TestCase):
         self.assertRegex(rendered, r"Handlers +1 LOADED +secure-shell")
         self.assertEqual(rendered.count("secure-shell"), 1)
         self.assertNotIn("inactive", rendered)
+
+    def test_cookie_runtime_and_loaded_module_count_are_independent(self):
+        snap = TuiSnapshot(handlers=HandlerInventory([
+            HandlerRow("SYNCOOKIE", 0, 11, "SYN Cookie", "loaded"),
+            HandlerRow("ICMP", 1, 12, "ICMP", "loaded"),
+        ]))
+        for enabled in (0, 1):
+            snap.cookie_runtime = (enabled, 90, 200, 1000, 5_000_000_000)
+            win = FakeWindow(height=24, width=90)
+            _draw_cookie(win, snap, RelayClient("unused"))
+            rendered = "\n".join(win.lines.values())
+            self.assertRegex(rendered, r"Handlers +2 LOADED +SYN Cookie · ICMP")
+            self.assertRegex(rendered, r"SYN Cookie +Runtime +" + ("ON" if enabled else "OFF"))
 
     def test_cookie_keeps_relay_and_local_geoip_state_separate(self):
         relay = RelayClient("unused")

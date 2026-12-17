@@ -705,6 +705,49 @@ def test_cli_lists_sources_and_exposes_shared_configuration_schema(context, caps
     assert not context.config.exists()
 
 
+@pytest.mark.parametrize("ifaces,second_tc,state", [
+    ("ens5 ens6", 12, "loaded"),
+    ("ens5 ens6", 13, "incomplete"),
+    ("ens5 ens6", None, "incomplete"),
+    ("ens5 ens6", OSError("TC unavailable"), "unknown"),
+    ("", None, "unverified"),
+])
+def test_handler_list_and_tui_verify_the_same_syncookie_bindings(context, capsys, ifaces, second_tc, state):
+    root = context.bpf_pin_dir
+    (root / "syncookie_prog_array").touch()
+    if ifaces:
+        (context.config.parent / "auto_xdp.env").write_text(f'IFACES="{ifaces}"\nIFACE=ens5\n')
+    args = ["--config", str(context.config), "--install-dir", str(context.install_dir),
+            "--handlers-dir", str(context.handlers_dir), "--bpf-pin-dir", str(root)]
+    if ifaces:
+        args += ["--iface", "ens5"]  # A display preference must not hide a missing second hook.
+    programs = [dict(id=11, name="xdp_syncookie", pinned=[str(root / "modules/syncookie/prog")]),
+                dict(id=12, name="handoff", pinned=[str(root / "modules/syncookie/ingress")])]
+
+    def query(*args):
+        return programs if args[0] == "-f" else [{"key": 0, "value": 11}]
+
+    def tc_id(iface):
+        if iface == "ens5":
+            return 12
+        assert iface == "ens6"
+        if isinstance(second_tc, Exception):
+            raise second_tc
+        return second_tc
+
+    with mock.patch("auto_xdp.tui.handlers._query", side_effect=query), \
+            mock.patch.object(catalog.module_runtime, "tc_program_id", side_effect=tc_id):
+        inventory = collect_handlers(str(root), {}, HandlerCache(), context=context)
+        cookie, = [row for row in inventory.rows if row.kind == "SYNCOOKIE"]
+        assert cookie.state == state
+        assert cli.main([*args, "handler", "list", "--json"]) == 0
+        program, = json.loads(capsys.readouterr().out)["programs"]
+        assert program["state"] == state and program["detail"] == cookie.detail
+        assert cli.main([*args, "handler", "list"]) == 0
+        line, = [line for line in capsys.readouterr().out.splitlines() if line.strip().startswith("SYNCOOKIE ")]
+        assert line.split()[2] == state and cookie.detail in line
+
+
 def test_inventory_keeps_active_programs_and_adds_available_modules_when_xdp_missing(context):
     with mock.patch("auto_xdp.tui.handlers._query", return_value=[]):
         result = collect_handlers(str(context.bpf_pin_dir), {}, HandlerCache(), context=context)
@@ -725,6 +768,7 @@ def test_catalog_binding_attaches_configuration_to_both_runtime_entries(context)
         result = collect_handlers(str(context.bpf_pin_dir), data, HandlerCache(), context=context)
     gre = [row for row in result.rows if row.module and row.module.id == "gre"]
     assert {(row.kind, row.program_id) for row in gre} == {("SLOT", 11), ("TC_SLOT", 12)}
+    assert result.loaded_modules() == [gre[0].module.name]
 
 
 # -- progress for an interactive caller ---------------------------------------

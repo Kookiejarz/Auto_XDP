@@ -1338,10 +1338,10 @@ def _cmd_handler(args: argparse.Namespace) -> int:
 
     context = handler_catalog.Context.from_args(args)
     if args.subcommand == "list":
-        from auto_xdp.tui.handlers import HandlerCache, collect_handlers
+        from auto_xdp.tui.handlers import collect_programs
         data = config_file.load_toml(context.config)
         modules = handler_catalog.discover(context, data)
-        inventory = collect_handlers(str(context.bpf_pin_dir), data, HandlerCache())
+        inventory = collect_programs(context.bpf_pin_dir, data, context=context)
         if args.json:
             print(json.dumps({"modules": [asdict(item) for item in modules],
                               "programs": [asdict(row) for row in inventory.rows],
@@ -1355,7 +1355,8 @@ def _cmd_handler(args: argparse.Namespace) -> int:
                     print("    " + item.build_error.replace("\n", "\n    "))
             print("\nDetected runtime programs:")
             for row in inventory.rows:
-                print(f"  {row.kind:<12} {row.key:<6} {row.state:<12} id={row.program_id or '-'} {row.name}")
+                detail = f" · {row.detail}" if row.detail else ""
+                print(f"  {row.kind:<12} {row.key:<6} {row.state:<12} id={row.program_id or '-'} {row.name}{detail}")
             if not inventory.rows:
                 print("  (none)")
             print(f"  {inventory.status}")

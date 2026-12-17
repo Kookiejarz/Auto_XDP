@@ -603,6 +603,7 @@ run_admin_config() {
         --install-dir "$INSTALL_DIR" \
         --handlers-dir "$HANDLERS_DIR" \
         --run-state-dir "$RUN_STATE_DIR" \
+        --iface "${IFACES:-${IFACE:-}}" \
         "$@"
 }
 

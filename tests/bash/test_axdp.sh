@@ -926,6 +926,8 @@ PY
     assert_eq "$output" "tui lan0 lan1" || return 1
     output=$(main tui) || return 1
     assert_eq "$output" "tui lan0 lan1" || return 1
+    output=$(main handler list --json) || return 1
+    assert_eq "$output" "handler lan0 lan1" || return 1
     output=$(main stats) || return 1
     assert_eq "$output" "stats lan0 lan1" || return 1
     output=$(main --rates) || return 1

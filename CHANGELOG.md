@@ -49,6 +49,9 @@ All notable changes to this project are documented in this file.
   markers are published before the programs.
 
 ### Fixed
+- `axdp handler list` and the dashboard verify SYN Cookie against the same
+  managed interfaces. Health and Handlers count each loaded module once
+  and report the SYN Cookie runtime switch separately.
 - The controller now verifies both SYN-cookie hooks and runtime settings
   before opening protected TCP ports. Checks are shared across endpoints.
   TC skips tuple lookups on ports that have never issued a challenge.

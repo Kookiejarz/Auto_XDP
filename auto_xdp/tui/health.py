@@ -65,17 +65,6 @@ def _metrics(win: Any, y: int, items: list[tuple[str, Any]], step: int) -> None:
         _add(win, y + (i // 2) * step, x, line)
 
 
-def _active_handlers(snap: Any) -> list[str]:
-    names: dict[str, str] = {}
-    for row in getattr(getattr(snap, "handlers", None), "rows", ()):
-        kind = row.kind.removeprefix("TC_")
-        if row.state != "loaded" or kind not in {"TCP", "UDP", "SLOT", "PROFILE", "ICMP"}:
-            continue
-        module = row.module
-        names[module.id if module else row.name] = module.name if module else row.name
-    return list(names.values())
-
-
 def _draw_counters(win: Any, snap: Any, scroll: int) -> int:
     """Draw active guard settings and counters. Return the first free row."""
     h, w = win.getmaxyx()
@@ -115,7 +104,8 @@ def _draw_cookie(win: Any, snap: Any, relay: RelayClient, scroll: int = 0, geoip
         note = ""
     top = 2 if not actual and h >= 24 else 1
     _status(win, top, "SYN Cookie   Runtime", _switch(actual), note, alert=conflict)
-    handlers = _active_handlers(snap)
+    inventory = getattr(snap, "handlers", None)
+    handlers = inventory.loaded_modules() if inventory is not None else []
     if handlers:
         _status(win, top + 1, "Handlers", f"{len(handlers)} LOADED", " · ".join(handlers))
     first_free = _draw_counters(win, snap, scroll) if actual else top + 2
