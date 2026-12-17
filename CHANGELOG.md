@@ -37,6 +37,14 @@ All notable changes to this project are documented in this file.
   markers are published before the programs.
 
 ### Fixed
+- The controller now verifies both SYN-cookie hooks and runtime settings
+  before opening protected TCP ports. Checks are shared across endpoints.
+  TC skips tuple lookups on ports that have never issued a challenge.
+- Built-in module settings and drafts reject misspelled fields, invalid
+  overrides and values outside the runtime map ranges. Zero ICMP rate
+  selects 100 packets per second on both backends.
+- Out-of-order timestamps on multiple CPUs no longer refill an empty ICMP
+  bucket. Large ICMP limits and SYN-cookie deadlines no longer wrap.
 - Port-wide SYN shedding ends at window rollover. During cooldown the
   guard challenges new connections instead of extending a blanket drop.
   CPUs share one atomic port count and lock only on window changes.

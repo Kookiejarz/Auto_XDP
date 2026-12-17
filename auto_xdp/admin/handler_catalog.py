@@ -124,7 +124,14 @@ class Field:
                 raise ValueError(f"{self.name}: maximum is {self.maximum}")
         elif self.type == "json":
             if isinstance(value, str):
-                value = json.loads(value)
+                def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                    result = {}
+                    for key, item in pairs:
+                        if key in result:
+                            raise ValueError(f"{self.name}: duplicate key {key!r}")
+                        result[key] = item
+                    return result
+                value = json.loads(value, object_pairs_hook=unique_keys)
             if not isinstance(value, dict):
                 raise ValueError(f"{self.name}: expected a JSON object")
         elif not isinstance(value, str):
@@ -166,14 +173,18 @@ class Context:
                    Path(getattr(args, "run_state_dir", "/run/auto_xdp")), str(getattr(args, "iface", "")))
 
 
+def _cookie_int(name: str, label: str, default: int) -> Field:
+    return Field(name, label, "int", default, *configuration.SYNCOOKIE_INTEGER_LIMITS[name])
+
+
 _COOKIE_FIELDS = (
     Field("default_mode", "Default mode", default="auto", choices=("off", "auto", "always")),
     Field("adaptive", "Adapt the auto challenge threshold", "bool", True),
-    Field("activation_percent", "Activation threshold (%)", "int", 90, 1, 99),
-    Field("auto_max_percent", "Auto maximum (%)", "int", 200, 100, 10000),
+    _cookie_int("activation_percent", "Activation threshold (%)", 90),
+    _cookie_int("auto_max_percent", "Auto maximum (%)", 200),
     Field("challenge_cooldown_seconds", "Challenge cooldown (seconds)", "number", 5, 0),
-    Field("invalid_ack_rate_pps", "Invalid ACK limit (pps)", "int", 1000, 1),
-    Field("port_rate_default", "Port SYN/s (0 = built-in)", "int", 0, 0),
+    _cookie_int("invalid_ack_rate_pps", "Invalid ACK limit (pps)", 1000),
+    _cookie_int("port_rate_default", "Port SYN/s (0 = built-in)", 0),
     *(Field(name, label, "json", {}) for name, label in (
         ("by_port", "Modes by port"), ("by_proc", "Modes by process"), ("by_service", "Modes by service"),
         ("port_rate_by_port", "Port SYN/s by port"), ("port_rate_by_proc", "Port SYN/s by process"),
@@ -441,8 +452,17 @@ def validate(module: Module, values: dict[str, Any]) -> dict[str, Any]:
     unknown = set(values) - {item.name for item in fields}
     if unknown:
         raise ValueError(f"Unknown handler parameters: {', '.join(sorted(unknown))}")
+    if module.kind == "syncookie":
+        # CLI text is decoded below. Keep typed integer inputs as strict as TOML.
+        for name in configuration.SYNCOOKIE_INTEGER_LIMITS:
+            if name in values and type(values[name]) not in (str, int):
+                raise ValueError(f"{name}: expected an integer")
+        if isinstance(values.get("default_mode"), str):
+            values = {**values, "default_mode": values["default_mode"].lower()}
     result = {item.name: item.parse(values.get(item.name, item.default)) for item in fields}
     kind = result.get("kind", module.kind)
+    if kind in {"syncookie", "icmp"}:
+        configuration.module_configs({"modules": {kind: result}})
     if kind in _KINDS:
         if kind == "slot":
             handlers.normalize_handler_protocol(result["target"])

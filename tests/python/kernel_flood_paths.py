@@ -6,7 +6,7 @@ verdict and every drop counter is exact, and only the number of event records
 is bounded.
 
 BPF_PROG_TEST_RUN executes on the calling CPU and both shortcuts keep per-CPU
-state, so the process pins itself to one CPU at a time. Assertions that depend
+state, so each calling thread pins itself to a CPU. Assertions that depend
 on elapsed time are derived from clock readings taken around each run, never
 from how long this script is assumed to take. Run only through
 tests/bash/test_integration.sh, with the fixture's veth detached so that no
@@ -15,12 +15,14 @@ live packet touches the state under test.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import os
 from pathlib import Path
 import re
 import socket
 import struct
+from threading import Barrier
 import time
 
 from auto_xdp.bpf.maps import BpfRuntimeConfigMap
@@ -515,6 +517,56 @@ def check_icmp(pin: Path, ifindex: int) -> None:
         assert delta["ICMP_DROP"] == 1 and sum(delta.values()) == 2, delta
         assert program.run(unreachable) == XDP_PASS, "ICMP error was rate limited"
         assert bucket.read() == state
+
+        # Another CPU can refill after this packet reads the clock but before
+        # it takes the lock. Seed that ordering without relying on a race.
+        for packet, tokens in ((echo, 0), (echo6, 2)):
+            future = monotonic_ns() + NS_PER_SEC
+            bucket.write(tokens, future)
+            verdict, state, _, latest = one_packet(program, bucket, packet, (tokens, future))
+            assert latest + CLOCK_SLACK_NS < future, "missed the simulated clock inversion"
+            assert verdict == (XDP_PASS if tokens else XDP_DROP)
+            assert state == (max(0, tokens - 1), future), state
+        print("older timestamps: no refill or clock reversal, existing tokens still usable")
+
+        # Both configured fields can span the full unsigned 64-bit range.
+        u64_max = (1 << 64) - 1
+        bucket.configure(u64_max, MS)
+        bucket.write(u64_max - 1, monotonic_ns() - 3 * MS)
+        verdict, state, _, _ = one_packet(program, bucket, echo, bucket.read())
+        assert verdict == XDP_PASS and state[0] == u64_max - 1, state
+        bucket.configure(1, u64_max)
+        bucket.write(0, monotonic_ns())
+        verdict, state, earliest, latest = one_packet(program, bucket, echo6, bucket.read())
+        until, seen = bucket.slots()[cpu]
+        assert verdict == XDP_DROP and seen == state[1]
+        assert earliest - CLOCK_SLACK_NS <= until - ICMP_DENY_RECHECK_NS <= latest + CLOCK_SLACK_NS
+        print("uint64 limits: refill saturates and the drop deadline stays capped")
+
+        # Run both families on separate CPUs against one shared budget. No
+        # token is due during this burst, regardless of the lock order.
+        if len(cpus) > 1:
+            bucket.configure(32, 10 * NS_PER_SEC)
+            stamp = monotonic_ns()
+            bucket.write(bucket.token_max, stamp)
+            start = Barrier(2, timeout=5)
+
+            def worker(index: int, packet: bytes) -> list[int]:
+                pin_to(index)
+                start.wait()
+                return [program.run(packet) for _ in range(64)]
+
+            before = counters.read(*accounting)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                v4 = pool.submit(worker, cpus[0], echo)
+                v6 = pool.submit(worker, cpus[1], echo6)
+                verdicts = v4.result() + v6.result()
+            assert monotonic_ns() - stamp + CLOCK_SLACK_NS < bucket.ns_per_token
+            assert verdicts.count(XDP_PASS) == bucket.token_max, verdicts
+            assert verdicts.count(XDP_DROP) == len(verdicts) - bucket.token_max, verdicts
+            assert counters.delta(before)["ICMP_DROP"] == verdicts.count(XDP_DROP)
+            assert bucket.read() == (0, stamp)
+            print("two CPUs concurrently: IPv4 and IPv6 shared one burst allowance")
     finally:
         bucket.close()
 

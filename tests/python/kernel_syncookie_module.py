@@ -31,6 +31,10 @@ def main() -> None:
         return values
     original, shared = ids(), shared_ids()
     assert modules.program_available(root)
+    os.environ["IFACES"] = " ".join(interfaces)
+    assert modules.syncookie_binding(root) == original
+    with mock.patch.dict(os.environ, IFACES=" ".join([*interfaces, "lo"])):
+        assert modules.syncookie_binding(root) is None
     # Configuration belongs on a regular filesystem. RHEL bpffs returns
     # EPERM, rather than ENOENT, when probing ordinary dotted filenames.
     context = Context(config=config, install_dir=xdp.parent,
@@ -84,6 +88,7 @@ def main() -> None:
     modules.remove_syncookie(root, interfaces)
     modules.verify_syncookie(root, interfaces, enabled=False)
     assert not modules.program_available(root)
+    assert modules.syncookie_binding(root) is None
     assert not live.exists()
     # Restore the enabled module before the fixture sends real TCP handshakes.
     modules.load_syncookie(root, xdp, tc, interfaces)

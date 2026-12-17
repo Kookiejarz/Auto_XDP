@@ -65,6 +65,41 @@ def generation(tmp_path, monkeypatch):
     return root, live, xdp, tc, state, events
 
 
+def test_admission_requires_matching_dispatch_and_every_ingress(generation, monkeypatch):
+    root, live, _, _, state, events = generation
+    monkeypatch.setattr(modules, "obj_get", lambda path: modules.os.open(path, modules.os.O_RDONLY))
+    monkeypatch.setattr(modules, "program_id", lambda fd: int(modules.os.read(fd, 64)))
+    monkeypatch.delenv("IFACES", raising=False)
+    monkeypatch.delenv("IFACE", raising=False)
+    assert modules.syncookie_binding(root) is None
+    monkeypatch.setenv("IFACE", "eth0")
+    assert modules.syncookie_binding(root) == (11, 12)
+    monkeypatch.setenv("IFACES", "eth0 eth1")
+    assert modules.syncookie_binding(root) == (11, 12)
+    for key in ("eth0", "eth1", "xdp"):
+        previous = state[key]
+        for wrong in (None, 99):
+            state[key] = wrong
+            assert modules.syncookie_binding(root) is None
+            assert modules.program_available(root) == (key != "xdp")
+        state[key] = previous
+    (live / "ingress").unlink()
+    assert modules.syncookie_binding(root) is None
+    assert not events
+
+
+def test_unreadable_tc_is_unavailable_for_admission(generation, monkeypatch):
+    root, _, _, _, _, events = generation
+    monkeypatch.setenv("IFACES", "eth0")
+    monkeypatch.setattr(modules, "obj_get", lambda path: modules.os.open(path, modules.os.O_RDONLY))
+    monkeypatch.setattr(modules, "program_id", lambda fd: int(modules.os.read(fd, 64)))
+    inspect = mock.Mock(side_effect=subprocess.TimeoutExpired("tc", 5))
+    monkeypatch.setattr(modules, "tc_program_id", inspect)
+    assert modules.syncookie_binding(root) is None
+    inspect.assert_called_once_with("eth0")
+    assert not events
+
+
 def test_replace_and_disable_verify_both_hooks_without_losing_shared_state(generation):
     root, live, xdp, tc, state, events = generation
     modules.load_syncookie(root, xdp, tc, ["eth0", "eth1"])

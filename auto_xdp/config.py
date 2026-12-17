@@ -413,27 +413,6 @@ def _coerce_positive_int(value: object, path: str, default: int) -> int:
     return parsed
 
 
-def _coerce_nonnegative_int(value: object, path: str, default: int) -> int:
-    try:
-        parsed = int(value)  # type: ignore[call-overload]
-    except (TypeError, ValueError):
-        log.warning("Invalid %s %r; using %s", path, value, default)
-        return default
-    if parsed < 0:
-        log.warning("Invalid %s %r; using %s", path, value, default)
-        return default
-    return parsed
-
-
-def _coerce_percent(value: object, path: str, default: int,
-                    minimum: int, maximum: int) -> int:
-    parsed = _coerce_nonnegative_int(value, path, default)
-    if parsed < minimum or parsed > maximum:
-        log.warning("Invalid %s %r; using %s", path, value, default)
-        return default
-    return parsed
-
-
 def _coerce_nonnegative_float(value: object, path: str, default: float) -> float:
     try:
         parsed = float(value)  # type: ignore[arg-type]  # runtime-coerce arbitrary TOML value
@@ -478,8 +457,78 @@ def _abuseipdb_sources(value: object, enabled: bool) -> list[str]:
     return list(value)
 
 
-def module_configs(cfg: dict) -> dict[str, Any]:
-    """Read the current module namespace without interpreting retired formats."""
+def _checked_int(value: Any, path: str, minimum: int, maximum: int) -> int:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{path} must be an integer from {minimum} to {maximum}")
+    return value
+
+
+def _checked_time(value: Any, path: str, *, per_second: bool = False) -> float:
+    """Validate the exact conversion used by the runtime maps, before packing."""
+    if type(value) not in (int, float) or not 0 <= value <= UINT64_MAX:
+        raise ValueError(f"{path} must be a finite nonnegative number in range")
+    if value:
+        ns = 1_000_000_000 / value if per_second else float(value) * 1_000_000_000
+        if not 1 <= ns <= UINT64_MAX:
+            raise ValueError(f"{path} must convert to 1..{UINT64_MAX} nanoseconds")
+    return float(value)
+
+
+def _cookie_mode(value: Any, path: str) -> str:
+    if not isinstance(value, str) or value.lower() not in SYNCOOKIE_MODES:
+        raise ValueError(f"{path} must be off, auto, or always")
+    return value.lower()
+
+
+def _cookie_overrides(values: Any, scope: str, path: str) -> dict:
+    if not isinstance(values, dict):
+        raise ValueError(f"{path} must be a table")
+    result: dict = {}
+    for key, value in values.items():
+        entry = f"{path}.{key}"
+        if scope in {"by_port", "port_rate_by_port"}:
+            if isinstance(key, str) and key.isascii() and key.isdecimal():
+                digits = key.lstrip("0")
+                if 1 <= len(digits) <= 5:
+                    key = int(digits)
+            if type(key) is not int or not 1 <= key <= 65535 or key in result:
+                raise ValueError(f"{entry} must be a unique port from 1 to 65535")
+        elif not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{entry} requires a non-empty name")
+        # An explicit zero disables the rate trigger. Never coerce bad values to zero.
+        result[key] = (_checked_int(value, entry, 0, UINT32_MAX) if scope.startswith("port_rate_")
+                       else _cookie_mode(value, entry))
+    return result
+
+
+def _builtin_options(name: str, values: dict, path: str) -> dict[str, Any]:
+    """Validate active settings and drafts identically, returning only supplied options."""
+    result: dict[str, Any] = {}
+    for key, value in values.items():
+        field = f"{path}.{key}"
+        if key == "enabled":
+            result["ICMP_REPLY_ENABLED" if name == "icmp" else "SYNCOOKIE_ENABLED"] = value
+        elif name == "icmp":
+            raise ValueError(f"Unknown module setting: {field}")
+        elif key == "adaptive":
+            if type(value) is not bool:
+                raise ValueError(f"{field} must be true or false")
+            result["SYNCOOKIE_ADAPTIVE"] = value
+        elif key == "default_mode":
+            result["SYNCOOKIE_DEFAULT_MODE"] = _cookie_mode(value, field)
+        elif key in SYNCOOKIE_INTEGER_LIMITS:
+            result[f"SYNCOOKIE_{key.upper()}"] = _checked_int(value, field, *SYNCOOKIE_INTEGER_LIMITS[key])
+        elif key == "challenge_cooldown_seconds":
+            result["SYNCOOKIE_CHALLENGE_COOLDOWN_SECONDS"] = _checked_time(value, field)
+        elif key in {"by_port", "by_proc", "by_service", "port_rate_by_port",
+                     "port_rate_by_proc", "port_rate_by_service"}:
+            result[f"_SYNCOOKIE_{key.upper()}"] = _cookie_overrides(value, key, field)
+        else:
+            raise ValueError(f"Unknown module setting: {field}")
+    return result
+
+
+def _parse_modules(cfg: dict) -> tuple[dict[str, Any], dict[str, Any]]:
     retired = sorted(set(cfg) & {"icmp", "syncookie", "handler_settings"})
     if retired:
         names = ", ".join(f"[{name}]" for name in retired)
@@ -487,6 +536,7 @@ def module_configs(cfg: dict) -> dict[str, Any]:
     modules = cfg.get("modules", {})
     if not isinstance(modules, dict):
         raise ValueError("modules must be a table")
+    settings: dict[str, Any] = {}
     for name, values in modules.items():
         if not isinstance(values, dict):
             raise ValueError(f"modules.{name} must be a table")
@@ -497,12 +547,23 @@ def module_configs(cfg: dict) -> dict[str, Any]:
             raise ValueError(f"modules.{name}.draft must be a table")
         if "enabled" in draft and type(draft["enabled"]) is not bool:
             raise ValueError(f"modules.{name}.draft.enabled must be true or false")
-    return modules
+        if name in {"icmp", "syncookie"}:
+            active = {key: value for key, value in values.items() if key != "draft"}
+            settings.update(_builtin_options(name, active, f"modules.{name}"))
+            if draft:
+                _builtin_options(name, draft, f"modules.{name}.draft")
+    return modules, settings
+
+
+def module_configs(cfg: dict) -> dict[str, Any]:
+    """Read validated module tables without applying drafts or changing TOML keys."""
+    return _parse_modules(cfg)[0]
 
 
 def _normalize_config(cfg: dict) -> dict[str, Any]:
-    modules = module_configs(cfg)
+    _, module_settings = _parse_modules(cfg)
     settings = copy.deepcopy(_DEFAULT_SETTINGS)
+    settings.update(module_settings)
 
     settings["TRUSTED_SRC_IPS"].clear()
     settings["ACL_RULES"].clear()
@@ -518,12 +579,6 @@ def _normalize_config(cfg: dict) -> dict[str, Any]:
     settings["_UDP_AGG_BYTES_BY_SERVICE"].clear()
     settings["_RATE_MAP_ENTRIES_BY_PROC"].clear()
     settings["_RATE_MAP_ENTRIES_BY_SERVICE"].clear()
-    settings["_SYNCOOKIE_BY_PROC"].clear()
-    settings["_SYNCOOKIE_BY_SERVICE"].clear()
-    settings["_SYNCOOKIE_BY_PORT"].clear()
-    settings["_SYNCOOKIE_PORT_RATE_BY_PROC"].clear()
-    settings["_SYNCOOKIE_PORT_RATE_BY_SERVICE"].clear()
-    settings["_SYNCOOKIE_PORT_RATE_BY_PORT"].clear()
     settings["DISCOVERY_EXCLUDE_BIND_CIDRS"].clear()
     settings["DISCOVERY_EXCLUDE_PORTS"].clear()
     settings["ZONES"] = {}
@@ -599,92 +654,6 @@ def _normalize_config(cfg: dict) -> dict[str, Any]:
         raise ValueError(
             "rate-limit inner map capacities are fixed by the compiled XDP map ABI"
         )
-
-    syncookie = modules.get("syncookie", {})
-    if not isinstance(syncookie, dict):
-        raise ValueError("modules.syncookie must be a table")
-    settings["SYNCOOKIE_ENABLED"] = bool(syncookie.get("enabled", False))
-    adaptive = syncookie.get("adaptive", True)
-    if not isinstance(adaptive, bool):
-        raise ValueError("modules.syncookie.adaptive must be a boolean")
-    settings["SYNCOOKIE_ADAPTIVE"] = adaptive
-    settings["SYNCOOKIE_DEFAULT_MODE"] = str(syncookie.get("default_mode", "auto")).lower()
-    if settings["SYNCOOKIE_DEFAULT_MODE"] not in settings["SYNCOOKIE_MODES"]:
-        raise ValueError("modules.syncookie.default_mode must be off, auto, or always")
-    settings["SYNCOOKIE_ACTIVATION_PERCENT"] = _coerce_percent(
-        syncookie.get("activation_percent", 90),
-        "modules.syncookie.activation_percent", 90, 1, 99,
-    )
-    settings["SYNCOOKIE_AUTO_MAX_PERCENT"] = _coerce_percent(
-        syncookie.get("auto_max_percent", 200),
-        "modules.syncookie.auto_max_percent", 200, 100, 10000,
-    )
-    if settings["SYNCOOKIE_AUTO_MAX_PERCENT"] <= settings["SYNCOOKIE_ACTIVATION_PERCENT"]:
-        raise ValueError("modules.syncookie.auto_max_percent must exceed activation_percent")
-    settings["SYNCOOKIE_CHALLENGE_COOLDOWN_SECONDS"] = _coerce_nonnegative_float(
-        syncookie.get("challenge_cooldown_seconds", 5),
-        "modules.syncookie.challenge_cooldown_seconds", 5.0,
-    )
-    settings["SYNCOOKIE_INVALID_ACK_RATE_PPS"] = _coerce_positive_int(
-        syncookie.get("invalid_ack_rate_pps", 1000),
-        "modules.syncookie.invalid_ack_rate_pps", 1000,
-    )
-    settings["SYNCOOKIE_PORT_RATE_DEFAULT"] = _coerce_nonnegative_int(
-        syncookie.get("port_rate_default", 0),
-        "modules.syncookie.port_rate_default", 0,
-    )
-    for scope, target in (
-        ("port_rate_by_proc", settings["_SYNCOOKIE_PORT_RATE_BY_PROC"]),
-        ("port_rate_by_service", settings["_SYNCOOKIE_PORT_RATE_BY_SERVICE"]),
-    ):
-        values = syncookie.get(scope, {})
-        if not isinstance(values, dict):
-            raise ValueError(f"modules.syncookie.{scope} must be a table")
-        for name, value in values.items():
-            target[str(name)] = _coerce_nonnegative_int(
-                value, f"modules.syncookie.{scope}.{name}", 0
-            )
-    port_rates = syncookie.get("port_rate_by_port", {})
-    if not isinstance(port_rates, dict):
-        raise ValueError("modules.syncookie.port_rate_by_port must be a table")
-    for raw_port, value in port_rates.items():
-        try:
-            port = int(raw_port)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "modules.syncookie.port_rate_by_port keys must be ports"
-            ) from exc
-        if not 1 <= port <= 65535:
-            raise ValueError("modules.syncookie.port_rate_by_port keys must be ports")
-        settings["_SYNCOOKIE_PORT_RATE_BY_PORT"][port] = _coerce_nonnegative_int(
-            value, f"modules.syncookie.port_rate_by_port.{port}", 0
-        )
-    for scope, mode_target in (
-        ("by_proc", settings["_SYNCOOKIE_BY_PROC"]),
-        ("by_service", settings["_SYNCOOKIE_BY_SERVICE"]),
-    ):
-        values = syncookie.get(scope, {})
-        if not isinstance(values, dict):
-            raise ValueError(f"modules.syncookie.{scope} must be a table")
-        for name, raw_mode in values.items():
-            mode = str(raw_mode).lower()
-            if mode not in settings["SYNCOOKIE_MODES"]:
-                raise ValueError(f"modules.syncookie.{scope}.{name} has invalid mode")
-            mode_target[str(name)] = mode
-    by_port = syncookie.get("by_port", {})
-    if not isinstance(by_port, dict):
-        raise ValueError("modules.syncookie.by_port must be a table")
-    for raw_port, raw_mode in by_port.items():
-        try:
-            port = int(raw_port)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "modules.syncookie.by_port entries require port and valid mode"
-            ) from exc
-        mode = str(raw_mode).lower()
-        if not 1 <= port <= 65535 or mode not in settings["SYNCOOKIE_MODES"]:
-            raise ValueError("modules.syncookie.by_port entries require port and valid mode")
-        settings["_SYNCOOKIE_BY_PORT"][port] = mode
 
     firewall = cfg.get("firewall", {})
     if not isinstance(firewall, dict):
@@ -857,16 +826,21 @@ def _normalize_config(cfg: dict) -> dict[str, Any]:
     settings["NFT_TABLE"] = str(nftables.get("table", settings["_NFT_TABLE"]))
 
     xdp_runtime = xdp.get("runtime", {})
-    settings["XDP_ICMP_BURST_PACKETS"] = _coerce_positive_int(
-        xdp_runtime.get("icmp_burst_packets", 100),
-        "xdp.runtime.icmp_burst_packets",
-        100,
+    if not isinstance(xdp_runtime, dict):
+        raise ValueError("xdp.runtime must be a table")
+    settings["XDP_ICMP_BURST_PACKETS"] = _checked_int(
+        xdp_runtime.get("icmp_burst_packets", settings["XDP_ICMP_BURST_PACKETS"]),
+        "xdp.runtime.icmp_burst_packets", 1, UINT64_MAX,
     )
-    settings["XDP_ICMP_RATE_PPS"] = _coerce_nonnegative_float(
-        xdp_runtime.get("icmp_rate_pps", 100.0),
-        "xdp.runtime.icmp_rate_pps",
-        100.0,
+    icmp_rate = _checked_time(
+        xdp_runtime.get("icmp_rate_pps", settings["XDP_ICMP_RATE_PPS"]),
+        "xdp.runtime.icmp_rate_pps", per_second=True,
     )
+    if icmp_rate == 0:
+        # Zero in the XDP interval field selects the kernel default. Give nft the same rate.
+        log.warning("xdp.runtime.icmp_rate_pps = 0 uses the default %g pps", settings["XDP_ICMP_RATE_PPS"])
+    else:
+        settings["XDP_ICMP_RATE_PPS"] = icmp_rate
     settings["XDP_UDP_GLOBAL_WINDOW_SECONDS"] = _coerce_nonnegative_float(
         xdp_runtime.get("udp_global_window_seconds", 1.0),
         "xdp.runtime.udp_global_window_seconds",
@@ -903,13 +877,6 @@ def _normalize_config(cfg: dict) -> dict[str, Any]:
         0.0,
     )
     settings["XDP_UDP_GLOBAL_BYTE_RATE"] = int(_udp_global_byte_rate_mbps * 1_000_000 / 8)
-
-    icmp = modules.get("icmp", {})
-    if not isinstance(icmp, dict) or type(icmp.get("enabled", False)) is not bool:
-        raise ValueError("modules.icmp.enabled must be true or false")
-    settings["ICMP_REPLY_ENABLED"] = icmp.get("enabled", False)
-    if settings["ICMP_REPLY_ENABLED"] and settings["PREFERRED_BACKEND"] == BACKEND_NFTABLES:
-        raise ValueError("ICMP reply protection requires the XDP backend")
 
     _slots = cfg.get("slots", {})
     _slot_default = str(_slots.get("default_action", "drop")).lower()
@@ -963,3 +930,12 @@ _DEFAULT_SETTINGS = copy.deepcopy({name: globals()[name] for name in _SETTING_NA
 # Keep ABI constants outside the mutable settings snapshot. Position encodes
 # log2(number of 256-slot pages) in the XDP runtime flags.
 TCP_CACHE_SIZES = (256, 512, 1024, 2048, 4096)
+
+UINT32_MAX = (1 << 32) - 1
+UINT64_MAX = (1 << 64) - 1
+SYNCOOKIE_INTEGER_LIMITS = {
+    "activation_percent": (1, 99),
+    "auto_max_percent": (100, 10000),
+    "invalid_ack_rate_pps": (1, UINT32_MAX),
+    "port_rate_default": (0, UINT32_MAX),
+}

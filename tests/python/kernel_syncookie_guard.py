@@ -7,24 +7,29 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+import ctypes
 import os
 from pathlib import Path
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
+from unittest import mock
 
+from auto_xdp.backends.xdp import XdpBackend
 from auto_xdp.bpf.maps import (
     BpfPortPolicyMap, BpfRuntimeConfigMap, BpfSyncookieRuntimeMap, XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE,
 )
-from auto_xdp.bpf.syscall import map_value_size
+from auto_xdp.bpf.syscall import bpf, map_value_size, obj_get
 from auto_xdp.config import parse_toml_config
 from auto_xdp.discovery.listener_check import listening_sockets
+from auto_xdp.state import DesiredState, EndpointPolicy
 from kernel_conntrack import update
-from kernel_flood_paths import Counters, Map, Program, XDP_DROP, XDP_PASS, header_constants, pin_to
-from kernel_packet_lengths import ethernet, ipv4, tcp
-from kernel_packet_telemetry import run_packet, tcp_frame
+from kernel_flood_paths import BPF_PROG_TEST_RUN, Counters, Map, Program, XDP_DROP, XDP_PASS, header_constants, pin_to
+from kernel_packet_lengths import ethernet, ipv4, ipv6, tcp
+from kernel_packet_telemetry import run_packet, tcp_frame, tcp6_frame
 
 XDP_TX = 3
 AUTO, ALWAYS = 1, 2
@@ -217,6 +222,70 @@ def check_adaptive(pin: Path, program: Program, rate: Map, state: Map, feedback:
     print("Warm-up and poor handoff success advanced challenges without raising the hard limit")
 
 
+def check_pending_handoff(pin: Path, program: Program, counters: Counters, feedback: Map) -> None:
+    # No listener in this fixture. A valid ACK must reach listener lookup,
+    # including a data-bearing ACK after the policy has changed.
+    fd = obj_get(str(pin / "modules/syncookie/ingress"))
+
+    def ingress(packet: bytes) -> None:
+        data = ctypes.create_string_buffer(packet)
+        attr = ctypes.create_string_buffer(128)
+        struct.pack_into("=IIIIQQII", attr, 0, fd, 0, len(packet), 0, ctypes.addressof(data), 0, 1, 0)
+        bpf(BPF_PROG_TEST_RUN, attr)
+        assert struct.unpack_from("=I", attr, 4)[0] == 0  # TC_ACT_OK
+
+    try:
+        for family, port, frame, offset in ((4, 7750, tcp_frame, 34), (6, 7751, tcp6_frame, 54)):
+            configure(pin, port, ALWAYS, 0)
+            before = counters.read("SYN_COOKIE_HANDOFF_ATTEMPT", "SYN_COOKIE_HANDOFF_NO_LISTENER")
+            assert FEEDBACK.unpack(feedback.read(port))[0] == 0
+            ingress(frame(port, 0x10))
+            assert not any(counters.delta(before).values())
+            verdict, reply = run_packet(pin, program.ifindex, frame(port, 0x02))
+            assert verdict == XDP_TX and FEEDBACK.unpack(feedback.read(port))[0] == 1
+            ack = (struct.unpack_from("!I", reply, offset + 4)[0] + 1) & 0xffffffff
+            configure(pin, port, 0, 0)
+            for flags, payload in ((0x10, b""), (0x18, b"first data")):
+                packet = frame(port, flags, payload, sequence=12346, acknowledgement=ack)
+                ingress(packet)
+                segment = packet[offset:]
+                extended = (ipv4(6, segment, options=b"\x01" * 4) if family == 4
+                            else ipv6(0, b"\x06" + bytes(7) + segment))
+                ingress(ethernet(extended, family, vlan=True))
+            assert counters.delta(before) == {
+                "SYN_COOKIE_HANDOFF_ATTEMPT": 4, "SYN_COOKIE_HANDOFF_NO_LISTENER": 4,
+            }
+    finally:
+        os.close(fd)
+    print("TC checked pending IPv4/IPv6 ACKs after policy change, including data, VLAN and extended headers")
+
+
+def check_admission(pin: Path, iface: str) -> None:
+    config = parse_toml_config({"xdp": {"bpf_pin_dir": str(pin)},
+                                "modules": {"syncookie": {"enabled": True}}})
+    protected = ("tcp", "*", 7760, "public")
+    ordinary = ("tcp", "*", 7761, "public")
+    udp = ("udp", "*", 7760, "public")
+    allow = EndpointPolicy(True, "test")
+    desired = DesiredState(config=config, endpoint_policies={
+        protected: EndpointPolicy(True, "test", syncookie_mode="auto", syncookie_rate=1000),
+        ordinary: allow, udp: allow,
+    })
+    with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, RUN_STATE_DIR=state, IFACES=iface):
+        with XdpBackend(config) as backend:
+            assert backend.reconcile(desired, False).successful
+            # The fixture deliberately has no TC module on its loopback.
+            with mock.patch.dict(os.environ, IFACES=f"{iface} lo"):
+                held = backend.reconcile(desired, False)
+            assert held.applied.endpoint_admission == {
+                protected: "closed", ordinary: "admitted", udp: "admitted",
+            }
+            assert not backend.syncookie_runtime_map.get()[0]
+            assert backend.reconcile(desired, False).successful
+            assert backend.syncookie_runtime_map.get()[0]
+    print("Live XDP/TC readback closed and restored only the protected TCP port")
+
+
 def check(pin: Path, iface: str) -> None:
     with ExitStack() as stack:
         program = Program(pin, socket.if_nametoindex(iface))
@@ -238,6 +307,15 @@ def check(pin: Path, iface: str) -> None:
         feedback = Map(pin / "sync_feedback", FEEDBACK.size)
         stack.callback(os.close, feedback.fd)
         check_adaptive(pin, program, rate, state, feedback)
+        check_pending_handoff(pin, program, counters, feedback)
+        # Even an ABI-sized cooldown must not wrap its deadline or ACK grace.
+        assert runtime.set(True, 90, 200, 1000, (1 << 64) - 1)
+        port = 7752
+        configure(pin, port, AUTO, 2)
+        assert program.run(tcp_frame(port, 0x02)) == XDP_TX
+        assert STATE.unpack(state.read(port))[2] == (1 << 64) - 1
+        assert program.run(tcp_frame(port, 0x10, acknowledgement=1234)) == XDP_DROP
+    check_admission(pin, iface)
 
 
 if __name__ == "__main__":

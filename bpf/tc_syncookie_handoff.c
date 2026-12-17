@@ -94,10 +94,19 @@ extern int bpf_sk_assign_tcp_reqsk(struct __sk_buff *skb, struct sock *sk,
                                    struct bpf_tcp_req_attrs *attrs,
                                    int attrs__sz) __ksym;
 
-static __always_inline void record_handoff(__be16 dport)
+/* XDP increments sent before returning XDP_TX. No ACK for a challenge on
+ * this port can arrive before then. The counter stays monotonic for the
+ * lifetime of both handoff maps, including across module replacements.
+ * Never infer absence from current mode, cooldown or completed handoffs.
+ * Keep the full lookup on the fall-through path for busy protected ports. */
+static __always_inline struct syncookie_feedback *port_feedback(__be16 dport)
 {
     __u32 port = bpf_ntohs(dport);
-    struct syncookie_feedback *feedback = bpf_map_lookup_elem(&sync_feedback, &port);
+    return bpf_map_lookup_elem(&sync_feedback, &port);
+}
+
+static __always_inline void record_handoff(struct syncookie_feedback *feedback)
+{
     if (feedback)
         __sync_fetch_and_add(&feedback->handoffs, 1);
     count(CNT_SYN_COOKIE_HANDOFF_SUCCESS);
@@ -107,6 +116,9 @@ static __always_inline int handoff_v4(struct __sk_buff *skb,
                                       struct iphdr *ip, struct tcphdr *tcp,
                                       void *data_end)
 {
+    struct syncookie_feedback *feedback = port_feedback(tcp->dest);
+    if (__builtin_expect(feedback && !feedback->sent, 0))
+        return TC_ACT_OK;
     struct ct_key_v4 key = {
         .sport = tcp->source, .dport = tcp->dest,
         .saddr = ip->saddr, .daddr = ip->daddr,
@@ -140,7 +152,7 @@ static __always_inline int handoff_v4(struct __sk_buff *skb,
         skb, (struct sock *)tcp_sk, attrs, sizeof(*attrs));
     bpf_sk_release(skc);
     if (!ret) {
-        record_handoff(key.dport);
+        record_handoff(feedback);
         bpf_map_delete_elem(&sync_handoff4, &key);
     } else {
         count(CNT_SYN_COOKIE_HANDOFF_ERROR);
@@ -152,6 +164,9 @@ static __always_inline int handoff_v6(struct __sk_buff *skb,
                                       struct ipv6hdr *ip, struct tcphdr *tcp,
                                       void *data_end)
 {
+    struct syncookie_feedback *feedback = port_feedback(tcp->dest);
+    if (__builtin_expect(feedback && !feedback->sent, 0))
+        return TC_ACT_OK;
     struct ct_key_v6 key = {
         .sport = tcp->source, .dport = tcp->dest,
     };
@@ -186,7 +201,7 @@ static __always_inline int handoff_v6(struct __sk_buff *skb,
         skb, (struct sock *)tcp_sk, attrs, sizeof(*attrs));
     bpf_sk_release(skc);
     if (!ret) {
-        record_handoff(key.dport);
+        record_handoff(feedback);
         bpf_map_delete_elem(&sync_handoff6, &key);
     } else {
         count(CNT_SYN_COOKIE_HANDOFF_ERROR);
@@ -204,6 +219,10 @@ int tc_syncookie_handoff(struct __sk_buff *skb)
         return TC_ACT_OK;
     __be16 proto = eth->h_proto;
     void *l3 = (void *)(eth + 1);
+    /* Untagged TCP normally has fixed offsets. Keep VLAN and variable-size
+     * header parsing available without walking them on the common path. */
+    if (proto == bpf_htons(ETH_P_IP) || proto == bpf_htons(ETH_P_IPV6))
+        goto parse;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         if (proto != bpf_htons(ETH_P_8021Q) &&
@@ -215,13 +234,19 @@ int tc_syncookie_handoff(struct __sk_buff *skb)
         proto = vlan->h_vlan_encapsulated_proto;
         l3 = (void *)(vlan + 1);
     }
+parse:
     if (proto == bpf_htons(ETH_P_IP)) {
         struct iphdr *ip = l3;
-        if ((void *)(ip + 1) > data_end || ip->ihl < 5)
+        if ((void *)(ip + 1) > data_end || ip->protocol != IPPROTO_TCP)
             return TC_ACT_OK;
-        struct tcphdr *tcp = (void *)ip + ip->ihl * 4;
-        if ((void *)(tcp + 1) > data_end || ip->protocol != IPPROTO_TCP ||
-            !tcp->ack || tcp->syn || tcp->rst || tcp->fin)
+        struct tcphdr *tcp = (void *)(ip + 1);
+        if (ip->ihl != 5) {
+            if (ip->ihl < 5)
+                return TC_ACT_OK;
+            tcp = (void *)ip + ip->ihl * 4;
+        }
+        if ((void *)(tcp + 1) > data_end || !tcp->ack || tcp->syn ||
+            tcp->rst || tcp->fin)
             return TC_ACT_OK;
         return handoff_v4(skb, ip, tcp, data_end);
     }
@@ -230,8 +255,8 @@ int tc_syncookie_handoff(struct __sk_buff *skb)
         if ((void *)(ip + 1) > data_end)
             return TC_ACT_OK;
         void *tcp_data = (void *)(ip + 1);
-        __u8 nexthdr = skip_ipv6_exthdr(&tcp_data, data_end, ip->nexthdr);
-        if (nexthdr != IPPROTO_TCP)
+        if (ip->nexthdr != IPPROTO_TCP &&
+            skip_ipv6_exthdr(&tcp_data, data_end, ip->nexthdr) != IPPROTO_TCP)
             return TC_ACT_OK;
         struct tcphdr *tcp = tcp_data;
         if ((void *)(tcp + 1) > data_end || !tcp->ack || tcp->syn ||

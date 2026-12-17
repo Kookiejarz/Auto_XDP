@@ -52,9 +52,10 @@ def tcp_frame(port: int, flags: int, payload: bytes = b"", *,
     return frame(6, segment, tos=tos, ttl=ttl)
 
 
-def tcp6_frame(port: int, flags: int, *, traffic_class: int = 0, flow_label: int = 0,
-               hop_limit: int = 64, sequence: int = 12345) -> bytes:
-    segment = struct.pack("!HHIIHHHH", SPORT, port, sequence, 0, (5 << 12) | flags, 65535, 0, 0)
+def tcp6_frame(port: int, flags: int, payload: bytes = b"", *, traffic_class: int = 0, flow_label: int = 0,
+               hop_limit: int = 64, sequence: int = 12345, acknowledgement: int = 0) -> bytes:
+    segment = struct.pack("!HHIIHHHH", SPORT, port, sequence, acknowledgement,
+                          (5 << 12) | flags, 65535, 0, 0) + payload
     pseudo = SOURCE6 + DESTINATION6 + struct.pack("!I3xB", len(segment), 6)
     segment = segment[:16] + struct.pack("!H", checksum(pseudo + segment)) + segment[18:]
     first = (6 << 28) | (traffic_class << 20) | flow_label

@@ -479,31 +479,53 @@ def verify_syncookie(root: Path, interfaces: list[str], *, enabled: bool = True)
     if active != program_id:
         raise RuntimeError("SYN Cookie dispatch entry does not match the loaded program")
     tc_id = handlers.pinned_program_id(program_pin(root, "ingress"))
+    _verify_ingress(interfaces, tc_id)
+    return program_id
+
+
+def _verify_ingress(interfaces: list[str], tc_id: int) -> None:
     if not interfaces:
         raise RuntimeError("Cannot verify SYN Cookie TC ingress: no configured interfaces")
     for iface in interfaces:
         if tc_program_id(iface) != tc_id:
             raise RuntimeError(f"SYN Cookie TC ingress is not attached on {iface}")
-    return program_id
+
+
+def _pin_id(pin: Path) -> int:
+    fd = obj_get(str(pin))
+    try:
+        return program_id(fd)
+    finally:
+        os.close(fd)
+
+
+def _dispatch_id(root: Path) -> int | None:
+    active = handlers.program_array_binding(root / "syncookie_prog_array", 0).read()
+    if active is None or active != _pin_id(program_pin(root)):
+        return None
+    return active
 
 
 def program_available(root: Path) -> bool:
-    pin = program_pin(root)
-    if not pin.exists():
-        return False
+    """Status needs to distinguish partial deployment from no XDP dispatch."""
     try:
-        active = handlers.program_array_binding(root / "syncookie_prog_array", 0).read()
-        if active is None:
-            return False
-        # Reconciliation checks this for every protected endpoint. Use kernel
-        # readback directly rather than starting bpftool for every endpoint.
-        fd = obj_get(str(pin))
-        try:
-            return active == program_id(fd)
-        finally:
-            os.close(fd)
+        return _dispatch_id(root) is not None
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return False
+
+
+def syncookie_binding(root: Path) -> tuple[int, int] | None:
+    """Identify the complete hook pair for one policy reconciliation phase."""
+    try:
+        xdp_id = _dispatch_id(root)
+        if xdp_id is None:
+            return None
+        tc_id = _pin_id(program_pin(root, "ingress"))
+        interfaces = (os.environ.get("IFACES") or os.environ.get("IFACE", "")).split()
+        _verify_ingress(interfaces, tc_id)
+        return xdp_id, tc_id
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def retain_syncookie(root: Path, candidate: Path) -> None:

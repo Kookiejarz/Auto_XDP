@@ -3320,6 +3320,7 @@ PY
     cat > "$tmpdir/python/auto_xdp/backends/xdp.py" <<'PY'
 class XdpBackend:
     syncookie_program_expected = False
+    last_apply_result = None
 
     def __init__(self):
         self.last_apply_failures = 0
@@ -3352,6 +3353,16 @@ PY
         [[ $argument == 1 ]] && expected=True
         assert_eq "$(cat "$tmpdir/expected")" "$expected" || return 1
     done
+    cat >> "$tmpdir/python/auto_xdp/syncer.py" <<'PY'
+    from types import SimpleNamespace
+    backend.last_apply_result = SimpleNamespace(unconfirmed={"sync_run_cfg": "readback failed"})
+PY
+    local output
+    if output=$(preseed_xdp_candidate_policy "$tmpdir/candidate" 1 2>&1); then
+        printf 'accepted candidate with unconfirmed cookie runtime settings\n'
+        return 1
+    fi
+    assert_contains "$output" "candidate SYN-cookie runtime configuration could not be confirmed"
 )
 
 test_syncookie_load_failure_closes_preseeded_endpoints() (
@@ -4410,6 +4421,23 @@ test_nftables_cutover_records_the_installers_choice() (
     finalize_nftables_cutover || return 1
     assert_file_contains "$RUNTIME_STATE" '"fallback_reason": "XDP unavailable"' || return 1
     assert_eq "$(_commitment)" nftables
+)
+
+test_initial_sync_passes_managed_interfaces_to_controller() (
+    source "$REPO_ROOT/setup_xdp.sh"
+    use_test_install_paths
+    local tmpdir output
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' EXIT
+    as_root() { "$@"; }
+    info() { :; }
+    ACTIVE_BACKEND=xdp
+    IFACES=(eth0 eth1)
+    PYTHON3_BIN=/bin/bash
+    SYNC_SCRIPT="$tmpdir/sync.sh"
+    printf '%s\n' 'printf "%s" "$IFACES"' > "$SYNC_SCRIPT"
+    output=$(run_initial_sync) || return 1
+    assert_eq "$output" "eth0 eth1"
 )
 
 test_initial_sync_failure_is_not_suppressed() (
@@ -7662,13 +7690,17 @@ test_runtime_sync_uses_the_selected_toml_for_once_and_watch() (
     mkdir -p "$RUN_STATE_DIR"
     printf 'xdp\n' > "$RUN_STATE_DIR/backend"
     TOML_CONFIG="$tmpdir/custom policy.toml"
+    unset IFACES
+    IFACES="eth0 eth1"
     PYTHON3_BIN="/bin/bash"
     SYNC_SCRIPT="$tmpdir/arguments.sh"
     cat > "$SYNC_SCRIPT" <<'SCRIPT'
+printf 'interfaces=%s\n' "$IFACES"
 printf '<%s>\n' "$@"
 SCRIPT
     for mode in once watch; do
         output=$(run_sync_script "$mode" --dry-run) || return 1
+        assert_contains "$output" "interfaces=eth0 eth1" || return 1
         assert_contains "$output" "<--config>" || return 1
         assert_contains "$output" "<$TOML_CONFIG>" || return 1
         assert_contains "$output" "<--backend>" || return 1

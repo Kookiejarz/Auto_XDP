@@ -17,12 +17,6 @@
 
 /* --- Protocol dispatch functions --- */
 
-static __always_inline bool icmp_reply_required(void)
-{
-    struct xdp_runtime_cfg *cfg = runtime_cfg();
-    return cfg && (cfg->cfg_flags & XDP_CFG_FLAG_ICMP_REPLY);
-}
-
 /* A private or reserved source is refused only after the conntrack reply
  * check: a reply to a connection this host opened itself (a VPC resolver, a
  * metadata service, a private NTP server) is not an unsolicited packet from a
@@ -323,9 +317,8 @@ static __always_inline int check_udp_ipv6(
  *    refill, a reset bucket, or a slot left over from another bucket all
  *    change the stamp and send the packet back to the lock.
  *  - An empty bucket gains its next token at last_refill_ns + ns_per_token, so
- *    before that time the locked path computes zero new tokens and drops. This
- *    CPU's clock is not behind the stamp either: it was already at or past it
- *    when it found the bucket empty.
+ *    before that time the locked path adds no tokens and drops, even if the
+ *    packet was timestamped before another CPU's refill.
  *  - ns_per_token is the one input not re-read here. A lower value (a higher
  *    configured rate) would let the locked path pass earlier, so the deadline
  *    is capped ICMP_DENY_RECHECK_NS ahead: a new rate applies within 100 ms.
@@ -357,15 +350,16 @@ static __always_inline int icmp_rate_limit(__u64 now)
         // First ICMP packet ever: start with a full bucket.
         tb->tokens = token_max;
         tb->last_refill_ns = now;
-    } else {
-        // Add whole tokens for elapsed time; advance the refill clock by the
-        // consumed intervals only (prevents credit accumulation across idle gaps).
+    } else if (now > tb->last_refill_ns) {
+        // The timestamp precedes the lock. A newer packet may have refilled
+        // first, so only subtract when time advanced. Keep partial intervals.
         __u64 elapsed = now - tb->last_refill_ns;
         __u64 new_tokens = elapsed / ns_per_token;
         if (new_tokens > 0) {
-            tb->tokens += new_tokens;
-            if (tb->tokens > token_max)
+            if (new_tokens >= token_max || tb->tokens >= token_max - new_tokens)
                 tb->tokens = token_max;
+            else
+                tb->tokens += new_tokens;
             tb->last_refill_ns += new_tokens * ns_per_token;
         }
     }
@@ -382,7 +376,7 @@ static __always_inline int icmp_rate_limit(__u64 now)
 
     if (ret == XDP_DROP && deny) {
         __u64 until_ns = refill_ns + ns_per_token;
-        if (until_ns > now + ICMP_DENY_RECHECK_NS)
+        if (until_ns < refill_ns || until_ns > now + ICMP_DENY_RECHECK_NS)
             until_ns = now + ICMP_DENY_RECHECK_NS;
         deny->until_ns = until_ns;
         deny->refill_ns = refill_ns;
@@ -489,7 +483,7 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
                 return drop_unclassified(ctx, CNT_PACKET_TRUNCATED);
             }
             __u8 icmp_type = icmp->type;
-            if (icmp_type == ICMP_ECHOREPLY && icmp_reply_required()) {
+            if (icmp_type == ICMP_ECHOREPLY && (cfg_flags & XDP_CFG_FLAG_ICMP_REPLY)) {
                 __u32 src[4] = { ip->saddr }, dst[4] = { ip->daddr };
                 return dispatch_to_slot(ctx, CT_FAMILY_IPV4, IPPROTO_ICMP,
                                         l3_off, inner_off, src, dst);
@@ -632,7 +626,7 @@ static __always_inline int _xdp_fw(struct xdp_md *ctx) {
                 count(CNT_IPV6_OTHER);
                 return drop_unclassified(ctx, CNT_PACKET_TRUNCATED);
             }
-            if (icmp6->icmp6_type == ICMPV6_ECHO_REPLY && icmp_reply_required()) {
+            if (icmp6->icmp6_type == ICMPV6_ECHO_REPLY && (cfg_flags & XDP_CFG_FLAG_ICMP_REPLY)) {
                 __u32 src[4], dst[4];
                 __builtin_memcpy(src, &ipv6->saddr, sizeof(src));
                 __builtin_memcpy(dst, &ipv6->daddr, sizeof(dst));

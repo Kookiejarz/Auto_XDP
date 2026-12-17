@@ -1164,6 +1164,12 @@ with XdpBackend() as backend:
             file=sys.stderr,
         )
         raise SystemExit(1)
+    # A live sync can retry isolated cookie failures while other ports serve.
+    # A staged generation must be ready before it replaces the current one.
+    if backend.syncookie_program_expected:
+        result = backend.last_apply_result
+        if result and "sync_run_cfg" in result.unconfirmed:
+            raise SystemExit("candidate SYN-cookie runtime configuration could not be confirmed")
     # A candidate's maps are new. Only the daemon downloads the blocklist, so
     # what the running generation enforces is copied; with nothing to copy
     # (a cold start) the map stays empty until the daemon's first refresh.

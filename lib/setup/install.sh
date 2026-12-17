@@ -664,6 +664,7 @@ run_initial_sync() {
     fi
     as_root env \
         "PYTHONPATH=${PYTHON_LIB_DIR}" \
+        "IFACES=${IFACES[*]}" \
         "$PYTHON3_BIN" "$SYNC_SCRIPT" \
         --config "$TOML_CONFIG" \
         --backend "$ACTIVE_BACKEND" \

@@ -351,6 +351,24 @@ array takes 3 MiB of value storage and counts challenges sent and successful
 TC assignments by destination port across IPv4 and IPv6. An assignment does
 not guarantee that the application called `accept()`.
 
+Before admitting protected TCP endpoints the controller checks the XDP
+dispatch entry and the pinned TC program on every managed interface. The
+installer and launcher pass the interface list in `IFACES`. A direct
+controller invocation must also supply it when using SYN cookies. Each
+reconciliation shares one initial check and one check before admission
+across all endpoints. The controller updates `sync_run_cfg` only on
+change and verifies the effective settings before admission. If the
+binding changes or the settings cannot be confirmed, the affected TCP
+ports stay closed until a successful reconciliation. A reload stages its
+policy before loading the module and verifies both hooks after the switch.
+
+TC skips the tuple lookup for ordinary ACKs on ports where `sync_feedback.sent`
+is still zero. XDP increments this counter before transmitting a challenge.
+Once a port has issued a challenge, TC continues checking its tuples for the
+rest of the map generation, including ACKs carrying data and ACKs received
+after a policy change. Keep the feedback counters and handoff maps together
+across reloads. Never reset the counters while retaining the handoff maps.
+
 The guard counts eligible SYNs across all CPUs in one window per port.
 With the default one-second window and a base of 1,000, static `auto`
 starts challenging at 900 and drops new SYNs at 2,000. `always` challenges

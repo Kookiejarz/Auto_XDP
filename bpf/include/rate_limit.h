@@ -345,6 +345,8 @@ syncookie_guard_check(__u64 now, __u32 dest_port, struct xdp_runtime_cfg *cfg,
     }
     __u64 until = state->cooldown_until_ns;
     __u64 next = now + runtime->cooldown_ns;
+    if (next < now)
+        next = ~0ULL;
     /* Coalesce deadline writes on a busy port. Refresh at least when the
      * previous deadline expires, including sub-100ms cooldowns. */
     if (now >= until || (next > until && next - until >= 100000000ULL))
@@ -376,7 +378,8 @@ static __always_inline bool syncookie_ack_enabled(__u32 dest_port)
     if (!state)
         return false;
     __u64 until = *(volatile __u64 *)&state->cooldown_until_ns;
-    return until && bpf_ktime_get_ns() < until + SYNCOOKIE_ACK_GRACE_NS;
+    __u64 now = bpf_ktime_get_ns();
+    return until && (now < until || now - until < SYNCOOKIE_ACK_GRACE_NS);
 }
 
 static __always_inline int udp_rate_check(struct flow_key *key, __u64 now,

@@ -1053,8 +1053,8 @@ class XdpBackend(PortBackend):
                         linux_conntrack.TABLE)
         return repaired
 
-    def _syncookie_program_available(self, config: cfg.ConfigSnapshot) -> bool:
-        """Cookie endpoints may only be exposed while the cookie program exists.
+    def _syncookie_binding(self, config: cfg.ConfigSnapshot) -> tuple[int, int] | None:
+        """Snapshot the XDP/TC identities once for all cookie endpoints.
 
         A transactional reload pre-seeds the candidate generation before the
         runtime loads the optional cookie program into it. Checking only the
@@ -1062,9 +1062,11 @@ class XdpBackend(PortBackend):
         established connections, until a later daemon sync. The runtime passes
         its capability decision instead; the daemon re-checks the real pin.
         """
-        if module_runtime.program_available(Path(config.BPF_PIN_DIR)):
-            return True
-        return bool(self.syncookie_program_expected)
+        if not config.SYNCOOKIE_ENABLED or getattr(self, "syncookie_runtime_map", None) is None:
+            return None
+        if self.syncookie_program_expected:
+            return (0, 0)  # Pre-seed only. Live program IDs are nonzero.
+        return module_runtime.syncookie_binding(Path(config.BPF_PIN_DIR))
 
     def is_stale(self) -> bool:
         """Reopen if the active generation no longer matches or cannot be verified."""
@@ -1162,7 +1164,7 @@ class XdpBackend(PortBackend):
             result = self._apply_result = ApplyResult(dry_run=dry_run)
         return result
 
-    def _map_operation(self, resource, method: str, *args, **kwargs) -> bool:
+    def _map_operation(self, resource, method: str, *args, isolated: str | None = None, **kwargs) -> bool:
         operation = ApplyOperation(getattr(self, "_apply_stage", "prepare"),
                                    getattr(resource, "path", type(resource).__name__),
                                    f"{method} {args!r}")
@@ -1172,7 +1174,11 @@ class XdpBackend(PortBackend):
         except (OSError, ValueError, OverflowError, struct.error) as exc:
             ok, reason = False, str(exc)
         result = self._execution_result()
-        if not ok:
+        if not ok and isolated:
+            # A protection with its own admission barrier can close just its
+            # dependent ports and request a retry without stopping the others.
+            result.unconfirmed[isolated] = reason or "map operation returned failure"
+        elif not ok:
             result.failures.append(ApplyFailure(operation, reason))
         elif not result.dry_run:
             result.succeeded.append(operation)
@@ -1190,12 +1196,60 @@ class XdpBackend(PortBackend):
         _, port, proto, _, _ = _SCOPE_KEY.unpack(raw)
         return proto, port
 
-    def _syncookie_runtime_target(self, config: cfg.ConfigSnapshot) -> tuple[bool, int, int, int, int]:
-        """struct syncookie_runtime_cfg as this configuration wants it."""
-        active = config.SYNCOOKIE_ENABLED and self._syncookie_program_available(config)
-        return (bool(active), config.SYNCOOKIE_ACTIVATION_PERCENT, config.SYNCOOKIE_AUTO_MAX_PERCENT,
-                config.SYNCOOKIE_INVALID_ACK_RATE_PPS,
-                int(config.SYNCOOKIE_CHALLENGE_COOLDOWN_SECONDS * 1_000_000_000))
+    def _syncookie_runtime(
+        self, config: cfg.ConfigSnapshot, binding: tuple[int, int] | None, result: ApplyResult, *, prepare: bool,
+    ) -> None:
+        """Write only changes during prepare. Admission always reads the effective value."""
+        runtime = getattr(self, "syncookie_runtime_map", None)
+        if runtime is None:
+            return
+        target = (binding is not None, config.SYNCOOKIE_ACTIVATION_PERCENT, config.SYNCOOKIE_AUTO_MAX_PERCENT,
+                  config.SYNCOOKIE_INVALID_ACK_RATE_PPS,
+                  int(config.SYNCOOKIE_CHALLENGE_COOLDOWN_SECONDS * 1_000_000_000))
+        try:
+            if runtime.get() == target:
+                return
+            if prepare:
+                self._map_operation(runtime, "set", *target, result.dry_run, isolated="sync_run_cfg")
+            else:
+                result.unconfirmed.setdefault("sync_run_cfg", "SYN-cookie runtime configuration could not be confirmed")
+        except (OSError, RuntimeError) as exc:
+            result.unconfirmed["sync_run_cfg"] = str(exc) or "SYN-cookie runtime configuration is unreadable"
+
+    def _check_syncookie(
+        self, desired: BackendProjection, binding: tuple[int, int] | None, result: ApplyResult,
+    ) -> set[int]:
+        """Close only dependent grants if the hook pair or runtime cannot be confirmed."""
+        if result.dry_run:
+            return set()
+        if desired.tcp_syncookie_modes and (binding is None or self._syncookie_binding(desired.config) != binding):
+            result.unconfirmed["syncookie"] = "SYN-cookie program binding changed during reconciliation"
+        self._syncookie_runtime(desired.config, binding, result, prepare=False)
+        problem = result.unconfirmed.get("syncookie") or result.unconfirmed.get("sync_run_cfg")
+        if not problem or not desired.tcp_syncookie_modes:
+            return set()
+
+        # All grants on the same TCP port share one policy. Revoke even the
+        # unchanged scopes that the initial revocation left serving.
+        ports = set(desired.tcp_syncookie_modes)
+        result.blocked_endpoints.update({
+            key: problem for key, policy in desired.endpoint_policies.items()
+            if policy.allow and key[0] == "tcp" and key[2] in ports
+        })
+        scopes = getattr(self, "endpoint_map", None)
+        if scopes is not None:
+            for raw, value in scopes.active().items():
+                group = self._scope_group(raw)
+                if value and group and group[0] == 6 and group[1] in ports:
+                    self._map_operation(scopes, "set", raw, 0, result.dry_run)
+        for port in self.tcp_map.active_ports() & ports:
+            self._map_operation(self.tcp_map, "set", port, 0, result.dry_run)
+        zones = getattr(self, "tcp_zone_map", None)
+        if zones is not None:
+            for key in zones.entries():
+                if key[1] in ports:
+                    self._map_operation(zones, "delete", *key, result.dry_run)
+        return ports
 
     def _port_policy_targets(self, desired: BackendProjection) -> Iterator[
         tuple[int, BpfPortPolicyMap, dict[int, tuple[int, ...]]]
@@ -1279,10 +1333,6 @@ class XdpBackend(PortBackend):
         if self.global_rl_map is not None and self.global_rl_map.get() != desired.udp_global_byte_rate:
             groups |= {(17, port) for port in desired.udp_ports | applied.udp_ports
                        | {port for ports in desired.zone_udp_ports.values() for port in ports}}
-        cookie_runtime = getattr(self, "syncookie_runtime_map", None)
-        if cookie_runtime is not None and desired.tcp_syncookie_modes and \
-                cookie_runtime.get() != self._syncookie_runtime_target(desired.config):
-            groups |= {(6, port) for port in desired.tcp_syncookie_modes}
         return groups
 
     def _retained_groups(
@@ -1645,11 +1695,6 @@ class XdpBackend(PortBackend):
                 "tcp_syn_agg",
             )
 
-        cookie_runtime_map = getattr(self, "syncookie_runtime_map", None)
-        if cookie_runtime_map is not None:
-            self._map_operation(cookie_runtime_map, 'set',
-                                *self._syncookie_runtime_target(desired_state.config), dry_run)
-
         if self._udp_policy_map is None and self.udp_rate_map is not None:
             self._apply_rate_map_delta(
                 self.udp_rate_map,
@@ -1699,6 +1744,15 @@ class XdpBackend(PortBackend):
             for ip_str in sorted(current_sit4 - desired_sit4):
                 if self._map_operation(self.sit4_map, 'delete', ip_str, dry_run):
                     log.info("SIT4 -%s (6in4 tunnel endpoint removed)", ip_str)
+
+        if not getattr(self, "_defer_global_admission", False):
+            # Standalone calls have no outer reconcile admission barrier.
+            result = self._execution_result()
+            binding = self._syncookie_binding(desired_state.config)
+            self._syncookie_runtime(desired_state.config, binding, result, prepare=True)
+            blocked = self._check_syncookie(desired_state, binding, result)
+            if blocked:
+                plan = replace(plan, tcp_ports_to_add=plan.tcp_ports_to_add - blocked)
 
         # BPF maps do not provide a transaction.  Prepare all protection state
         # first, then expose new TCP/UDP ports only if that preparation passed.
@@ -1762,6 +1816,14 @@ class XdpBackend(PortBackend):
         scope_values, scope_blocked, deferred = self._scope_values(projection) if projection.endpoint_policy_enabled else ({}, {}, {})
         result.blocked_endpoints.update(scope_blocked)
         result.deferred_endpoints.update(deferred)
+        cookie_binding = self._syncookie_binding(projection.config)
+        if (projection.tcp_syncookie_modes and projection.config.SYNCOOKIE_ENABLED
+                and cookie_binding is None and not dry_run and not self.module_maintenance
+                and not module_runtime.degraded_reason("syncookie")):
+            # A transient inspection failure must schedule a retry even when
+            # the projection below removes all affected ports. Known startup
+            # degradation already has a diagnostic and waits for activation.
+            result.unconfirmed["syncookie"] = "SYN-cookie XDP/TC binding could not be verified"
         for endpoint_key, policy in projection.endpoint_policies.items():
             if not policy.allow or endpoint_key in deferred:
                 continue
@@ -1780,8 +1842,8 @@ class XdpBackend(PortBackend):
                 required.append("global_rl_map")
             if policy.syncookie_mode != "off":
                 required.extend(("_tcp_policy_map", "syncookie_runtime_map"))
-                if not self._syncookie_program_available(projection.config):
-                    scope_blocked[endpoint_key] = "SYN-cookie program is unavailable"
+                if cookie_binding is None:
+                    scope_blocked[endpoint_key] = "SYN-cookie XDP/TC binding is unavailable"
             missing = [name for name in required if getattr(self, name, None) is None]
             if missing:
                 scope_blocked[endpoint_key] = "required protection unavailable: " + ", ".join(missing)
@@ -1925,10 +1987,23 @@ class XdpBackend(PortBackend):
             try:
                 physical_plan = self.build_reconcile_plan(projection, self.get_applied_state())
                 self.apply_reconcile_plan(physical_plan, dry_run, projection, observed_state)
+                self._syncookie_runtime(projection.config, cookie_binding, result, prepare=True)
             finally:
                 self._defer_global_admission = False
 
+        cookie_checked = False
+
         def admit() -> None:
+            nonlocal cookie_checked, tcp_zone_values
+            blocked_tcp_ports = self._check_syncookie(projection, cookie_binding, result)
+            cookie_checked = True
+            if blocked_tcp_ports:
+                tcp_zone_values = {key: value for key, value in tcp_zone_values.items()
+                                   if key[1] not in blocked_tcp_ports}
+                for raw in scope_values:
+                    group = self._scope_group(raw)
+                    if group and group[0] == 6 and group[1] in blocked_tcp_ports:
+                        scope_values[raw] = 0
             if not self.last_apply_failures:
                 if tcp_zone_map is not None:
                     self._apply_zone_delta(
@@ -1943,7 +2018,7 @@ class XdpBackend(PortBackend):
                     self._map_operation(self.sctp_map, "set", port, 1, dry_run)
             if not self.last_apply_failures:
                 admission_plan = ReconcilePlan(
-                    tcp_ports_to_add=projection.tcp_ports - self.tcp_map.active_ports(),
+                    tcp_ports_to_add=projection.tcp_ports - blocked_tcp_ports - self.tcp_map.active_ports(),
                     udp_ports_to_add=projection.udp_ports - self.udp_map.active_ports(),
                 )
                 self._apply_global_admission(admission_plan, dry_run)
@@ -1985,12 +2060,20 @@ class XdpBackend(PortBackend):
         # ports this round touched.
         retained: set[tuple[int, int]] = set()
         if result.failures and "revoke" in completed and scope_map is not None:
+            if not cookie_checked:
+                # Retaining an existing grant requires the same proof as a new one.
+                self._check_syncookie(projection, cookie_binding, result)
+                cookie_checked = True
             # Keeping an admission is a confirmation too: an interface that
             # appeared during the round must unsettle its zone ports.
             with _interface_round(fresh=True):
                 retained = self._retained_groups(
                     projection, scope_map, scope_values, changed_groups, result.blocked_endpoints)
-        return self._finish_apply(original, projection, result, dry_run, scope_map, retained)
+        result = self._finish_apply(original, projection, result, dry_run, scope_map, retained)
+        if cookie_checked and not dry_run and getattr(self, "syncookie_runtime_map", None) is not None:
+            assert result.applied is not None
+            result.applied.evidence["sync_run_cfg"] = "unknown" if "sync_run_cfg" in result.unconfirmed else "confirmed"
+        return result
 
     def _finish_apply(
         self, original: DesiredState, desired_state: BackendProjection,

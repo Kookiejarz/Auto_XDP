@@ -163,6 +163,8 @@ exclude_ports = []
 source_cidr_v4 = 24
 source_cidr_v6 = 64
 
+# Built-in modules validate active settings and drafts, even when disabled.
+# Unknown fields and out-of-range values prevent the configuration from loading.
 [modules.icmp]
 # Managed Echo Reply protection; axdp handler apply icmp --set enabled=true
 # The loader resolves its axdp_icmp kernel module before publishing handlers.
@@ -177,14 +179,18 @@ default_mode = "auto"
 # validation and TCP accept queue pressure. The port ceiling stays fixed.
 # Set false to use only the configured percentages.
 adaptive = true
+# Valid ranges are 1..99 for activation and 100..10000 for the ceiling.
 activation_percent = 90
 auto_max_percent = 200
+# Use 0 for no cooldown. Positive durations must fit in 64-bit nanoseconds.
 challenge_cooldown_seconds = 5
+# Positive integer up to 4294967295.
 invalid_ack_rate_pps = 1000
 # Whole-port SYNs per rate window. In auto mode, challenges normally start
 # at activation_percent and new SYNs are dropped at auto_max_percent.
 # In always mode, challenge every SYN below the base and drop from the base.
-# 0 = max(1000, the port's per-source SYN limit).
+# Rates are integers from 0 to 4294967295. Here 0 selects the greater
+# of 1000 and the port's per-source SYN limit.
 port_rate_default = 0
 
 [modules.syncookie.by_proc]
@@ -383,6 +389,7 @@ icmp_burst_packets = 100
 
 # Sustained ICMP echo request rate allowed per second (packets/s).
 # Requests beyond this rate are dropped after the burst bucket empties.
+# Zero selects the default 100 pps on both XDP and nftables and logs a warning.
 icmp_rate_pps = 100
 
 # Sliding-window duration (seconds) for the global UDP byte-rate limiter.

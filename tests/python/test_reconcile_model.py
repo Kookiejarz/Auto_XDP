@@ -981,7 +981,8 @@ class CookieRuntimeMap:
     (True, False, True),    # steady state: the pinned program exists
 ])
 def test_syncookie_endpoint_follows_program_or_reload_expectation(tmp_path, monkeypatch, pinned, expected, admitted):
-    monkeypatch.setattr(module_runtime, "program_available", lambda root: pinned)
+    probe = mock.Mock(return_value=(17, 19) if pinned else None)
+    monkeypatch.setattr(module_runtime, "syncookie_binding", probe)
     if pinned:
         (tmp_path / "modules/syncookie").mkdir(parents=True)
         (tmp_path / "modules/syncookie/prog").touch()
@@ -996,6 +997,112 @@ def test_syncookie_endpoint_follows_program_or_reload_expectation(tmp_path, monk
     assert (KEY in result.blocked_endpoints) is not admitted
     assert result.applied.endpoint_admission[KEY] == ("admitted" if admitted else "closed")
     assert runtime.ops[-1][1][0] is admitted
+    assert probe.call_count == (0 if expected else 2 if pinned else 1)
+
+
+def test_syncookie_transient_preflight_failure_requests_retry(monkeypatch):
+    backend, _ = rate_backend(monkeypatch, "tcp")
+    backend.syncookie_runtime_map = CookieRuntimeMap()
+    desired = target({KEY: replace(GRANT, syncookie_mode="auto")}, SYNCOOKIE_ENABLED=True)
+    probe = mock.Mock(return_value=None)
+    monkeypatch.setattr(module_runtime, "syncookie_binding", probe)
+    monkeypatch.setattr(module_runtime, "degraded_reason", lambda module: None)
+    failed = backend.reconcile(desired, False)
+    assert KEY in failed.closed_endpoints and "syncookie" in failed.unconfirmed
+    probe.return_value = (17, 19)
+    assert backend.reconcile(desired, False).successful
+    probe.return_value = None
+    monkeypatch.setattr(module_runtime, "degraded_reason", lambda module: "unsupported")
+    degraded = backend.reconcile(desired, False)
+    assert KEY in degraded.closed_endpoints and "syncookie" not in degraded.unconfirmed
+
+
+def test_syncookie_binding_probes_are_constant_and_unchanged_runtime_is_not_written(monkeypatch):
+    backend, _ = rate_backend(monkeypatch, "tcp")
+    backend.syncookie_runtime_map = runtime = CookieRuntimeMap()
+    probe = mock.Mock(return_value=(17, 19))
+    monkeypatch.setattr(module_runtime, "syncookie_binding", probe)
+    policy = replace(GRANT, syncookie_mode="always")
+    desired = target({("tcp", KEY[1], port, "public"): policy for port in range(8000, 8100)},
+                     SYNCOOKIE_ENABLED=True)
+    for _ in range(2):
+        probe.reset_mock()
+        result = backend.reconcile(desired, False)
+        assert result.successful
+        assert probe.call_count == 2
+        assert result.applied.evidence["sync_run_cfg"] == "confirmed"
+    assert len(runtime.ops) == 1
+    runtime.value = None
+    assert backend.reconcile(desired, False).successful
+    assert len(runtime.ops) == 2
+
+
+@pytest.mark.parametrize("drift", ["missing", "xdp_replaced", "tc_replaced", "unreadable", "different",
+                                   "late_config", "read_error", "write_failed"])
+def test_syncookie_late_drift_only_closes_cookie_ports_and_retries(monkeypatch, drift):
+    backend, _ = rate_backend(monkeypatch, "tcp")
+    backend.syncookie_runtime_map = runtime = CookieRuntimeMap()
+    backend.tcp_zone_map = ZoneMap()
+    monkeypatch.setattr(socket, "if_nametoindex", lambda name: 7)
+    probe = mock.Mock(return_value=(17, 19))
+    monkeypatch.setattr(module_runtime, "syncookie_binding", probe)
+    policy = replace(GRANT, syncookie_mode="always")
+    zoned = ("tcp", KEY[1], 8081, "vpn")
+    plain = ("tcp", KEY[1], 8082, "public")
+    udp = ("udp", KEY[1], KEY[2], "public")
+    other = ("tcp", KEY[1], 9090, "public")
+    desired = target({KEY: policy, zoned: policy, plain: GRANT, udp: GRANT}, SYNCOOKIE_ENABLED=True,
+                     ZONES={"public": {"interfaces": []}, "vpn": {"interfaces": ["wg0"]}})
+    assert backend.reconcile(desired, False).successful
+    assert backend.tcp_zone_map.active_entries() == {(7, zoned[2])}
+    backend.endpoint_map.writes.clear()
+    desired = replace(desired, endpoint_policies={**desired.endpoint_policies, other: GRANT})
+    with monkeypatch.context() as patch:
+        if drift in {"missing", "xdp_replaced", "tc_replaced"}:
+            after = {"missing": None, "xdp_replaced": (18, 19), "tc_replaced": (17, 20)}[drift]
+            patch.setattr(probe, "side_effect", [(17, 19), after])
+        elif drift == "write_failed":
+            runtime.value = None
+            patch.setattr(runtime, "set", lambda *args: False)
+        elif drift == "late_config":
+            patch.setattr(runtime, "get", mock.Mock(side_effect=[runtime.value, None]))
+        elif drift == "read_error":
+            patch.setattr(runtime, "get", mock.Mock(side_effect=OSError(errno.EIO, "read failed")))
+        else:
+            stale = None if drift == "unreadable" else (False, *runtime.value[1:])
+            patch.setattr(runtime, "get", lambda: stale)
+        result = backend.reconcile(desired, False)
+    assert not result.successful and result.unconfirmed
+    assert set(result.blocked_endpoints) == {KEY, zoned}
+    assert result.applied.endpoint_admission == {
+        KEY: "closed", zoned: "closed", plain: "admitted", udp: "admitted", other: "admitted"}
+    assert backend.tcp_map.active_ports() == {plain[2], other[2]}
+    assert backend.udp_map.active_ports() == {udp[2]}
+    assert not any(backend._scope_group(raw) in {(6, plain[2]), (17, udp[2])}
+                   for raw, _ in backend.endpoint_map.writes)
+    assert not backend.tcp_zone_map.active_entries()
+    retry = backend.reconcile(desired, False)
+    assert retry.successful and set(retry.applied.endpoint_admission.values()) == {"admitted"}
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_syncookie_retention_rechecks_binding_if_another_port_fails_prepare(monkeypatch, drift):
+    backend, table = rate_backend(monkeypatch, "tcp")
+    backend.syncookie_runtime_map = CookieRuntimeMap()
+    probe = mock.Mock(return_value=(17, 19))
+    monkeypatch.setattr(module_runtime, "syncookie_binding", probe)
+    plain = ("tcp", KEY[1], 8082, "public")
+    failing = ("tcp", KEY[1], 9090, "public")
+    desired = target({KEY: replace(GRANT, syncookie_mode="auto"), plain: GRANT}, SYNCOOKIE_ENABLED=True)
+    assert backend.reconcile(desired, False).successful
+    probe.side_effect = [(17, 19), (17, 20) if drift else (17, 19)]
+    desired = replace(desired, endpoint_policies={**desired.endpoint_policies,
+                      failing: replace(GRANT, syn_aggregate_rate=200)})
+    with mock.patch.object(table, "set_fields", return_value=False):
+        result = backend.reconcile(desired, False)
+    assert result.failures
+    assert result.applied.endpoint_admission == {
+        KEY: "closed" if drift else "admitted", plain: "admitted", failing: "closed"}
 
 
 def test_xdp_reports_partial_failure_and_confirms_closed_admission():

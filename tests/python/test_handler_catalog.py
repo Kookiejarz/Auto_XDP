@@ -353,6 +353,31 @@ def test_invalid_settings_leave_config_and_runtime_untouched(context, compiler, 
     assert context.config.read_bytes() == original
 
 
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("key,value", [
+    ("port_rate_by_port", '{"443": "bad"}'), ("port_rate_by_proc", '{"nginx": -1}'),
+    ("port_rate_by_port", '{"443": 500, "443": 0}'),
+    ("port_rate_by_service", '{"https": false}'), ("invalid_ack_rate_pps", "4294967296"),
+    ("challenge_cooldown_seconds", "18446744073.709553"), ("port_rate_default", 42.0),
+])
+def test_bad_syncookie_limits_cannot_be_saved_or_applied(context, apply, key, value):
+    module = catalog.select(context, "syncookie")
+    with mock.patch.object(catalog, "_refresh_managed_runtime") as refresh:
+        with pytest.raises(ValueError, match=key):
+            catalog.configure(context, module, {key: value}, apply=apply)
+        refresh.assert_not_called()
+    assert not context.config.exists()
+
+
+def test_syncookie_editor_validates_json_values_and_accepts_explicit_zero(context):
+    module = catalog.select(context, "syncookie")
+    with pytest.raises(ValueError, match="port_rate_by_port.443"):
+        catalog.validate(module, {"port_rate_by_port": '{"443": 0.5}'})
+    values = catalog.validate(module, {"port_rate_by_port": '{"443": 0}', "challenge_cooldown_seconds": "0"})
+    assert values["port_rate_by_port"] == {"443": 0}
+    assert values["challenge_cooldown_seconds"] == 0
+
+
 def test_runtime_failure_is_reported_as_saved_but_not_applied(context, compiler):
     module = catalog.Module("udp", "UDP check", str(context.config.parent / "input.o"), "udp", 30120)
     Path(module.path).touch()
