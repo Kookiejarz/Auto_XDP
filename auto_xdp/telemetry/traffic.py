@@ -65,7 +65,9 @@ def _collect_top_traffic(events: list[dict[str, Any]], limit: int = 10) -> list[
 
 def cookie_counters(stats: list[tuple[str, int, int, str]]) -> list[tuple[str, int | None, str]]:
     """Diagnostic counters overlap; never sum them to infer total DROP."""
-    observed = {name: (packets, rate) for name, packets, _, rate in stats if packets >= 0}
+    observed: dict[str, tuple[int | None, str]] = {
+        name: (packets, rate) for name, packets, _, rate in stats if packets >= 0
+    }
     names = [name for name in COUNTER_NAMES
              if name.startswith("SYN_COOKIE_") or name == "SYN_GUARD_SHED_ENTER"]
     return [(name, *observed.get(name, (None, "unknown"))) for name in names]
