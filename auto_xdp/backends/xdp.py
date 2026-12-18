@@ -1068,15 +1068,22 @@ class XdpBackend(PortBackend):
             return (0, 0)  # Pre-seed only. Live program IDs are nonzero.
         return module_runtime.syncookie_binding(Path(config.BPF_PIN_DIR))
 
+    @staticmethod
+    def _pinned_map_id(path: str) -> int:
+        fd = obj_get(path)
+        try:
+            return map_id(fd)
+        finally:
+            os.close(fd)
+
     def is_stale(self) -> bool:
         """Reopen if the active generation no longer matches or cannot be verified."""
         try:
-            fd = obj_get(self.config.TCP_MAP_PATH)
-            try:
-                pinned_id = map_id(fd)
-            finally:
-                os.close(fd)
-            return pinned_id != self.tcp_map.map_id()
+            scopes = self.endpoint_map
+            epoch = scopes._epoch
+            return (self._pinned_map_id(self.config.TCP_MAP_PATH) != self.tcp_map.map_id()
+                    or self._pinned_map_id(scopes.path) != map_id(scopes.fd)
+                    or epoch is None or self._pinned_map_id(epoch.path) != epoch.map_id())
         except OSError:
             return True
 
@@ -1195,6 +1202,34 @@ class XdpBackend(PortBackend):
             return None
         _, port, proto, _, _ = _SCOPE_KEY.unpack(raw)
         return proto, port
+
+    def suspend_admission(self, groups: set[tuple[str, int]]) -> None:
+        """Close all address and interface scopes for each affected port."""
+        if not groups:
+            return
+        self._validate_admission_groups(groups)
+        native = {(_SCOPE_PROTOCOLS[proto], port) for proto, port in groups}
+        if self.is_stale():
+            raise RuntimeError("Cannot suspend admission on stale XDP maps")
+        scopes = self.endpoint_map
+        scopes.verify()
+        before = {key: value for key, value in scopes.active().items() if self._scope_group(key) in native}
+        failure = None
+        for key, value in before.items():
+            # Keep zero shadows over wildcard grants. set() invalidates the
+            # TCP epoch before writing; only full admission republishes it.
+            try:
+                if value and not scopes.set(key, 0):
+                    failure = getattr(scopes, "last_error", "") or "write failed"
+            except OSError as exc:
+                failure = str(exc)
+        scopes.verify()
+        after = scopes.active()
+        if self.is_stale():
+            raise RuntimeError("XDP maps changed during admission suspension")
+        if failure or not before.keys() <= after.keys() or any(
+                value and self._scope_group(key) in native for key, value in after.items()):
+            raise RuntimeError(f"Cannot confirm XDP admission suspension: {failure or 'scope readback mismatch'}")
 
     def _syncookie_runtime(
         self, config: cfg.ConfigSnapshot, binding: tuple[int, int] | None, result: ApplyResult, *, prepare: bool,

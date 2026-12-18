@@ -47,6 +47,17 @@ class PortBackend:
     def get_applied_state(self) -> AppliedState:
         raise NotImplementedError
 
+    def suspend_admission(self, groups: set[tuple[str, int]]) -> None:
+        """Close protocol/port groups until a full reconcile reauthorizes them."""
+        if groups:
+            raise NotImplementedError
+
+    @staticmethod
+    def _validate_admission_groups(groups: set[tuple[str, int]]) -> None:
+        for protocol, port in groups:
+            if protocol not in {"tcp", "udp", "sctp"} or type(port) is not int or not 1 <= port <= 65535:
+                raise RuntimeError(f"Invalid admission group: {protocol!r}/{port!r}")
+
     def build_reconcile_plan(self, desired_state: DesiredState, applied_state: AppliedState) -> ReconcilePlan:
         return compute_reconcile_plan(desired_state, applied_state)
 

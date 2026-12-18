@@ -18,7 +18,7 @@ from typing import cast
 
 from auto_xdp import config as cfg
 from auto_xdp.backends.base import BackendStatus, PortBackend
-from auto_xdp.bpf.maps import run_nft as _run_nft
+from auto_xdp.bpf.maps import NFT_SUSPENSION_COMMENT, render_nft_ports, run_nft as _run_nft
 from auto_xdp.state import (AppliedState, BackendProjection, DesiredState, ObservedState, ReconcilePlan,
                             ApplyResult, ApplyOperation, ApplyFailure, endpoint_scope,
                             project_endpoint_policies)
@@ -521,6 +521,31 @@ class NftablesBackend(PortBackend):
             "    }\n"
             "}\n"
         )
+
+    def suspend_admission(self, groups: set[tuple[str, int]]) -> None:
+        """Prepend temporary denies to the managed endpoint chain in one batch."""
+        if not groups:
+            return
+        self._validate_admission_groups(groups)
+        config = self.config
+        table = _run_nft(["list", "table", config.NFT_FAMILY, config.NFT_TABLE], check=False)
+        if (table.returncode or not has_policy_schema(
+                table.stdout, config.NFT_TCP_SET, config.NFT_UDP_SET, config.NFT_SCTP_SET, config.NFT_TRUSTED_SET4)
+                or not re.search(r"^[ \t]*chain endpoint_admission\s*\{", table.stdout, re.MULTILINE)
+                or not re.search(r"^[ \t]*jump endpoint_admission[ \t]*$", table.stdout, re.MULTILINE)):
+            raise RuntimeError("Cannot verify the managed nftables endpoint admission chain")
+        rules = []
+        for proto in ("tcp", "udp", "sctp"):
+            ports = {port for protocol, port in groups if protocol == proto}
+            if ports:
+                rules.append(f"insert rule {config.NFT_FAMILY} {config.NFT_TABLE} endpoint_admission "
+                             f'{proto} dport {render_nft_ports(ports)} counter drop comment "{NFT_SUSPENSION_COMMENT}"\n')
+        try:
+            _run_nft(["-f", "-"], input_text="".join(rules), check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"nftables admission suspension failed: {exc.stderr or exc}") from exc
+        # Reinstall even an unchanged policy to remove the temporary denies.
+        self._policy_signature = None
 
     def _install_ruleset(self, desired: BackendProjection, *, replace: bool, dry_run: bool = False) -> None:
         script = self._render_ruleset(desired, replace=replace)

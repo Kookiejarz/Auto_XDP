@@ -40,6 +40,9 @@ from auto_xdp.bpf.syscall import (
 
 log = logging.getLogger(__name__)
 
+NFT_SUSPENSION_COMMENT = "auto_xdp:listener-suspended"
+
+
 def render_nft_ports(ports: set[int]) -> str:
     return "{ " + ", ".join(str(port) for port in sorted(ports)) + " }"
 
