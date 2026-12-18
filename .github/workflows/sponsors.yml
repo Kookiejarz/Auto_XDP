@@ -1,0 +1,40 @@
+name: Update sponsors
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 15 * * *'
+permissions: {contents: read}
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - {uses: actions/checkout@v4}
+      - uses: JamesIves/github-sponsors-readme-action@v1
+        env:
+          SPONSORS_TOKEN: ${{ secrets.SPONSORS_TOKEN }}
+        if: ${{ env.SPONSORS_TOKEN != '' }}
+        with:
+          token: ${{ env.SPONSORS_TOKEN }}
+          file: README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sponsors-readme
+          path: README.md
+          retention-days: 1
+  commit:
+    needs: generate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sponsors-readme
+          path: .
+      - name: Commit README
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git diff --cached --quiet || (git commit -m "Update sponsors" && git push)
