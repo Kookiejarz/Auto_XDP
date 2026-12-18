@@ -1839,6 +1839,7 @@ sources = (
     repo_root / "bpf/include/telemetry.h",
     repo_root / "bpf/include/maps.h",
     repo_root / "bpf/include/endpoint_maps.h",
+    repo_root / "bpf/include/listener_gate.h",
     repo_root / "bpf/include/tcp_fast.h",
     repo_root / "bpf/include/handler_routing.h",
     repo_root / "handlers/tc_handler_ctx.h",
@@ -5199,7 +5200,9 @@ test_install_python_support_package_includes_nested_modules() (
     for module in xdp_link.py admin/cli.py admin/approvals.py admin/approval_api.py admin/ssh_session.py \
                   tui/app.py tui/busy.py tui/traffic.py tui/widgets.py \
                   telemetry/events.py telemetry/relay_client.py telemetry/geoip.py \
-                  discovery/listeners.py discovery/listener_check.py discovery/proc_events.py discovery/sock_state.py; do
+                  discovery/listeners.py discovery/listener_check.py discovery/proc_events.py discovery/sock_state.py \
+                  discovery/registry.py discovery/ownership.py discovery/publications.py \
+                  bpf/gate.py bpf/listener.py bpf/ring.py; do
         assert_file_contains "$fetched" "auto_xdp/${module} -> ${AUTO_XDP_PACKAGE_DIR}/${module}" || return 1
     done
     assert_file_contains "$fetched" "auto_xdp/default_config.toml -> ${AUTO_XDP_PACKAGE_DIR}/default_config.toml"

@@ -118,6 +118,7 @@ evt_budget percpu_array 4 24 1
 frag_cache lru_hash 60 24 16384
 frag_handlers hash 8 4 131072
 endpoint_scopes hash 24 4 16384
+listen_gate array 4 24 131072
 tcp_scope_epoch array 4 8 1
 tcp_fast array_of_maps 4 4 16
 tcp_fast_ports array 4 65536 1
@@ -414,6 +415,16 @@ compile_xdp_program() {
     return 0
 }
 
+compile_listener_program() {
+    command -v clang &>/dev/null || return 1
+    stage_build_source "$LISTENER_SRC" "$LISTENER_SRC" "$LISTENER_SRC" || return 1
+    local header=bpf/include/listener_gate.h
+    [[ -s "${BUILD_STAGING_DIR}/$header" ]] || stage_build_source "$header" "$header" "$header" || return 1
+    resolve_bpf_build_env && [[ -n "$ASM_INC" ]] || return 1
+    compile_bpf_object "${BUILD_STAGING_DIR}/${LISTENER_SRC}" \
+        "${BUILD_STAGING_DIR}/${LISTENER_OBJ}" "$BUILD_STAGING_DIR"
+}
+
 compile_sock_state_program() {
     if ! command -v clang &>/dev/null; then
         warn "clang missing; sock_state tracker will be skipped."
@@ -441,9 +452,10 @@ compile_sock_state_program() {
 }
 
 compile_bpf_objects_step() {
-    step_begin "Compiling XDP and sock_state BPF objects" COMPILE
+    step_begin "Compiling XDP and listener BPF objects" COMPILE
     local ok=1
     compile_xdp_program || ok=0
+    compile_listener_program || warn "Native listener hooks unavailable, using diagnostic discovery."
     compile_sock_state_program || true
     if [[ $ok -eq 1 ]]; then
         if [[ ${HANDLER_BUILD_FAILED:-0} -eq 1 ]]; then
@@ -482,7 +494,7 @@ cleanup_build_artifacts_step() {
 
     step_begin "Cleaning up build artifacts"
     for _f in "$XDP_OBJ" "$SYNCOOKIE_OBJ" "$TC_SYNCOOKIE_OBJ" \
-              "$TC_EGRESS_OBJ" "$SOCK_STATE_OBJ"; do
+              "$TC_EGRESS_OBJ" "$LISTENER_OBJ" "$SOCK_STATE_OBJ"; do
         if [[ -f "$_f" ]]; then
             rm -f "$_f" && _cleaned+=("$_f")
         fi

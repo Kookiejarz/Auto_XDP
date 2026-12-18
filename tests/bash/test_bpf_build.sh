@@ -34,9 +34,15 @@ compile_xdp_program
 status=$?
 compile_sock_state_program
 sock_status=$?
+compile_listener_program
+listener_status=$?
 set -e
 if [[ $status -ne 0 ]]; then
     echo "[ERROR] compile_xdp_program failed" >&2
+    exit 1
+fi
+if [[ $listener_status -ne 0 || ! -s "$BUILD_STAGING_DIR/$LISTENER_OBJ" ]]; then
+    echo "[ERROR] listener lifecycle build failed" >&2
     exit 1
 fi
 if [[ $sock_status -ne 0 ]]; then
@@ -113,9 +119,10 @@ if os.environ.get("AUTO_XDP_MMAP_ARRAYS") == "1":
     from auto_xdp.admin.handlers import handler_object_maps
     from auto_xdp.bpf.syscall import BPF_F_MMAPABLE
     main = handler_object_maps(root / "xdp_firewall.o")
-    arrays = {"tcp_whitelist", "udp_whitelist", "sctp_whitelist"}
+    arrays = {"tcp_whitelist", "udp_whitelist", "sctp_whitelist", "listen_gate"}
     assert {name for name, spec in main.items() if spec.map_flags & BPF_F_MMAPABLE} == arrays
-    for obj in (root / "tc_egress_dispatch.o", root / "xdp_syncookie.o", root / "handlers/sctp_handler.o"):
+    for obj in (root / "tc_egress_dispatch.o", root / "xdp_syncookie.o",
+                root / "listener_watch.o", root / "handlers/sctp_handler.o"):
         if obj.exists():
             shared = handler_object_maps(obj)
             for name in arrays & shared.keys():

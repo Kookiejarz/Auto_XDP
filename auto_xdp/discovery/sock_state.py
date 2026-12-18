@@ -1,12 +1,13 @@
 """Decoder for sock_state_rb ring buffer records.
 
-Binary layout (must match bpf/sock_state_track.c struct sock_state_event):
+Binary layout shared by listener_watch.c and the legacy sock_state_track.c:
   u64 ts_ns   — ktime_get_ns() timestamp
   u16 port    — local port, host byte order
   u8  proto   — IPPROTO_TCP=6, etc.
-  u8  action  — 1=opened (entered LISTEN), 0=closed
+  u8  action  — 1=opened, 0=closed, 3=UDP peer changed
   u8  family  — AF_INET=2, AF_INET6=10
-  u8[3] pad
+  u8  scoped  — 1=network namespace, 0=legacy global trace
+  u8[2] pad
 Total: 16 bytes.
 """
 from __future__ import annotations
@@ -17,7 +18,7 @@ from typing import Any
 
 SOCK_STATE_EVENT_SIZE = 16
 
-_STRUCT = struct.Struct("<QHBBB3x")
+_STRUCT = struct.Struct("=QHBBBB2x")
 
 _PROTO_NAMES: dict[int, str] = {6: "tcp", 17: "udp", 132: "sctp"}
 _AF_INET  = 2
@@ -30,13 +31,14 @@ class SockStateReader:
     def decode_raw(raw: bytes) -> dict[str, Any] | None:
         if len(raw) < SOCK_STATE_EVENT_SIZE:
             return None
-        ts_ns, port, proto, action, family = _STRUCT.unpack_from(raw)
+        ts_ns, port, proto, action, family, scoped = _STRUCT.unpack_from(raw)
         return {
             "type":    "port_change",
             "ts_ns":   ts_ns,
             "port":    port,
             "proto":   _PROTO_NAMES.get(proto, str(proto)),
-            "action":  "open" if action == 1 else "close",
+            "action":  "open" if action == 1 else "peer" if action == 3 else "close",
+            **({"scope": "netns"} if scoped == 1 else {}),
             "family":  4 if family == _AF_INET else 6,
             "seen_at": time.time(),
         }

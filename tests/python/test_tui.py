@@ -480,6 +480,22 @@ class TuiObservationTests(unittest.TestCase):
             self.assertTrue(0 <= x < 80)
             self.assertLess(x + len(text), 80)
 
+    def test_listener_guard_visible_with_an_active_cookie_table(self):
+        from auto_xdp.bpf.listener import ListenerStatus
+        from auto_xdp.tui.health import cookie_scroll_limit
+
+        for height in (17, 19, 36):
+            win = FakeWindow(height=height, width=80)
+            snap = TuiSnapshot(
+                cookie_runtime=(1, 90, 200, 1000, 5_000_000_000),
+                listeners=ListenerStatus("events", True, 1234, 7),
+            )
+            _draw_cookie(win, snap, RelayClient("unused"), scroll=cookie_scroll_limit(snap, height))
+            rendered = "\n".join(win.lines.values())
+            self.assertRegex(rendered, r"Listeners +KERNEL +TCP / UDP · netns 1234 · Lost 7")
+            self.assertIn("TC handoff errors", rendered)
+            self.assertIn("Event relay", rendered)
+
     def test_cookie_page_scroll_reaches_handoff_result(self):
         win = FakeWindow(height=19, width=80)
         snapshot = TuiSnapshot(cookie_runtime=(1, 90, 200, 1000, 5_000_000_000),

@@ -321,7 +321,10 @@ ensure_xdp_loaded() {
                 _xdp_mode="generic"
             fi
         done
-        [[ -f "$BPF_PIN_DIR/sock_state_link" ]] || _auto_xdp_optional_step load_sock_state_tracker || true
+        if [[ ! -f "$BPF_PIN_DIR/lifecycle/links/ls_tcp_state" ]]; then
+            _auto_xdp_optional_step load_listener_observer || \
+                _auto_xdp_optional_step load_sock_state_tracker || true
+        fi
         # A SYN-cookie module that cannot be activated (strict requirement,
         # incompatible NAT) leaves its endpoints closed and is reported as
         # degraded. XDP stays attached; nftables is never substituted for it.
@@ -574,6 +577,9 @@ select_backend() {
 start_enforcing() {
     rm -f "${RUN_STATE_DIR}/backend_settled"
     select_backend
+    if [[ "$(cat "${RUN_STATE_DIR}/backend" 2>/dev/null)" == nftables ]]; then
+        load_listener_observer nftables || auto_xdp_shared_warn "Using socket diagnostics for nftables"
+    fi
     echo "$$" > "${RUN_STATE_DIR}/backend_settled"
     run_sync_script watch
 }

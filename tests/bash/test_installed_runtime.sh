@@ -163,10 +163,23 @@ PY
 )
     while (( SECONDS < deadline )); do
         value=$(_tcp_policy_value "$key_hex")
-        [[ "$value" == "$expected" ]] && return 0
+        if [[ "$value" == "$expected" ]]; then
+            # The raw whitelist can be prepared before readback opens
+            # the generation. Check the installed CLI's effective view too.
+            if "${PYTHON3_BIN:-python3}" -I - "$PYTHON_LIB_DIR" "$BPF_PIN_DIR" "$port" "$expected" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from auto_xdp.admin.ports import read_xdp_ports
+tcp, _ = read_xdp_ports(sys.argv[2])
+raise SystemExit(int(int(sys.argv[3]) in tcp) != int(sys.argv[4]))
+PY
+            then
+                return 0
+            fi
+        fi
         sleep 0.2
     done
-    fail "timed out waiting for tcp_whitelist[$port] = $expected (last value: $value)"
+    fail "timed out waiting for effective TCP port $port = $expected (raw whitelist: $value)"
 }
 
 _tcp_probe_from_netns() {
@@ -197,7 +210,7 @@ _find_veth_peer() {
 }
 
 test_auto_port_sync_closed_loop() {
-    local port key_hex event_log
+    local port event_log
     local peer_override="${RUNTIME_E2E_PEER_IFACE:-}"
     e2e_peer="$peer_override"
     [[ -n "$e2e_peer" ]] || e2e_peer=$(_find_veth_peer || true)
@@ -256,12 +269,6 @@ PY
     "$AXDP_CMD" approval approve "$approval_id" >/dev/null \
         || fail "could not approve E2E exposure"
     [[ -z "$loader_pid" ]] || kill -HUP "$loader_pid"
-    key_hex=$(python3 - "$port" <<'PY'
-import struct, sys
-print(" ".join(f"{byte:02x}" for byte in struct.pack("<I", int(sys.argv[1]))))
-PY
-)
-
     if [[ "${REQUIRE_SOCK_STATE_EVENT:-0}" == "1" ]]; then
         event_log=$(mktemp)
         python3 - "$socket_path" "$port" "$event_log" <<'PY' &
@@ -320,7 +327,7 @@ PY
     kill -TERM "$listener_pid" 2>/dev/null || true
     wait "$listener_pid" 2>/dev/null || true
     listener_pid=""
-    [[ -z "$loader_pid" ]] || kill -HUP "$loader_pid"
+    # Closing the socket must be sufficient without a config reload.
     wait_for_tcp_policy "$port" 0
     _tcp_probe_from_netns "$e2e_ns" "$e2e_host_ip" "$port" \
         && fail "SYN to automatically closed TCP listener was not dropped"
@@ -374,8 +381,17 @@ else
 fi
 
 wait_for_path "$BPF_PIN_DIR/prog"
-wait_for_path "$BPF_PIN_DIR/sock_state_prog"
-wait_for_path "$BPF_PIN_DIR/sock_state_rb"
+if [[ -e "$BPF_PIN_DIR/lifecycle/ls_config" ]]; then
+    for name in ls_tcp_state ls_listen ls_udp_bind ls_udp_close ls_udp_peer ls_fd_start ls_fd_done; do
+        wait_for_path "$BPF_PIN_DIR/lifecycle/links/$name"
+    done
+    wait_for_path "$BPF_PIN_DIR/lifecycle/ls_monitor"
+    wait_for_path "$BPF_PIN_DIR/lifecycle/ls_events"
+    wait_for_path "$BPF_PIN_DIR/listen_gate"
+else
+    wait_for_path "$BPF_PIN_DIR/sock_state_prog"
+    wait_for_path "$BPF_PIN_DIR/sock_state_rb"
+fi
 wait_for_socket "$socket_path"
 
 # Pinned maps and the relay socket can precede tracepoint attachment. Confirm

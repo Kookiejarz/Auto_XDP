@@ -25,6 +25,7 @@ from auto_xdp.bpf.maps import (
     XDP_CFG_FLAG_DROP_EVENTS_DISABLED, XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE,
 )
 from auto_xdp.config import ConfigSnapshot, parse_toml_config, load_toml_config, module_configs
+from auto_xdp.bpf.listener import ListenerStatus, listener_status
 from auto_xdp.discovery.listeners import get_listening_ports
 from auto_xdp.policy import resolve_desired_state
 from auto_xdp.telemetry.geoip import GeoIPResolver
@@ -134,6 +135,7 @@ class TuiSnapshot:
     cookie_configured: bool | None = None
     cookie_runtime: tuple[int, int, int, int, int] | None = None
     cookie_adaptive: bool | None = None
+    listeners: ListenerStatus | None = None
     audit_rows: list[dict[str, Any]] = field(default_factory=list)
     audit_fingerprint: str = ""
     approval_rows: list[dict[str, Any]] = field(default_factory=list)
@@ -807,6 +809,7 @@ def _collect_snapshot(
             map_ports = ([], [])
     snap = TuiSnapshot(
         backend=backend,
+        listeners=listener_status(Path(args.bpf_pin_dir), backend),
         policy_mode=config.POLICY_MODE,
         preview=getattr(args, "preview", False),
         protection_error=protection_error,
@@ -1947,7 +1950,7 @@ def _curses_main(stdscr: Any, args: Any) -> int:
                     approval_cursor = min(len(snap.approval_rows) - 1, approval_cursor + max(1, event_visible))
                     ui_dirty = True
             elif page in {"traffic", "cookie"}:
-                reasons_visible = (max(1, _cookie_capacity(content_height)) if page == "cookie" else
+                reasons_visible = (max(1, _cookie_capacity(content_height, snap)) if page == "cookie" else
                                    max(1, (content_height - max(8, int(content_height * 0.60)) - 3) // 2))
                 if ch == curses.KEY_UP:
                     reasons_scroll = max(0, reasons_scroll - scroll_step)

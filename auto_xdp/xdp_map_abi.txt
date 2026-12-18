@@ -5,6 +5,7 @@ evt_budget percpu_array 4 24 1
 frag_cache lru_hash 60 24 16384
 frag_handlers hash 8 4 131072
 endpoint_scopes hash 24 4 16384
+listen_gate array 4 24 131072
 tcp_scope_epoch array 4 8 1
 tcp_fast array_of_maps 4 4 16
 tcp_fast_ports array 4 65536 1

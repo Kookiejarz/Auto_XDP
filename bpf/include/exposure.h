@@ -1,5 +1,6 @@
 #pragma once
 #include "endpoint_maps.h"
+#include "listener_gate.h"
 
 static __always_inline bool endpoint_scope_allowed_on(
     __u32 ifindex, __u8 family, __u8 proto,
@@ -52,7 +53,7 @@ static __always_inline bool tcp_endpoint_policy_lookup_on(
     result->profile_id = policy->profile_id;
     result->policy_generation = policy->policy_generation;
     result->profile_generation = policy->profile_generation;
-    return result->allow != 0;
+    return result->allow != 0 && listener_current(dest_port);
 }
 
 static __always_inline bool udp_exposure_allowed_on(__u32 ifindex, __u32 dest_port)
@@ -61,11 +62,10 @@ static __always_inline bool udp_exposure_allowed_on(__u32 ifindex, __u32 dest_po
         .ifindex = ifindex,
         .port = dest_port,
     };
-    __u32 *zone_allow = bpf_map_lookup_elem(&udp_zone_whitelist, &zone_key);
-    if (zone_allow)
-        return *zone_allow != 0;
-    __u32 *allow = bpf_map_lookup_elem(&udp_whitelist, &dest_port);
-    return allow && *allow;
+    __u32 *allow = bpf_map_lookup_elem(&udp_zone_whitelist, &zone_key);
+    if (!allow)
+        allow = bpf_map_lookup_elem(&udp_whitelist, &dest_port);
+    return allow && *allow && listener_current(65536 + dest_port);
 }
 
 static __always_inline bool endpoint_scope_allowed(

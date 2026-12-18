@@ -83,7 +83,8 @@ main() {
     for module in admin/cli.py admin/approvals.py admin/handler_catalog.py admin/ssh_session.py \
                   tui/app.py tui/busy.py tui/widgets.py tui/handler_editor.py \
                   telemetry/events.py telemetry/relay_client.py discovery/listeners.py discovery/listener_check.py \
-                  bpf/conntrack.py; do
+                  discovery/registry.py discovery/ownership.py discovery/publications.py \
+                  bpf/conntrack.py bpf/gate.py bpf/listener.py bpf/ring.py; do
         test -s "/usr/local/lib/auto_xdp/current/python/auto_xdp/$module"
     done
     test ! -e /usr/local/bin/auto_xdp_start.sh

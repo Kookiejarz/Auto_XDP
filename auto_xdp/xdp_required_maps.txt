@@ -8,6 +8,7 @@ trusted_ipv4
 trusted_ipv6
 tcp_whitelist
 endpoint_scopes
+listen_gate
 tcp_scope_epoch
 tcp_fast
 tcp_fast_ports

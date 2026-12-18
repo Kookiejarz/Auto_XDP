@@ -26,16 +26,18 @@ _COOKIE_LABELS = {
 }
 
 
-def _cookie_capacity(height: int) -> int:
-    # Five rows above the table, nine for observation health and one footer.
-    return max(1, height - 15)
+def _cookie_capacity(height: int, snap: Any = None) -> int:
+    # Keep the status row visible even on the smallest scrollable health page.
+    observer = getattr(snap, "listeners", None)
+    reserve = int(observer is not None and observer.source != "inactive")
+    return max(1, height - 15 - reserve)
 
 
 def cookie_scroll_limit(snap: Any, height: int) -> int:
     runtime = getattr(snap, "cookie_runtime", None)
     if not runtime or not runtime[0]:
         return 0
-    return max(0, len(cookie_counters(snap.stats)) - _cookie_capacity(height))
+    return max(0, len(cookie_counters(snap.stats)) - _cookie_capacity(height, snap))
 
 
 def _switch(value: bool | None) -> str:
@@ -45,7 +47,7 @@ def _switch(value: bool | None) -> str:
 def _status(win: Any, y: int, label: str, state: str, note: str, *, alert: bool = False) -> None:
     w = win.getmaxyx()[1]
     _add(win, y, 2, label, _color(_CP_CYAN) | curses.A_BOLD)
-    healthy = state in {"ON", "CONNECTED", "READY"} or state.endswith(" LOADED")
+    healthy = state in {"ON", "CONNECTED", "READY", "KERNEL", "EVENTS"} or state.endswith(" LOADED")
     attr = (_color(_CP_WHITE_ON_RED) if alert else _color(_CP_BLACK_ON_GREEN) if healthy
             else selected_attr() if state == "OFF" else _color(_CP_BLACK_ON_YELLOW))
     _add(win, y, 23, f" {_field(state, 12).rstrip()} ", attr | curses.A_BOLD)
@@ -77,7 +79,7 @@ def _draw_counters(win: Any, snap: Any, scroll: int) -> int:
     columns = table_columns(w - 4, (Column("name", 27, 4), Column("count", 21, 1, True), Column("rate", 12, 1, True)))
     _add(win, 4, 2, table_line(columns, dict(name="SYN COOKIE", count="COUNT", rate="RATE")), _color(_CP_MUTED))
     rows = cookie_counters(snap.stats)
-    visible = min(len(rows), _cookie_capacity(h))
+    visible = min(len(rows), _cookie_capacity(h, snap))
     scroll = min(max(scroll, 0), max(0, len(rows) - visible))
     for i, (name, count, rate) in enumerate(rows[scroll:scroll + visible], 5):
         key = name.removeprefix("SYN_COOKIE_")
@@ -109,6 +111,14 @@ def _draw_cookie(win: Any, snap: Any, relay: RelayClient, scroll: int = 0, geoip
     if handlers:
         _status(win, top + 1, "Handlers", f"{len(handlers)} LOADED", " · ".join(handlers))
     first_free = _draw_counters(win, snap, scroll) if actual else top + 2
+    observer = getattr(snap, "listeners", None)
+    if observer and observer.source != "inactive" and first_free + 11 <= h:
+        state = "KERNEL" if observer.kernel_guard else observer.source.upper()
+        detail = (f"TCP / UDP · netns {observer.netns} · Lost {observer.lost}"
+                  if observer.source == "events" else "Cannot verify listener hooks"
+                  if observer.source == "unverified" else "Socket diagnostics and periodic inventory")
+        _status(win, first_free, "Listeners", state, detail, alert=observer.source == "unverified")
+        first_free += 1
 
     # The three groups need nine rows plus the frame. Share any remaining
     # space between their dividers and, on taller screens, the six metric rows.

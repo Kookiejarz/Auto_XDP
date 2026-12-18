@@ -8,7 +8,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from auto_xdp.bpf.maps import BpfArrayMap, BpfZonePortMap
+from auto_xdp.bpf.gate import effective_ports
+from auto_xdp.bpf.maps import BpfArrayMap, BpfZonePortMap, NFT_SUSPENSION_COMMENT
 from auto_xdp.discovery import links
 from auto_xdp.discovery.listeners import _build_systemd_socket_map
 
@@ -76,7 +77,7 @@ def xdp_ports_for_interfaces(
 ) -> PortLists:
     """Apply zone overrides without changing the global counts for this sample."""
     if not interfaces:
-        return global_ports
+        return effective_ports(Path(bpf_pin_dir), global_ports)
     tcp_ports, udp_ports = global_ports
     try:
         # Not if_nametoindex(): for a name that is no interface the kernel
@@ -86,47 +87,63 @@ def xdp_ports_for_interfaces(
         raise RuntimeError(f"Cannot resolve selected interface: {exc}") from exc
     tcp_zone = _read_zone_ports(Path(bpf_pin_dir) / "tcp_zone_whitelist", "=IIQQ")
     udp_zone = _read_zone_ports(Path(bpf_pin_dir) / "udp_zone_whitelist", "=I")
-    return (_merge_zone_ports(tcp_ports, tcp_zone, indices),
-            _merge_zone_ports(udp_ports, udp_zone, indices))
+    merged = (_merge_zone_ports(tcp_ports, tcp_zone, indices),
+              _merge_zone_ports(udp_ports, udp_zone, indices))
+    return effective_ports(Path(bpf_pin_dir), merged)
 
 
 def read_nft_ports(nft_family: str, nft_table: str) -> tuple[list[int], list[int]]:
-    """Returns (tcp_ports, udp_ports) from nft sets."""
+    """Read the port sets and temporary listener suspensions in one snapshot."""
     if not shutil.which("nft"):
         raise RuntimeError("nft command not found")
 
-    def _read_set(set_name: str) -> list[int]:
+    def read(*args: str) -> list[dict[str, Any]]:
         try:
-            out = subprocess.check_output(
-                ["nft", "-j", "list", "set", nft_family, nft_table, set_name],
-                stderr=subprocess.DEVNULL,
-            )
+            out = subprocess.check_output(["nft", "-j", "list", *args], stderr=subprocess.DEVNULL)
             data = json.loads(out)
         except (subprocess.CalledProcessError, json.JSONDecodeError, OSError):
             return []
-        ports: set[int] = set()
-        for item in data.get("nftables", []):
-            # `list set` embeds members in set.elem; retain legacy element records.
-            e = item.get("set") or item.get("element")
-            if not e:
-                continue
-            for v in e.get("elem", []):
-                if type(v) is int and 0 < v <= 65535:
-                    ports.add(v)
-        return sorted(ports)
+        return data.get("nftables", []) if isinstance(data, dict) else []
 
-    return _read_set("tcp_ports"), _read_set("udp_ports")
+    def numbers(values: list[Any]) -> set[int]:
+        return {v for v in values if type(v) is int and 0 < v <= 65535}
+
+    entries = read("table", nft_family, nft_table)
+    allowed: dict[str, set[int]] = {"tcp_ports": set(), "udp_ports": set()}
+    suspended: dict[str, set[int]] = {"tcp": set(), "udp": set()}
+    if not entries:
+        # Keep partial visibility on older nft versions that cannot dump the table.
+        for name in allowed:
+            for item in read("set", nft_family, nft_table, name):
+                row = item.get("set") or item.get("element") or {}
+                allowed[name].update(numbers(row.get("elem", [])))
+    for item in entries:
+        row = item.get("set") or item.get("element") or {}
+        if row.get("name") in allowed:
+            allowed[row["name"]].update(numbers(row.get("elem", [])))
+        rule = item.get("rule") or {}
+        if rule.get("chain") != "endpoint_admission" or rule.get("comment") != NFT_SUSPENSION_COMMENT:
+            continue
+        for expr in rule.get("expr", []):
+            match = expr.get("match", {})
+            payload = match.get("left", {}).get("payload", {})
+            proto = payload.get("protocol")
+            if proto in suspended and payload.get("field") == "dport":
+                value = match.get("right")
+                suspended[proto].update(numbers(value.get("set", []) if isinstance(value, dict) else [value]))
+    return sorted(allowed["tcp_ports"] - suspended["tcp"]), sorted(allowed["udp_ports"] - suspended["udp"])
 
 
 def _display_proc_name(
     proc_name: str,
     port: int,
     systemd_socket_map: dict[int, str] | None,
+    protocol: str = "",
 ) -> tuple[str, dict[int, str] | None]:
     if proc_name != "systemd":
         return proc_name, systemd_socket_map
     if systemd_socket_map is None:
-        systemd_socket_map = _build_systemd_socket_map()
+        systemd_socket_map = _build_systemd_socket_map(protocol)
     return systemd_socket_map.get(port, proc_name), systemd_socket_map
 
 
@@ -198,7 +215,7 @@ def lookup_port_procs(proto: str, ports: list[int]) -> dict[int, set[str]]:
 
     for port, inode in port_to_inode.items():
         if port in proc_by_port and inode in inode_map:
-            proc_name, systemd_socket_map = _display_proc_name(inode_map[inode], port, systemd_socket_map)
+            proc_name, systemd_socket_map = _display_proc_name(inode_map[inode], port, systemd_socket_map, proto)
             proc_by_port[port].add(proc_name)
 
     return proc_by_port

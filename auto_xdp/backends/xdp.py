@@ -29,6 +29,7 @@ from auto_xdp.backends.base import BackendStatus, PortBackend
 from auto_xdp.backends.tcp_cache import TcpCacheSizer
 from auto_xdp.abuseipdb import AbuseIPDBSyncer, BpfRiskMaps
 from auto_xdp.bpf import conntrack as linux_conntrack
+from auto_xdp.bpf.gate import ListenerGate
 from auto_xdp.bpf.syscall import map_id, obj_get, probe_inner_map_support
 from auto_xdp.bpf.maps import (
     BpfAclMaps,
@@ -368,6 +369,8 @@ class XdpBackend(PortBackend):
             port_hints_path=str(Path(self.config.BPF_PIN_DIR) / "tcp_fast_ports"),
         )
         self.tcp_cache_map = BpfTcpCacheMap(str(Path(self.config.BPF_PIN_DIR) / "tcp_fast"))
+        root = Path(self.config.BPF_PIN_DIR)
+        self.listener_gate = ListenerGate(root, writable=True) if (root / "lifecycle").exists() else None
         self._endpoint_cache: dict[EndpointKey, EndpointPolicy] = {}
         self._apply_result: ApplyResult | None = None
         self.tcp_map = BpfArrayMap(self.config.TCP_MAP_PATH, _TCP_ENDPOINT_VALUE_FORMAT)
@@ -602,6 +605,18 @@ class XdpBackend(PortBackend):
         )
         return hashlib.sha256(repr(payload).encode()).hexdigest()
 
+    def _surviving_member(
+        self, key: EndpointKey, prior: EndpointPolicy | None, current: EndpointPolicy | None,
+    ) -> bool:
+        """Only a gate-certified strict subset can retain an existing admission."""
+        gate = getattr(self, "listener_gate", None)
+        if (gate is None or prior is None or current is None or not current.allow
+                or key[0] not in {"tcp", "udp"} or not current.instance_id.startswith("net:")
+                or replace(current, instance_id=prior.instance_id) != prior):
+            return False
+        return (set(current.instance_id.split(",")) < set(prior.instance_id.split(","))
+                and gate.current((key[0], key[2])))
+
     def _endpoint_generation(
         self, desired: BackendProjection, endpoint: tuple[str, int], profile: str,
         *, index: _FingerprintIndex | None = None,
@@ -616,6 +631,22 @@ class XdpBackend(PortBackend):
             # authorization is identical, so verified sessions stay valid.
             self._policy_generations[endpoint] = (fingerprint, current[1])
             return current[1]
+        if current is not None and getattr(self, "listener_gate", None) is not None:
+            # Reconstruct the prior roster only for a proven peer departure.
+            # Comparing its full fingerprint also covers ACLs and profile changes.
+            cached = self._endpoint_cache
+            zone, port = endpoint
+            keys = [key for key in desired.endpoint_policies if key[0] == "tcp" and key[2:] == (port, zone)]
+            if keys and all(self._surviving_member(k, cached.get(k), desired.endpoint_policies[k]) for k in keys):
+                prior = replace(desired, endpoint_policies={k: cached[k] for k in keys}, exposure_decisions=[])
+                templates = {d.endpoint.key: d for d in desired.exposure_decisions if d.endpoint.key in prior.endpoint_policies}
+                for key, decision in templates.items():
+                    for instance in cached[key].instance_id.split(","):
+                        prior.exposure_decisions.append(replace(
+                            decision, endpoint=replace(decision.endpoint, instance_id=instance)))
+                if current[0] == self._policy_fingerprint(prior, endpoint, profile):
+                    self._policy_generations[endpoint] = (fingerprint, current[1])
+                    return current[1]
         generation = secrets.randbits(64) or 1
         self._policy_generations[endpoint] = (fingerprint, generation)
         return generation
@@ -1081,7 +1112,9 @@ class XdpBackend(PortBackend):
         try:
             scopes = self.endpoint_map
             epoch = scopes._epoch
-            return (self._pinned_map_id(self.config.TCP_MAP_PATH) != self.tcp_map.map_id()
+            gate = getattr(self, "listener_gate", None)
+            return ((gate is not None and self._pinned_map_id(str(gate.root / "listen_gate")) != gate.ident)
+                    or self._pinned_map_id(self.config.TCP_MAP_PATH) != self.tcp_map.map_id()
                     or self._pinned_map_id(scopes.path) != map_id(scopes.fd)
                     or epoch is None or self._pinned_map_id(epoch.path) != epoch.map_id())
         except OSError:
@@ -1095,6 +1128,10 @@ class XdpBackend(PortBackend):
         if self._risk_maps is not None:
             self._risk_maps.close()
             self._risk_maps = None
+        gate = getattr(self, "listener_gate", None)
+        if gate is not None:
+            gate.close()
+            self.listener_gate = None
         if hasattr(self, "endpoint_map"):
             self.endpoint_map.close()
         if hasattr(self, "tcp_cache_map"):
@@ -1211,6 +1248,9 @@ class XdpBackend(PortBackend):
         native = {(_SCOPE_PROTOCOLS[proto], port) for proto, port in groups}
         if self.is_stale():
             raise RuntimeError("Cannot suspend admission on stale XDP maps")
+        gate = getattr(self, "listener_gate", None)
+        if gate is not None:
+            gate.suspend(groups)
         scopes = self.endpoint_map
         scopes.verify()
         before = {key: value for key, value in scopes.active().items() if self._scope_group(key) in native}
@@ -1926,7 +1966,8 @@ class XdpBackend(PortBackend):
                     changed_groups.update(
                         (_SCOPE_PROTOCOLS[key[0]], key[2])
                         for key in confirmed.keys() | projection.endpoint_policies.keys()
-                        if confirmed.get(key) != projection.endpoint_policies.get(key))
+                        if confirmed.get(key) != projection.endpoint_policies.get(key)
+                        and not self._surviving_member(key, confirmed.get(key), projection.endpoint_policies.get(key)))
                     # Prefix changes live on the projection, not EndpointPolicy.
                     # Close these groups before replacing their protection and
                     # never retain a stale prefix on a failed prepare.

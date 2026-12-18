@@ -706,6 +706,7 @@ xdp_required_map_names() {
 	trusted_ipv6
 	tcp_whitelist
 	endpoint_scopes
+	listen_gate
 	tcp_scope_epoch
 	tcp_fast
 	tcp_fast_ports
@@ -1164,6 +1165,9 @@ with XdpBackend() as backend:
             file=sys.stderr,
         )
         raise SystemExit(1)
+    report = getattr(backend, "last_apply_result", None)
+    if report and any(name.startswith("listener:") for name in report.unconfirmed):
+        raise SystemExit("candidate listener generation changed during policy pre-seed")
     # A live sync can retry isolated cookie failures while other ports serve.
     # A staged generation must be ready before it replaces the current one.
     if backend.syncookie_program_expected:
@@ -1736,6 +1740,19 @@ transactional_reload_xdp() {
         rm -rf "$candidate_dir"
         return 1
     fi
+    # Arm the new generation before taking the candidate inventory. Closing
+    # a service during the interface switch must invalidate both generations.
+    if ! load_listener_observer; then
+        if [[ -e "$live_dir/lifecycle/links/ls_tcp_state" && -e "$live_dir/listen_gate" ]]; then
+            _auto_xdp_warn "Cannot replace live listener enforcement with a weaker candidate."
+            BPF_PIN_DIR="$saved_pin_dir"
+            rm -rf "$candidate_dir"
+            return 1
+        fi
+        # This is a supported XDP mode. Do not add it to the recorded
+        # reason for an unrelated backend activation failure.
+        _auto_xdp_info "Native listener hooks unavailable, using socket diagnostics."
+    fi
     local syncookie_expected=0
     syncookie_program_expected && syncookie_expected=1
     if ! preseed_xdp_candidate_policy "$candidate_dir" "$syncookie_expected"; then
@@ -1861,7 +1878,7 @@ load_tc_egress_dispatch() {
     local name
     local -a load_cmd=(bpftool prog load "$object_path" "$next_pin" type classifier)
     for name in slot_ctx_map profile_ctx_map xdp_runtime_cfg pkt_counters byte_counters pkt_ringbuf evt_budget \
-                endpoint_scopes tcp_whitelist udp_whitelist tcp_zone_whitelist udp_zone_whitelist \
+                endpoint_scopes listen_gate tcp_whitelist udp_whitelist tcp_zone_whitelist udp_zone_whitelist \
                 tc_handler_ctx handler_egress handler_flows tc_profile_handlers tc_tcp_handlers \
                 tc_udp_handlers tc_proto_handlers handler_eg_stats; do
         [[ -e "${BPF_PIN_DIR}/$name" ]] || {
@@ -1904,7 +1921,25 @@ load_tc_egress_dispatch() {
     return 0
 }
 
+load_listener_observer() {
+    local obj_path="" python_root="${PYTHON_LIB_DIR:-${AUTO_XDP_RUNTIME_COMMON_DIR}/..}"
+    local -a options=()
+    obj_path=$(_auto_xdp_first_value LISTENER_OBJ_PATH LISTENER_OBJ_INSTALLED) || return 1
+    [[ -s "$obj_path" && -r /sys/kernel/btf/vmlinux ]] || return 1
+    if [[ ${1:-} == nftables && ! -e "$BPF_PIN_DIR/listen_gate" ]]; then
+        # Do not mount bpffs or require BPF capabilities on nft-only hosts.
+        [[ "$(stat -f -c %T /sys/fs/bpf 2>/dev/null)" == bpf_fs ]] || return 1
+        options+=(--standalone)
+    fi
+    PYTHONPATH="$python_root${PYTHONPATH:+:$PYTHONPATH}" \
+        "${PYTHON3_BIN:-python3}" -c "$AUTO_XDP_PY_MODULE" auto_xdp.bpf.listener \
+        "$BPF_PIN_DIR" "$obj_path" --bpftool "${BPFTOOL_BIN:-bpftool}" "${options[@]}" || return 1
+    _auto_xdp_info "Namespace-scoped listener hooks ready for ${1:-XDP}."
+}
+
 load_sock_state_tracker() {
+    # Compatibility for kernels unable to attach the complete native set.
+    [[ ! -e "$BPF_PIN_DIR/lifecycle/links/ls_tcp_state" ]] || return 0
     local obj_path=""
     local prog_pin="${BPF_PIN_DIR}/sock_state_prog"
     local link_pin="${BPF_PIN_DIR}/sock_state_link"
@@ -1915,7 +1950,7 @@ load_sock_state_tracker() {
     rm -f "${BPF_PIN_DIR}/sock_state_rb"
 
     if [[ ! -f "$obj_path" ]]; then
-        _auto_xdp_warn "sock_state_track.o not found; falling back to proc_connector sync only."
+        _auto_xdp_warn "sock_state_track.o not found; using process events and socket diagnostics."
         return 1
     fi
 

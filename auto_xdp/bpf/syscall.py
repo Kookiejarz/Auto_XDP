@@ -100,6 +100,14 @@ def map_id(fd: int) -> int:
     return _map_info_u32(fd, 4)
 
 
+def tracing_link_id(fd: int, *, tracepoint: bool = False) -> int:
+    """tp_btf pins RAW_TRACEPOINT links, function hooks pin TRACING links."""
+    kind, ident, prog_id = struct.unpack_from("=III", _map_info(fd))
+    if kind != (1 if tracepoint else 2) or not ident or not prog_id:
+        raise OSError("invalid tracing link")
+    return ident
+
+
 def program_id(fd: int) -> int:
     """Return a program's ID; bpf_prog_info shares the type/ID prefix."""
     return _map_info_u32(fd, 4)

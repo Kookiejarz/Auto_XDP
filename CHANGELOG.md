@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 ## Unreleased
 
 ### Added
+- XDP can revoke TCP and UDP admission at socket close, independently of
+  the controller and packet relay. The controller verifies replacements
+  against live socket cookies, holders, systemd units and container bindings.
+  `axdp backend` and dashboard Health show which listener source is active.
+  Upgrade the launcher, controller, BPF programs and maps together and
+  restart once for the new `listen_gate` map and `listener_watch.o`.
 - Running `axdp` without arguments opens the dashboard. Use `axdp stats`
   for the previous statistics report. The installed shortcut can use an
   existing passwordless sudo authorization for `axdp tui` in a terminal.
@@ -49,6 +55,11 @@ All notable changes to this project are documented in this file.
   markers are published before the programs.
 
 ### Fixed
+- Effective port lists reflect a kernel suspension before the next policy
+  update. Reloading a withdrawn grant suspends the affected group before
+  discovery. Identical approved reuseport sockets can continue serving while
+  a peer closes. Published TCP and UDP ports on guarded XDP expire when
+  the controller can no longer refresh runtime evidence.
 - `axdp handler list` and the dashboard verify SYN Cookie against the same
   managed interfaces. Health and Handlers count each loaded module once
   and report the SYN Cookie runtime switch separately.

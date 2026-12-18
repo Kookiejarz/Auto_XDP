@@ -218,7 +218,8 @@ def _draw_events(win: Any, relay: RelayClient, snap: Any, top: int, focused: boo
     notice = (1 if compact else 2) if suppressed else 0
     title = "Recent events" if compact else "Packet events"
     if port_only:
-        title += " / SOCKET EVENTS · global trace"
+        scoped = all(ev.get("scope") == "netns" for ev in relay.events if ev.get("type") == "port_change")
+        title += " / SOCKET EVENTS · " + ("local netns" if scoped else "global trace")
     if dport_filter is not None:
         title += f" / port {dport_filter}"
         if not compact:

@@ -170,6 +170,7 @@ XDP_OBJ_PATH="${CURRENT_LINK}/${XDP_OBJ}"
 SYNCOOKIE_OBJ_PATH="${CURRENT_LINK}/${SYNCOOKIE_OBJ}"
 TC_SYNCOOKIE_OBJ_PATH="${CURRENT_LINK}/${TC_SYNCOOKIE_OBJ}"
 TC_EGRESS_OBJ_PATH="${CURRENT_LINK}/${TC_EGRESS_OBJ}"
+LISTENER_OBJ_PATH="${CURRENT_LINK}/${LISTENER_OBJ}"
 SOCK_STATE_OBJ_PATH="${CURRENT_LINK}/${SOCK_STATE_OBJ}"
 BPFTOOL_BIN="${BPFTOOL_BIN:-}"
 PREFERRED_BACKEND="${REQUESTED_BACKEND}"
@@ -345,6 +346,7 @@ try:
         "auto_xdp.cli", "auto_xdp.admin.cli", "auto_xdp.admin.main",
         "auto_xdp.admin.approval_api", "auto_xdp.discovery.listeners",
         "auto_xdp.discovery.proc_events", "auto_xdp.discovery.sock_state",
+        "auto_xdp.discovery.registry", "auto_xdp.bpf.listener", "auto_xdp.bpf.gate",
         "auto_xdp.discovery.services", "auto_xdp.telemetry.events",
         "auto_xdp.telemetry.relay_client", "auto_xdp.telemetry.traffic",
         "auto_xdp.telemetry.geoip", "auto_xdp.tui.app", "auto_xdp.install_state",
@@ -488,7 +490,7 @@ build_release_payload() {
     install_compiled_bpf_objects() {
         local object source
         for object in "$XDP_OBJ" "$SYNCOOKIE_OBJ" "$TC_SYNCOOKIE_OBJ" \
-                      "$TC_EGRESS_OBJ" "$SOCK_STATE_OBJ"; do
+                      "$TC_EGRESS_OBJ" "$LISTENER_OBJ" "$SOCK_STATE_OBJ"; do
             source="${BUILD_STAGING_DIR}/${object}"
             [[ -f "$source" ]] || continue
             place_file "$source" "${INSTALL_DIR}/${object}" || return 1

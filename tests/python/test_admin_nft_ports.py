@@ -17,13 +17,35 @@ CAPTURED_TCP_SET = b'{"nftables": [{"metainfo": {"version": "1.1.6", "release_na
 
 def _read_ports(tcp_output, udp_output):
     with mock.patch.object(ports.shutil, "which", return_value="/usr/sbin/nft"), \
-         mock.patch.object(ports.subprocess, "check_output", side_effect=[tcp_output, udp_output]) as run:
+         mock.patch.object(ports.subprocess, "check_output", side_effect=[
+             subprocess.CalledProcessError(1, ["nft"]), tcp_output, udp_output]) as run:
         result = ports.read_nft_ports("inet", "auto_xdp")
     assert [call.args[0] for call in run.call_args_list] == [
+        ["nft", "-j", "list", "table", "inet", "auto_xdp"],
         ["nft", "-j", "list", "set", "inet", "auto_xdp", "tcp_ports"],
         ["nft", "-j", "list", "set", "inet", "auto_xdp", "udp_ports"],
     ]
     return result
+
+
+def test_one_snapshot_subtracts_only_the_marked_temporary_suspensions():
+    def suspended(proto, value, comment=ports.NFT_SUSPENSION_COMMENT):
+        return {"rule": {"chain": "endpoint_admission", "comment": comment, "expr": [
+            {"match": {"left": {"payload": {"protocol": proto, "field": "dport"}}, "right": value}},
+            {"counter": {"packets": 0}}, {"drop": None},
+        ]}}
+
+    entries = [
+        {"set": {"name": "tcp_ports", "elem": [22, 53, 443, 8080]}},
+        suspended("tcp", {"set": [443, 8080]}),
+        suspended("udp", 53),
+        suspended("tcp", 22, comment="other"),
+        {"element": {"name": "udp_ports", "elem": [53, 443]}},
+    ]
+    with mock.patch.object(ports.shutil, "which", return_value="/usr/sbin/nft"), \
+         mock.patch.object(ports.subprocess, "check_output", return_value=json.dumps({"nftables": entries})) as run:
+        assert ports.read_nft_ports("inet", "auto_xdp") == ([22, 53], [443])
+    run.assert_called_once_with(["nft", "-j", "list", "table", "inet", "auto_xdp"], stderr=subprocess.DEVNULL)
 
 
 def test_real_nft_116_set_output_includes_tcp_and_udp_ports():

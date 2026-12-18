@@ -13,11 +13,16 @@ from auto_xdp import config as cfg, module_control
 from auto_xdp.admin import config_file, module_runtime
 from auto_xdp.backends import NftablesBackend, PortBackend, XdpBackend
 from auto_xdp.bpf import syncookie
+from auto_xdp.bpf.gate import ListenerGate
 from auto_xdp.config import apply_toml_config, load_toml_config
-from auto_xdp.state import ApplyResult, DesiredState
-from auto_xdp.discovery.listener_check import ListenerCheck, listening_sockets
-from auto_xdp.discovery.listeners import DiscoveryError, container_listing_refresh_in, get_listening_ports
+from auto_xdp.state import ApplyResult, DesiredState, ListenerGroup, ObservedState
+from auto_xdp.discovery.listener_check import ListenerCheck, listening_sockets, sctp_diag_present
+from auto_xdp.discovery.listeners import (
+    DiscoveryError, container_listing_refresh_in, get_listening_ports, invalidate_publications,
+    publication_refresh_in, refresh_groups,
+)
 from auto_xdp.discovery.notifications import NotificationReceiver
+from auto_xdp.discovery.registry import ListenerRegistry
 from auto_xdp.policy import resolve_desired_state
 
 log = logging.getLogger(__name__)
@@ -32,14 +37,9 @@ TRUSTED_SRC_IPS = cfg.TRUSTED_SRC_IPS
 # Without this, busy systems (containers, cron storms) never see a quiet window
 # longer than DEBOUNCE_SECONDS and sync stalls for tens of seconds.
 DEBOUNCE_MAX_WAIT_SECONDS = 1.0
-# A full discovery/reconcile is the safety net for missed proc/socket events.
-# Event-triggered reconciles also perform a full discovery, so this interval is
-# the maximum time the daemon may go without re-reading the system state.
+# Group-specific events must never postpone the complete safety inventory.
 FULL_RECONCILE_INTERVAL_SECONDS = 30.0
-# How often the socket tables are read for listeners that came or went with
-# no event of their own (a late UDP bind, any listener under nftables). A
-# listener counts after two readings, so it is noticed within two intervals
-# (ListenerCheck spaces out reconciles it requests back to back).
+# Only uninstrumented protocols and adaptive queue pressure use this tick.
 LISTENER_CHECK_INTERVAL_SECONDS = 1.0
 # A reconcile that failed or could not be confirmed is retried on its own, at
 # first after the debounce delay and then with doubling pauses up to the full
@@ -74,14 +74,23 @@ def sync_once(
     explain: bool = False,
     *,
     config: cfg.ConfigSnapshot | None = None,
+    previous: ObservedState | None = None,
+    groups: set[ListenerGroup] | None = None,
 ) -> dict[str, object]:
     started = time.monotonic()
     if config is None:
         config = cfg.snapshot_config()
-    observed = observe_system_state(config=config)
+    effective_mode = mode or config.POLICY_MODE
+    gate = getattr(backend, "listener_gate", None) if effective_mode == "enforce" and not dry_run else None
+    if previous is None or not groups:
+        groups = None
+    serials = gate.snapshot(groups) if isinstance(gate, ListenerGate) else None
+    if groups and previous is not None:
+        observed = refresh_groups(previous, groups, config=config)
+    else:
+        observed = observe_system_state(config=config)
     desired = resolve_desired_state(observed, config=config)
     result = None
-    effective_mode = mode or config.POLICY_MODE
     if effective_mode not in {"observe", "audit", "enforce"}:
         raise ValueError(f"Unsupported policy mode: {effective_mode}")
     if explain or desired.exposure_decisions:
@@ -111,9 +120,13 @@ def sync_once(
     else:
         if backend is None:
             raise RuntimeError("an enforcement backend is required in enforce mode")
+        if isinstance(gate, ListenerGate):
+            gate.prepare(observed)
         result = backend.reconcile(desired, dry_run, observed)
         backend.last_apply_result = result
         if isinstance(result, ApplyResult):
+            if serials is not None and isinstance(gate, ListenerGate):
+                gate.confirm(serials, observed, desired, result)
             for failure in result.failures:
                 log.error("Apply failed stage=%s resource=%s operation=%s reason=%s",
                           failure.operation.stage, failure.operation.resource,
@@ -126,8 +139,8 @@ def sync_once(
                 log.warning("Applied state unconfirmed %s: %s", resource, reason)
     elapsed = time.monotonic() - started
     log.info(
-        "reconciliation mode=%s elapsed_ms=%.3f endpoints=%d authorized_endpoints=%d",
-        effective_mode, elapsed * 1000, len(desired.exposure_decisions),
+        "reconciliation mode=%s elapsed_ms=%.3f scope=%s endpoints=%d authorized_endpoints=%d",
+        effective_mode, elapsed * 1000, sorted(groups) if groups else "full", len(desired.exposure_decisions),
         sum(policy.allow for policy in desired.endpoint_policies.values()),
     )
     return {
@@ -264,16 +277,19 @@ def watch(
     first_event_t: float | None = None
     immediate = False
     last_reconcile_t: float | None = None
+    last_full_t: float | None = None
     apply_retry_at: float | None = None
     apply_retry_delay: float | None = None
     last_stale_check_t = 0.0
     container_refresh_at: float | None = None
+    publication_event_at: float | None = None
     last_conntrack_check_t: float | None = None
     conntrack_check_interval = CONNTRACK_CHECK_INTERVAL_SECONDS
     reload_requested = False
     last_verification_t: float | None = None
     notifications = NotificationReceiver(cfg.RINGBUF_SOCKET_PATH, monotonic=monotonic)
     listener_check = ListenerCheck(lambda **options: listening_sockets(**options), monotonic=monotonic)
+    registry = ListenerRegistry(monotonic)
     next_listener_check = monotonic() + LISTENER_CHECK_INTERVAL_SECONDS
 
     def _on_sighup(signum: int, frame: object) -> None:
@@ -283,24 +299,54 @@ def watch(
 
     previous_sighup = signal.signal(signal.SIGHUP, _on_sighup)
 
-    def _sync(config: cfg.ConfigSnapshot | None = None) -> dict[str, object]:
+    def _suspend() -> None:
+        if backend is None or dry_run or not registry.pending:
+            return
+        try:
+            registry.suspend(backend)
+        except (OSError, RuntimeError) as exc:
+            log.error("Pre-discovery revocation failed: %s", exc)
+            if isinstance(backend, XdpBackend) and backend.is_stale():
+                raise
+            # Still attempt the ordinary revoke-first reconciliation.
+
+    def _sync(
+        config: cfg.ConfigSnapshot | None = None, *,
+        delta: tuple[ObservedState, set[ListenerGroup]] | None = None,
+    ) -> dict[str, object]:
         nonlocal container_refresh_at
-        listener_check.reconcile_started()
-        if config is not None:
+        _suspend()
+        if not registry.native:
+            sockets = listener_check.reconcile_started(require_sctp=registry.tracks_sctp)
+            if not registry.pending:
+                registry.compare(sockets)
+                _suspend()
+        if delta is not None:
+            report = sync_once(backend, dry_run, mode=mode, explain=explain, config=config,
+                               previous=delta[0], groups=delta[1])
+        elif config is not None:
             report = sync_once(backend, dry_run, mode=mode, explain=explain, config=config)
         elif mode is None and not explain:
             report = sync_once(backend, dry_run)
         else:
             report = sync_once(backend, dry_run, mode=mode, explain=explain)
-        if report and not dry_run and getattr(backend, "name", None) == BACKEND_XDP:
+        if report and not dry_run and backend is not None:
             desired = report.get("desired")
-            if isinstance(desired, DesiredState):
+            observed = report.get("observed")
+            result = report.get("apply_result")
+            if (isinstance(desired, DesiredState) and isinstance(observed, ObservedState)
+                    and isinstance(result, ApplyResult)):
+                registry.remember(observed, desired, result)
+            if isinstance(desired, DesiredState) and getattr(backend, "name", None) == BACKEND_XDP:
                 listener_check.watch_accept_queues(
                     desired.adaptive_cookie_ports(), set(desired.tcp_accept_pressure_until))
         # A round that reused a container listing may have missed a container
         # that the events behind it announced; no further event will follow.
-        stale_for = container_listing_refresh_in()
-        container_refresh_at = None if stale_for is None else monotonic() + stale_for
+        if delta is None:
+            stale_for = publication_refresh_in()
+            if stale_for is None and not registry.native:
+                stale_for = container_listing_refresh_in()
+            container_refresh_at = None if stale_for is None else monotonic() + stale_for
         return report
 
     def _retry(retried: bool) -> float:
@@ -312,6 +358,8 @@ def watch(
         else:
             apply_retry_delay = min(max(apply_retry_delay * 2, APPLY_RETRY_MIN_SECONDS),
                                     APPLY_RETRY_MAX_SECONDS)
+        if registry.pending:
+            apply_retry_delay = min(apply_retry_delay, APPLY_RETRY_MIN_SECONDS)
         apply_retry_at = monotonic() + apply_retry_delay
         return apply_retry_delay
 
@@ -355,20 +403,32 @@ def watch(
             now = monotonic()
             initial = last_reconcile_t is None
             timeout = 1.0
-            if last_reconcile_t is not None:
-                timeout = min(timeout, max(0.0, FULL_RECONCILE_INTERVAL_SECONDS - (now - last_reconcile_t)))
+            if last_full_t is not None:
+                timeout = min(timeout, max(0.0, FULL_RECONCILE_INTERVAL_SECONDS - (now - last_full_t)))
             if last_event_t is not None and first_event_t is not None:
                 timeout = min(timeout, max(0.0, min(
                     cfg.DEBOUNCE_SECONDS - (now - last_event_t),
                     DEBOUNCE_MAX_WAIT_SECONDS - (now - first_event_t),
                 )))
-            for due_at in (apply_retry_at, container_refresh_at, next_listener_check):
+            for due_at in (apply_retry_at, container_refresh_at, publication_event_at, next_listener_check,
+                           registry.next_check, registry.due):
                 if due_at is not None:
                     timeout = min(timeout, max(0.0, due_at - now))
             if immediate:
                 timeout = 0.0
             notification = None if initial else notifications.wait(timeout)
-            if notification is not None:
+            registry.source(getattr(notifications, "native", False) is True and backend is not None and not dry_run)
+            if notification is not None and notification.publication and publication_event_at is None:
+                # Network rules can precede the runtime's running flag. Coalesce
+                # a transaction without deferring it indefinitely under churn.
+                publication_event_at = monotonic() + 0.25
+            if notification is not None and notification.lost:
+                registry.lost(kernel_gate=isinstance(backend, XdpBackend))
+                immediate = True
+            elif notification is not None and notification.changes:
+                if registry.events(notification.changes, kernel_gate=isinstance(backend, XdpBackend)):
+                    immediate = True
+            if notification is not None and notification.full:
                 first_event_t = (notification.first_seen if first_event_t is None
                                  else min(first_event_t, notification.first_seen))
                 last_event_t = notification.last_seen
@@ -395,6 +455,8 @@ def watch(
                     logging.getLogger().setLevel(_lvl)
                     log.setLevel(_lvl)
                 _new_resources = cfg.snapshot_config()
+                if not dry_run and (mode or cfg.POLICY_MODE) == "enforce":
+                    registry.grants_changed(_new_resources)
                 _backend_stale = (
                     cfg.BPF_PIN_DIR != _old_pin_dir
                     # XDP applies ICMP changes during reconciliation. Other
@@ -420,21 +482,32 @@ def watch(
 
             # Observe/audit can run without root or an installed backend.
             needs_backend = (mode or cfg.POLICY_MODE) not in {"observe", "audit"}
-            if not needs_backend and backend is not None:
-                backend.close()
-                backend = None
+            if not needs_backend and (backend is not None or registry.next_check is not None or registry.pending):
+                if backend is not None:
+                    backend.close()
+                    backend = None
+                registry = ListenerRegistry(monotonic)
+                if hasattr(notifications, "arm_lifecycle"):
+                    notifications.arm_lifecycle(None)
 
-            if control is not None and not initial:
+            if not immediate and registry.poll(listening_sockets):
+                immediate = True
+
+            priority = registry.pending and (immediate or registry.due is not None)
+            if control is not None and not initial and not priority:
                 module_control.poll(control, _apply_module)
                 notifications.arm_control(control.listener if control.pending is None else None)
 
-            if monotonic() >= next_listener_check:
+            if not priority and monotonic() >= next_listener_check:
                 next_listener_check = monotonic() + LISTENER_CHECK_INTERVAL_SECONDS
-                if listener_check.changed():
+                if registry.native:
+                    if registry.auxiliary(listening_sockets, sctp=sctp_diag_present()):
+                        immediate = True
+                elif listener_check.changed():
                     immediate = True
 
             now = monotonic()
-            if (not dry_run and isinstance(backend, XdpBackend)
+            if (not priority and not dry_run and isinstance(backend, XdpBackend)
                     and backend.poll_tcp_cache(now) is True):
                 immediate = True
             event_due = immediate or (
@@ -445,12 +518,23 @@ def watch(
             )
             retry_due = apply_retry_at is not None and now >= apply_retry_at
             refresh_due = container_refresh_at is not None and now >= container_refresh_at
-            if (event_due or retry_due or refresh_due or last_reconcile_t is None
-                    or now - last_reconcile_t >= FULL_RECONCILE_INTERVAL_SECONDS):
-                log.debug("Sync triggered by %s.", "startup" if initial else "event" if event_due else
-                          "apply retry" if retry_due else
+            if publication_event_at is not None and now >= publication_event_at:
+                publication_event_at = None
+                invalidate_publications()
+                refresh_due = True
+            delta_due = registry.due is not None and now >= registry.due
+            full_due = last_full_t is None or now - last_full_t >= FULL_RECONCILE_INTERVAL_SECONDS
+            if event_due or retry_due or refresh_due or full_due or delta_due:
+                delta = registry.take_delta()
+                if (not delta_due or event_due or retry_due or refresh_due or full_due
+                        or first_event_t is not None or backend is None):
+                    delta = None
+                log.debug("Sync triggered by %s.", "startup" if initial else "socket delta" if delta else
+                          "event" if event_due else "apply retry" if retry_due else
                           "aged container listing" if refresh_due else "periodic safety check")
-                apply_retry_at = container_refresh_at = None
+                apply_retry_at = None
+                if delta is None:
+                    container_refresh_at = None
                 retried = retry_due and not event_due
                 # Consume only this round's hints; the receiver retains new ones during apply.
                 last_event_t = first_event_t = None
@@ -463,21 +547,29 @@ def watch(
                         # A dry run writes nothing, the blocklist included.
                         if not dry_run and hasattr(backend, "start_background_refresh"):
                             backend.start_background_refresh()
+                        if not dry_run and hasattr(notifications, "arm_lifecycle"):
+                            gate = getattr(backend, "listener_gate", None)
+                            root = gate.root if isinstance(gate, ListenerGate) else None
+                            if isinstance(backend, NftablesBackend):
+                                observer = Path(cfg.BPF_PIN_DIR)
+                                if (observer / "lifecycle").is_dir():
+                                    root = observer
+                            notifications.arm_lifecycle(root)
                         log.info("Backend initialized.")
                     except (OSError, RuntimeError) as exc:
                         log.error("Failed to open backend: %s. Retrying in 5s...", exc)
                         if backend is not None:
                             backend.close()
                             backend = None
-                        last_reconcile_t = monotonic()
+                        last_reconcile_t = last_full_t = monotonic()
                         apply_retry_at = last_reconcile_t + 5.0
                         apply_retry_delay = None
                         continue
                 try:
-                    _sync()
+                    _sync(delta=delta)
                 except DiscoveryError as exc:
                     delay = _retry(retried)
-                    log.error("Discovery failed (%s), keeping existing policy and retrying in %.1fs.", exc, delay)
+                    log.error("Discovery failed (%s), keeping existing policy after revocations and retrying in %.1fs.", exc, delay)
                     continue
                 except (OSError, RuntimeError) as exc:
                     if backend is not None:
@@ -488,6 +580,8 @@ def watch(
                     continue
                 finally:
                     last_reconcile_t = monotonic()
+                    if delta is None:
+                        last_full_t = last_reconcile_t
 
                 result = getattr(backend, "last_apply_result", None)
                 read_back = False

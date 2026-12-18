@@ -455,6 +455,15 @@ print(struct.unpack_from("<Q", raw, int(sys.argv[1]))[0])
 # Tests
 # ---------------------------------------------------------------------------
 
+test_listener_lifecycle() {
+    clang -O2 -g -target bpf -mcpu=v3 -fno-stack-protector "${_include_args[@]}" \
+        -c "$REPO_ROOT/bpf/listener_watch.c" -o "$_RUN_DIR/listener.o" || return 1
+    PYTHONPATH="$REPO_ROOT" RUN_STATE_DIR="$_RUN_DIR" PYTHON_LIB_DIR="$REPO_ROOT" \
+        XDP_OBJ_PATH="$_XDP_OBJ" IFACES="$_VETH" \
+        python3 "$REPO_ROOT/tests/python/kernel_listener_lifecycle.py" \
+        "$_PIN_DIR" "$_RUN_DIR" "$_NS" "$_HOST_IP" "$_HOST_IP6"
+}
+
 test_attach() {
     [[ -f "$_PIN_DIR/prog" ]] || { echo "prog pin missing after load"; return 1; }
 
@@ -1117,7 +1126,7 @@ test_minecraft_profile_dataplane() {
     local name
     local -a dispatcher_load=(bpftool prog load "$egress_obj" "$_PIN_DIR/tc_egress_dispatch_test" type classifier)
     for name in slot_ctx_map profile_ctx_map xdp_runtime_cfg pkt_counters byte_counters pkt_ringbuf evt_budget \
-                endpoint_scopes tcp_whitelist udp_whitelist tcp_zone_whitelist udp_zone_whitelist \
+                endpoint_scopes listen_gate tcp_whitelist udp_whitelist tcp_zone_whitelist udp_zone_whitelist \
                 tc_handler_ctx handler_egress handler_flows tc_profile_handlers tc_tcp_handlers \
                 tc_udp_handlers tc_proto_handlers handler_eg_stats; do
         dispatcher_load+=(map name "$name" pinned "$_PIN_DIR/$name")

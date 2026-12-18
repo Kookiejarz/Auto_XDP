@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 import json
 import logging
 import select
@@ -10,7 +11,9 @@ import socket
 import threading
 import time
 
+from auto_xdp.bpf.listener import MAX_DIRTY, Change, Group, ListenerFeed
 from auto_xdp.discovery.proc_events import open_proc_connector
+from auto_xdp.discovery.publications import drain_publications, open_publications
 from auto_xdp.telemetry.relay_client import MAX_MESSAGE_BYTES, MAX_READS_PER_POLL, PORT_CHANGES_ONLY
 
 log = logging.getLogger(__name__)
@@ -71,6 +74,10 @@ class Notification:
     first_seen: float
     last_seen: float
     immediate: bool
+    changes: tuple[Change, ...] = ()
+    full: bool = True
+    publication: bool = False
+    lost: bool = False
 
 
 class NotificationReceiver:
@@ -79,6 +86,8 @@ class NotificationReceiver:
         self._monotonic = monotonic
         self._condition = threading.Condition()
         self._pending: Notification | None = None
+        self._root: Path | None = None
+        self._native = False
         self._control_listener: socket.socket | None = None
         self._control_ready = False
         self._error: Exception | None = None
@@ -111,13 +120,38 @@ class NotificationReceiver:
             # A full channel already carries a wake; a closed one is shutting down.
             pass
 
-    def _notify(self, *, immediate: bool) -> None:
+    @property
+    def native(self) -> bool:
+        with self._condition:
+            return self._native
+
+    def arm_lifecycle(self, root: Path | None) -> None:
+        """The reader thread exclusively owns the ring and its descriptors."""
+        with self._condition:
+            if root == self._root:
+                return
+            self._root = root
+            self._native = False
+        self.wake()
+
+    def _notify(
+        self, *, immediate: bool, changes: dict[Group, Change] | None = None, publication: bool = False,
+        lost: bool = False,
+    ) -> None:
         with self._condition:
             now = self._monotonic()
             previous = self._pending
+            pending = {c.group: c for c in previous.changes} if previous else {}
+            for group, change in (changes or {}).items():
+                pending[group] = change.after(pending.get(group))
+            overflow = len(pending) > MAX_DIRTY
             self._pending = Notification(
                 previous.first_seen if previous is not None else now,
-                now, immediate or (previous.immediate if previous is not None else False),
+                now, immediate or overflow or (previous.immediate if previous else False),
+                () if overflow else tuple(pending.values()),
+                (changes is None and not publication) or overflow or (previous.full if previous else False),
+                publication or (previous.publication if previous else False),
+                lost or overflow or (previous.lost if previous else False),
             )
             self._condition.notify()
 
@@ -137,18 +171,45 @@ class NotificationReceiver:
             return pending
 
     def _run(self) -> None:
-        nl = relay = None
+        nl = relay = publications = None
+        feed: ListenerFeed | None = None
+        next_open = next_check = 0.0
         relay_pending = bytearray()
-        next_netlink = next_relay = 0.0
+        next_netlink = next_relay = next_publication = 0.0
         try:
             while not self._stop.is_set():
                 now = self._monotonic()
+                with self._condition:
+                    root = self._root
+                if feed and feed.root != root:
+                    feed.close()
+                    feed = None
+                    next_open = 0.0
+                if root is not None and feed is None and now >= next_open:
+                    next_open = now + EVENT_SOURCE_RETRY_INTERVAL_SECONDS
+                    try:
+                        feed = ListenerFeed(root)
+                    except (OSError, ValueError) as exc:
+                        log.warning("Listener hooks unavailable, using socket diagnostics: %s", exc)
+                    else:
+                        if relay is not None:
+                            relay.close()
+                            relay = None
+                            relay_pending.clear()
+                        with self._condition:
+                            self._native = self._root == root
+                        next_check = now + 1
+                        log.info("Listener hooks ready: netns=%d pins=%s lost=%d", feed.netns, root, feed.lost)
+                        self._notify(immediate=True)
+                if root is not None and publications is None and now >= next_publication:
+                    next_publication = now + 30
+                    publications = open_publications()
                 if nl is None and now >= next_netlink:
                     next_netlink = now + EVENT_SOURCE_RETRY_INTERVAL_SECONDS
                     nl = open_proc_connector()
                     if nl is not None:
                         self._notify(immediate=True)
-                if relay is None and now >= next_relay:
+                if feed is None and relay is None and now >= next_relay:
                     next_relay = now + EVENT_SOURCE_RETRY_INTERVAL_SECONDS
                     relay = _open_relay_client(self._relay_path)
                     if relay is not None:
@@ -156,7 +217,7 @@ class NotificationReceiver:
                         # A reconnect can hide changes made during the gap.
                         self._notify(immediate=True)
 
-                readers = [self._wake_reader, *[sock for sock in (nl, relay) if sock is not None]]
+                readers = [self._wake_reader, *[sock for sock in (nl, relay, feed, publications) if sock is not None]]
                 with self._condition:
                     control = self._control_listener
                 if control is not None:
@@ -165,10 +226,10 @@ class NotificationReceiver:
                     ready, _, _ = select.select(readers, [], [], 0.2)
                 except OSError as exc:
                     log.warning("Notification polling failed (%s); reconnecting.", exc)
-                    for sock in (nl, relay):
+                    for sock in (nl, relay, publications):
                         if sock is not None:
                             sock.close()
-                    nl = relay = None
+                    nl = relay = publications = None
                     relay_pending.clear()
                     next_netlink = next_relay = self._monotonic() + EVENT_SOURCE_RETRY_INTERVAL_SECONDS
                     self._notify(immediate=True)
@@ -186,6 +247,36 @@ class NotificationReceiver:
                     self._wake_reader.recv(4096)
                     self._notify(immediate=True)
 
+                if feed is not None:
+                    try:
+                        changes: dict[Group, Change] = {}
+                        lost = False
+                        if feed in ready:
+                            changes, lost = feed.drain()
+                        if now >= next_check:
+                            next_check = now + 1
+                            lost |= feed.check_loss(verify=True)
+                        if lost:
+                            log.warning("Listener event loss, rebuilding inventory (kernel lost=%d)", feed.lost)
+                            self._notify(immediate=True, lost=True)
+                        elif changes:
+                            self._notify(immediate=False, changes=changes)
+                    except (OSError, ValueError) as exc:
+                        log.warning("Lost listener source, resuming socket diagnostics: %s", exc)
+                        feed.close()
+                        feed = None
+                        next_open = now + EVENT_SOURCE_RETRY_INTERVAL_SECONDS
+                        with self._condition:
+                            self._native = False
+                        self._notify(immediate=True, lost=True)
+                if publications is not None and publications in ready:
+                    try:
+                        if drain_publications(publications):
+                            self._notify(immediate=False, publication=True)
+                    except OSError:
+                        publications.close()
+                        publications = None
+                        self._notify(immediate=False, publication=True)
                 if nl is not None and nl in ready:
                     try:
                         if nl.drain():
@@ -213,6 +304,6 @@ class NotificationReceiver:
                 self._error = exc
                 self._condition.notify()
         finally:
-            for owned_socket in (nl, relay):
+            for owned_socket in (nl, relay, feed, publications):
                 if owned_socket is not None:
                     owned_socket.close()

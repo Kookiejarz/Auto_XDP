@@ -287,7 +287,7 @@ _remove_obsolete_install_layout() {
     local -a obsolete_root=(
         python handlers xdp_required_maps.txt xdp_map_abi.txt xdp_firewall.o xdp_syncookie.o
         tc_syncookie_handoff.o minecraft_egress.o tc_egress_dispatch.o
-        sock_state_track.o auto_xdp_runtime_common.sh auto_xdp_bpf_helpers.py
+        listener_watch.o sock_state_track.o auto_xdp_runtime_common.sh auto_xdp_bpf_helpers.py
         xdp_port_sync.py pkt_relay.py axdp auto_xdp_start.sh release.json
     )
     for path in "${obsolete_root[@]}"; do

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from auto_xdp.admin.detect import detect_backend as _detect_backend_impl
 from auto_xdp.admin.detect import iface_xdp_state as _iface_xdp_state
+from auto_xdp.bpf.listener import ListenerStatus, listener_status
 from auto_xdp.install_state import (
     XDP_ATTEMPT_UNFINISHED,
     fallback_origin as _fallback_origin,
@@ -48,6 +49,7 @@ class BackendReport:
     unprotected_interfaces: list[str] = field(default_factory=list)
     interface_discovery_error: str | None = None
     fallback_origin: str | None = None
+    listeners: ListenerStatus = ListenerStatus("inactive")
 
 
 def _load_env_file(path: Path) -> dict[str, str]:
@@ -519,6 +521,9 @@ def collect_backend_report(ctx: RuntimeContext) -> BackendReport:
     if backend == "xdp" and machine.get("selection") == "auto" and (unprotected or discovery_error):
         healthy = False
 
+    listeners = listener_status(ctx.bpf_pin_dir, backend)
+    if listeners.source == "unverified":
+        healthy = False
     return BackendReport(
         backend=backend,
         preferred_backend=preferred_backend,
@@ -538,6 +543,7 @@ def collect_backend_report(ctx: RuntimeContext) -> BackendReport:
         release=release,
         install_transition=transition_state,
         interface_details=details,
+        listeners=listeners,
         unprotected_interfaces=unprotected,
         interface_discovery_error=discovery_error,
         # A choice recorded for another preferred_backend no longer binds the launcher.
@@ -578,6 +584,7 @@ def render_backend_text(report: BackendReport) -> str:
             f"Interfaces: {interfaces}",
             f"XDP mode  : {report.xdp_mode}",
             f"XDP attach: {xdp_attach}",
+            f"Listeners : {report.listeners.label}",
         ]
     for name, reason in sorted(report.degraded.items()):
         lines.append(f"Degraded  : {name} ({reason})")
@@ -626,6 +633,7 @@ def render_backend_json(report: BackendReport) -> str:
             "release": report.release,
             "install_transition": report.install_transition,
             "interface_details": report.interface_details,
+            "listeners": report.listeners._asdict(),
             "unprotected_interfaces": report.unprotected_interfaces,
             "interface_discovery_error": report.interface_discovery_error,
         },

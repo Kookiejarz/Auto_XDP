@@ -187,6 +187,7 @@ _DEFAULT_XDP_REQUIRED_MAP_NAMES = (
     "prog",
     "tcp_whitelist",
     "endpoint_scopes",
+    "listen_gate",
     "tcp_scope_epoch",
     "tcp_fast",
     "tcp_fast_ports",

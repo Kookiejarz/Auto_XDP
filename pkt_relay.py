@@ -22,7 +22,6 @@ import fcntl
 import json
 import itertools
 import logging
-import mmap
 import os
 import platform
 import queue
@@ -36,6 +35,7 @@ import threading
 import time
 import uuid
 
+from auto_xdp.bpf.ring import RingReader
 from auto_xdp.bpf.syscall import obj_get
 from auto_xdp.config import load_toml_config
 from auto_xdp.discovery.sock_state import SOCK_STATE_EVENT_SIZE, SockStateReader
@@ -71,14 +71,6 @@ EVENT_BROADCAST_BATCH = 256
 # ponytail: replay is a bounded sample; use incremental replay only if a full
 # retained history becomes a requirement. Fits the client's bounded poll loop.
 MAX_HISTORY_BYTES = 512 * 1024
-
-PAGE_SIZE = mmap.PAGESIZE
-
-# ring buffer record constants
-
-_BUSY_BIT    = 1 << 31
-_DISCARD_BIT = 1 << 30
-_HDR_SZ      = 8               # u32 hdr + u32 pad
 
 _PKT_EVENT_SIZE = PACKET_EVENT_V1_SIZE  # retained import compatibility
 _AF_INET        = 2
@@ -230,73 +222,12 @@ log = logging.getLogger(__name__)
 
 # ring buffer reader
 
-class RingBufReader:
-    """Consumes a pinned BPF_MAP_TYPE_RINGBUF via mmap."""
-
+class RingBufReader(RingReader):
     def __init__(
-        self,
-        pin_path: str,
-        max_entries: int = RINGBUF_MAX_ENTRIES,
+        self, pin_path: str, max_entries: int = RINGBUF_MAX_ENTRIES,
         event_size: int | tuple[int, ...] = PACKET_EVENT_SIZES,
     ) -> None:
-        self._max = max_entries
-        self._mask = max_entries - 1
-        self._event_size = event_size
-        self.invalid_records = 0
-        self._fd = obj_get(pin_path)
-
-        # Consumer page: read+write — we store the consumer position here.
-        self._consumer = mmap.mmap(
-            self._fd, PAGE_SIZE, access=mmap.ACCESS_WRITE, offset=0
-        )
-        # Producer page: read-only — kernel updates producer position here.
-        self._producer = mmap.mmap(
-            self._fd, PAGE_SIZE, access=mmap.ACCESS_READ, offset=PAGE_SIZE
-        )
-        # Data area: double-mapped (2 × max_entries) so wraparound is transparent.
-        self._data = mmap.mmap(
-            self._fd, 2 * max_entries, access=mmap.ACCESS_READ, offset=2 * PAGE_SIZE
-        )
-
-    def _cpos(self) -> int:
-        return struct.unpack_from("<Q", self._consumer, 0)[0]
-
-    def _ppos(self) -> int:
-        return struct.unpack_from("<Q", self._producer, 0)[0]
-
-    def _set_cpos(self, pos: int) -> None:
-        struct.pack_into("<Q", self._consumer, 0, pos)
-
-    def drain(self):
-        cpos = self._cpos()
-        ppos = self._ppos()
-
-        while cpos != ppos:
-            off = cpos & self._mask
-            (hdr,) = struct.unpack_from("<I", self._data, off)
-
-            if hdr & _BUSY_BIT:
-                break
-
-            data_len = hdr & ~(_BUSY_BIT | _DISCARD_BIT)
-            if not (hdr & _DISCARD_BIT):
-                sizes = self._event_size if isinstance(self._event_size, tuple) else (self._event_size,)
-                if data_len in sizes:
-                    yield bytes(self._data[off + _HDR_SZ: off + _HDR_SZ + data_len])
-                else:
-                    self.invalid_records = getattr(self, "invalid_records", 0) + 1
-
-            cpos += _HDR_SZ + ((data_len + 7) & ~7)
-            self._set_cpos(cpos)
-
-    def fileno(self) -> int:
-        return self._fd
-
-    def close(self) -> None:
-        self._consumer.close()
-        self._producer.close()
-        self._data.close()
-        os.close(self._fd)
+        super().__init__(pin_path, max_entries, event_size)
 
 
 # relay server
@@ -562,17 +493,20 @@ class RelayServer:
     def _connect_sock_state(self) -> None:
         if self._ss is not None or self._ss_pin is None:
             return
+        monitor = os.path.join(os.path.dirname(self._ss_pin), "lifecycle", "ls_monitor")
+        scoped = os.path.exists(monitor)
         try:
-            rb = RingBufReader(self._ss_pin, SOCK_STATE_RB_MAX_ENTRIES, SOCK_STATE_EVENT_SIZE)
+            rb = RingBufReader(monitor if scoped else self._ss_pin,
+                               SOCK_STATE_RB_MAX_ENTRIES, SOCK_STATE_EVENT_SIZE)
         except OSError:
             return
-        if not os.path.exists(SOCK_STATE_LINK_PIN_PATH):
+        if not scoped and not os.path.exists(SOCK_STATE_LINK_PIN_PATH):
             self._ss_perf_fds = attach_tracepoint(SOCK_STATE_PROG_PIN_PATH, SOCK_STATE_TRACEPOINT)
             if not self._ss_perf_fds:
                 rb.close()
                 return
         self._ss = SockStateReader(rb)
-        log.info("sock_state_rb opened; port_change events enabled.")
+        log.info("Socket monitor opened (%s).", "netns" if scoped else "legacy")
 
     def _connect_packet_ring(self) -> None:
         if self._rb is not None or self._rb_pin is None:
