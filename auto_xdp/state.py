@@ -10,6 +10,45 @@ from auto_xdp.config import ConfigSnapshot, snapshot_config
 
 _ValueT = TypeVar("_ValueT")
 EndpointKey = tuple[str, str, int, str]
+# Protocol, port, exposed addresses and socket cookie (inode fallback). Only sockets
+# that can be rechecked independently of process / container discovery.
+ListeningSocket = tuple[str, int, tuple[str, ...], int]
+
+
+ListenerGroup = tuple[str, int]
+
+
+@dataclass(frozen=True)
+class SocketHolder:
+    """One representative descriptor and the resolver evidence of its holder."""
+
+    pid: int
+    fd: int
+    name: str
+    unit: str
+    container_id: str
+
+
+@dataclass(frozen=True)
+class SocketIdentity:
+    """One socket, even when shared by several processes or dual stack."""
+
+    netns: int
+    cookie: int
+    inode: int
+    addresses: tuple[str, ...]
+    holders: tuple[SocketHolder, ...]
+    connected: bool = False
+
+    @property
+    def owners(self) -> tuple[int, ...]:
+        return tuple(holder.pid for holder in self.holders)
+
+    @property
+    def instance_id(self) -> str:
+        if self.cookie:
+            return f"net:{self.netns}:socket:{self.cookie}"
+        return str(self.inode)
 
 
 @dataclass(frozen=True)
@@ -46,7 +85,7 @@ class RuntimeEndpoint:
     container_id: str = ""
     container_name: str = ""
     container_labels: dict[str, str] = field(default_factory=dict)
-    # Socket inode (Linux) or pid/fd pair (fallback), used to distinguish a
+    # Namespace + socket cookie (Linux) or inode/pid/fd fallback distinguish a
     # restarted listener even when debounce hides the closed intermediate state.
     instance_id: str = ""
     process_name: str = ""
@@ -79,6 +118,9 @@ class ObservedState:
     udp_sock_opts: dict[int, frozenset[str]] = field(default_factory=dict)
     endpoints: list[RuntimeEndpoint] = field(default_factory=list)
     tcp_accept_pressure: set[int] = field(default_factory=set)
+    listener_sockets: set[ListeningSocket] = field(default_factory=set)
+    sockets: dict[ListenerGroup, list[SocketIdentity]] = field(default_factory=dict)
+    publication_deadlines: dict[ListenerGroup, int] = field(default_factory=dict)
 
 
 @dataclass

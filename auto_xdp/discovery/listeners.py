@@ -1,6 +1,7 @@
 """Port discovery: SOCK_DIAG netlink on Linux, psutil fallback elsewhere."""
 from __future__ import annotations
 
+import errno
 import importlib
 import ipaddress
 import json
@@ -14,11 +15,12 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from types import ModuleType
 
 from auto_xdp import config as cfg
-from auto_xdp.state import ObservedState, RuntimeEndpoint
+from auto_xdp.state import ListenerGroup, ObservedState, RuntimeEndpoint, SocketHolder, SocketIdentity
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +47,7 @@ _INET_DIAG_SKV6ONLY = 11
 _NLMSG_DONE = 3
 _NLMSG_ERROR = 2
 _NLM_F_REQUEST = 0x01
+_NLM_F_DUMP_INTR = 0x10
 _NLM_F_DUMP = 0x300  # NLM_F_ROOT | NLM_F_MATCH
 
 _SS_LISTEN = 1 << 10
@@ -80,6 +83,9 @@ class ContainerIdentity:
     labels: dict[str, str]
     host_ip: str = ""
     instance_id: str = ""
+    monitor_pid: int = 0
+    target_port: int = 0
+    target_ips: tuple[str, ...] = ()
 
     @property
     def subject(self) -> str:
@@ -88,6 +94,9 @@ class ContainerIdentity:
 
 _CONTAINER_RUNTIMES = ("docker", "podman")
 _CONTAINER_METADATA_TTL = 5.0
+# Publications can disappear without a socket event. Bound their lifetime
+# even if the control process dies between successive runtime listings.
+_PUBLICATION_LEASE = 3 * _CONTAINER_METADATA_TTL
 _CONTAINER_METADATA_UNTIL = 0.0
 # Whether the latest discovery reused a listing instead of taking its own.
 _CONTAINER_LISTING_REUSED = False
@@ -109,6 +118,7 @@ class _DiagSocket:
     inode: int
     rqueue: int
     wqueue: int = 0
+    cookie: int = 0
 
     @property
     def accept_queue_busy(self) -> bool:
@@ -133,7 +143,7 @@ def _diag_allows_ipv4(buf: bytearray, offset: int, end: int) -> bool:
     return found
 
 
-def _nldiag_dump(family: int, proto: int, states: int) -> Iterator[_DiagSocket]:
+def _nldiag_dump(family: int, proto: int, states: int, *, port: int = 0) -> Iterator[_DiagSocket]:
     """Yield one record per kernel socket, including the bind addresses it covers."""
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_INET_DIAG) as nl:
         nl.bind((0, 0))
@@ -146,7 +156,7 @@ def _nldiag_dump(family: int, proto: int, states: int) -> Iterator[_DiagSocket]:
             )
             + _DIAG_REQ.pack(
                 family, proto, 0, 0, states,
-                0, 0, _ZERO16, _ZERO16, 0, 0xFFFFFFFF, 0xFFFFFFFF,
+                socket.htons(port), 0, _ZERO16, _ZERO16, 0, 0xFFFFFFFF, 0xFFFFFFFF,
             )
         )
         nl.sendall(req)
@@ -158,12 +168,24 @@ def _nldiag_dump(family: int, proto: int, states: int) -> Iterator[_DiagSocket]:
             offset = 0
             done = False
             while offset + _NLMSGHDR_SZ <= n:
-                msg_len, msg_type, _fl, _seq, _pid = _NLMSGHDR.unpack_from(buf, offset)
+                msg_len, msg_type, flags, _seq, _pid = _NLMSGHDR.unpack_from(buf, offset)
                 if msg_len < _NLMSGHDR_SZ:
                     raise DiscoveryError("SOCK_DIAG returned an invalid netlink message")
                 if offset + msg_len > n:
                     raise DiscoveryError("SOCK_DIAG returned a truncated netlink message")
+                if flags & _NLM_F_DUMP_INTR:
+                    raise DiscoveryError("SOCK_DIAG dump interrupted")
                 if msg_type == _NLMSG_DONE:
+                    if msg_len > _NLMSGHDR_SZ:
+                        if msg_len < _NLMSGHDR_SZ + 4:
+                            raise DiscoveryError("SOCK_DIAG returned a truncated NLMSG_DONE")
+                        error, = struct.unpack_from("=i", buf, offset + _NLMSGHDR_SZ)
+                        # RHEL reports the absence of the optional SCTP diag
+                        # handler in NLMSG_DONE, even with TCP/UDP available.
+                        if error == -errno.ENOENT and proto == _IPPROTO_SCTP:
+                            raise OSError(errno.ENOENT, "SCTP diagnostics unavailable")
+                        if error:
+                            raise DiscoveryError(f"SOCK_DIAG dump failed with errno {-error}")
                     done = True
                     break
                 if msg_type == _NLMSG_ERROR:
@@ -178,7 +200,7 @@ def _nldiag_dump(family: int, proto: int, states: int) -> Iterator[_DiagSocket]:
                     (
                         diag_family, _st, _ti, _re,
                         sport_raw, dport_raw, src, _dst,
-                        bound_if, _c0, _c1,
+                        bound_if, cookie_lo, cookie_hi,
                         _exp, rqueue, wqueue, _uid, inode,
                     ) = _DIAG_MSG.unpack_from(buf, offset + _NLMSGHDR_SZ)
                     addresses: tuple[str, ...] = (_addr_str(family, src),)
@@ -190,9 +212,14 @@ def _nldiag_dump(family: int, proto: int, states: int) -> Iterator[_DiagSocket]:
                         and _diag_allows_ipv4(buf, offset + _NLMSGHDR_SZ + _DIAG_MSG_SZ, offset + msg_len)
                     ):
                         addresses = ("::", "0.0.0.0")
-                    yield _DiagSocket(
-                        socket.ntohs(sport_raw), socket.ntohs(dport_raw), addresses, inode, rqueue, wqueue,
-                    )
+                    sport = socket.ntohs(sport_raw)
+                    # A broad reply is legal on kernels ignoring the sport filter.
+                    if not port or port == sport:
+                        cookie = cookie_lo | (cookie_hi << 32)
+                        yield _DiagSocket(
+                            sport, socket.ntohs(dport_raw), addresses, inode, rqueue, wqueue,
+                            cookie if cookie != 0xFFFFFFFFFFFFFFFF else 0,
+                        )
                 offset += (msg_len + 3) & ~3
             if offset != n and not done:
                 raise DiscoveryError("SOCK_DIAG returned trailing incomplete data")
@@ -200,9 +227,9 @@ def _nldiag_dump(family: int, proto: int, states: int) -> Iterator[_DiagSocket]:
                 break
 
 
-def _build_inode_pid() -> dict[int, int]:
-    """Return {socket_inode: pid} by scanning /proc/*/fd symlinks."""
-    result: dict[int, int] = {}
+def _build_inode_pid() -> dict[int, dict[int, int]]:
+    """Retain every FD holder. Directory traversal order must not decide ownership."""
+    result: dict[int, dict[int, int]] = {}
     try:
         with os.scandir("/proc") as proc_it:
             for proc_entry in proc_it:
@@ -215,7 +242,7 @@ def _build_inode_pid() -> dict[int, int]:
                             try:
                                 link = os.readlink(fd_entry.path)
                                 if link.startswith("socket:["):
-                                    result[int(link[8:-1])] = pid
+                                    result.setdefault(int(link[8:-1]), {}).setdefault(pid, int(fd_entry.name))
                             except OSError:
                                 pass
                 except OSError:
@@ -268,15 +295,20 @@ def _container_inspect(runtime: str) -> list[dict]:
         return []
 
 
-def _container_port_bindings(record: dict) -> list[tuple[str, int, str]]:
+def _container_port_bindings(record: dict) -> list[tuple[str, int, str, int]]:
+    host_config = record.get("HostConfig")
+    if isinstance(host_config, dict) and host_config.get("NetworkMode") == "host":
+        return []
     network = record.get("NetworkSettings", {})
     ports = network.get("Ports", {}) if isinstance(network, dict) else {}
     if not isinstance(ports, dict):
         ports = {}
-    if not ports:
-        host_config = record.get("HostConfig", {})
-        ports = host_config.get("PortBindings", {}) if isinstance(host_config, dict) else {}
-    bindings: list[tuple[str, int, str]] = []
+    # An explicitly empty live Ports map must override stale requested bindings.
+    if isinstance(network, dict) and "Ports" not in network and isinstance(host_config, dict):
+        ports = host_config.get("PortBindings") or {}
+    if not isinstance(ports, dict):
+        return []
+    bindings: list[tuple[str, int, str, int]] = []
     for container_port, host_bindings in ports.items():
         if not isinstance(container_port, str) or "/" not in container_port:
             continue
@@ -285,7 +317,9 @@ def _container_port_bindings(record: dict) -> list[tuple[str, int, str]]:
         if protocol not in {"tcp", "udp", "sctp"}:
             continue
         try:
-            int(raw_port)
+            target_port = int(raw_port)
+            if not 1 <= target_port <= 65535:
+                continue
         except ValueError:
             continue
         if not isinstance(host_bindings, list):
@@ -299,8 +333,12 @@ def _container_port_bindings(record: dict) -> list[tuple[str, int, str]]:
                 continue
             if not 1 <= host_port <= 65535:
                 continue
-            host_ip = str(binding.get("HostIp", ""))
-            bindings.append((protocol, host_port, host_ip))
+            host_ip = str(binding.get("HostIp") or "0.0.0.0")
+            try:
+                host_ip = str(ipaddress.ip_address(host_ip))
+            except ValueError:
+                continue
+            bindings.append((protocol, host_port, host_ip, target_port))
     return bindings
 
 
@@ -327,11 +365,21 @@ def _container_metadata() -> tuple[dict[tuple[str, int], list[ContainerIdentity]
             state = record.get("State", {})
             started_at = str(state.get("StartedAt", "")) if isinstance(state, dict) else ""
             instance_id = f"{container_id}:{started_at}" if started_at else container_id
-            identity = ContainerIdentity(runtime, container_id, raw_name, labels, instance_id=instance_id)
+            if isinstance(state, dict) and state.get("Running") is False:
+                continue
+            monitor = state.get("ConmonPid") if isinstance(state, dict) else None
+            network = record.get("NetworkSettings")
+            networks = network.get("Networks") if isinstance(network, dict) else None
+            addresses = tuple(str(info[k]) for info in networks.values() if isinstance(info, dict)
+                              for k in ("IPAddress", "GlobalIPv6Address") if info.get(k)) if isinstance(networks, dict) else ()
+            identity = ContainerIdentity(
+                runtime, container_id, raw_name, labels, instance_id=instance_id,
+                monitor_pid=monitor if isinstance(monitor, int) else 0, target_ips=addresses,
+            )
             by_id[f"{runtime}:{container_id}"] = identity
             by_id.setdefault(container_id, identity)
-            for protocol, host_port, host_ip in _container_port_bindings(record):
-                bound = ContainerIdentity(runtime, container_id, raw_name, labels, host_ip, instance_id)
+            for protocol, host_port, host_ip, target_port in _container_port_bindings(record):
+                bound = replace(identity, host_ip=host_ip, target_port=target_port)
                 by_port.setdefault((protocol, host_port), []).append(bound)
     _CONTAINER_PORTS = by_port
     _CONTAINER_BY_ID = by_id
@@ -355,6 +403,21 @@ def container_listing_refresh_in() -> float | None:
     return max(0.0, _CONTAINER_METADATA_UNTIL - time.monotonic())
 
 
+def invalidate_publications() -> None:
+    global _CONTAINER_METADATA_UNTIL
+    _CONTAINER_METADATA_UNTIL = 0.0
+
+
+def publication_refresh_in() -> float | None:
+    """A NAT-only publication may change with no socket or local process event."""
+    if not _IS_LINUX or not _CONTAINER_METADATA_UNTIL:
+        return None
+    if _CONTAINER_PORTS or _CONTAINER_BY_ID or any(shutil.which(name) for name in _CONTAINER_RUNTIMES):
+        # Even a slow/unavailable runtime must not cause a zero-timeout loop.
+        return max(0.2, _CONTAINER_METADATA_UNTIL - time.monotonic())
+    return None
+
+
 def _container_from_pid(pid: int) -> ContainerIdentity | None:
     try:
         with open(f"/proc/{pid}/cgroup", encoding="utf-8") as fh:
@@ -372,22 +435,46 @@ def _container_from_pid(pid: int) -> ContainerIdentity | None:
     return ContainerIdentity(runtime, container_id, "", {})
 
 
-def _container_for_endpoint(protocol: str, host_address: str, port: int) -> ContainerIdentity | None:
-    candidates = _CONTAINER_PORTS.get((protocol, port), [])
-    matches: list[ContainerIdentity] = []
-    seen: set[tuple[str, str]] = set()
-    for identity in candidates:
-        host_ip = identity.host_ip.split("%", 1)[0]
-        if host_ip in {"", "0.0.0.0", "::", "*"} or host_ip == host_address.split("%", 1)[0]:
-            key = (identity.runtime, identity.container_id)
-            if key not in seen:
-                seen.add(key)
-                matches.append(identity)
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
-        return ContainerIdentity("ambiguous", "", "", {})
-    return None
+def _runtime_executable(pid: int) -> str:
+    # A comm string is writable by the application. Only accept an actual
+    # root-owned local runtime binary running as root, outside the container.
+    proc = Path(f"/proc/{pid}")
+    exe = proc / "exe"
+    info = exe.stat()
+    if proc.stat().st_uid != 0 or info.st_uid != 0 or info.st_mode & 0o022:
+        return ""
+    return os.path.basename(os.readlink(exe))
+
+
+def _reserved_by_runtime(pid: int, group: ListenerGroup, addresses: tuple[str, ...]) -> bool:
+    """Ignore only a verified runtime reservation. Its published scope comes from inspect."""
+    bindings = _CONTAINER_PORTS.get(group)
+    if not pid or not bindings:
+        return False
+    try:
+        executable = _runtime_executable(pid)
+        if executable not in {"conmon", "dockerd", "docker-proxy"}:
+            return False
+        proc = Path(f"/proc/{pid}")
+        argv = (proc / "cmdline").read_bytes().decode(errors="replace").split("\0")
+
+        def option(flag: str) -> str:
+            return argv[argv.index(flag) + 1]
+
+        if executable == "conmon":
+            return any(b.runtime == "podman" and b.monitor_pid == pid and option("-c") == b.container_id
+                       for b in bindings)
+        candidates = [b for b in bindings if b.runtime == "docker" and b.host_ip in addresses]
+        if executable == "dockerd":
+            # With userland-proxy=false the daemon itself can reserve the port.
+            return bool(candidates)
+        parent = next(line for line in (proc / "status").read_text().splitlines() if line.startswith("PPid:"))
+        return (_runtime_executable(int(parent.split()[1])) == "dockerd"
+                and option("-proto") == group[0] and option("-host-port") == str(group[1])
+                and any(option("-host-ip") == b.host_ip and option("-container-ip") in b.target_ips
+                        and option("-container-port") == str(b.target_port) for b in candidates))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return False
 
 
 def _addr_str(family: int, raw: bytes) -> str:
@@ -544,14 +631,9 @@ def _endpoint(
         instance_id=instance_id,
         process_name=process_name,
     )
-    identity = container or _container_for_endpoint(protocol, host_address, port)
-    if identity is None:
+    if container is None:
         return endpoint
-    if identity.runtime == "ambiguous":
-        endpoint.subject = ""
-        endpoint.attribution_state = "ambiguous"
-        endpoint.attribution_source = "container-runtime-port-collision"
-        return endpoint
+    identity = container
     endpoint.subject = identity.subject
     endpoint.attribution_state = "exact"
     endpoint.attribution_source = (
@@ -575,7 +657,10 @@ def _mark_shared_endpoints(state: ObservedState) -> ObservedState:
         subjects = {endpoint.subject for endpoint in endpoints}
         if len(endpoints) > 1 and len(subjects) > 1:
             for endpoint in endpoints:
-                endpoint.attribution_state = "shared" if endpoint.subject else "ambiguous"
+                if not endpoint.subject or endpoint.attribution_state in {"ambiguous", "unknown"}:
+                    endpoint.attribution_state = "ambiguous"
+                else:
+                    endpoint.attribution_state = "shared"
                 endpoint.attribution_source = "shared-port-inventory"
     return state
 
@@ -606,38 +691,62 @@ def _parse_proc_udp(path: str) -> dict[int, dict]:
     return result
 
 
-def _build_systemd_socket_map() -> dict[int, str]:
-    """Return port → service name for systemd socket-activated services."""
-    result: dict[int, str] = {}
+_SocketUnits = dict[tuple[str, str, int], str]
+
+
+def _socket_units() -> _SocketUnits:
+    """Only active Internet stream/datagram units, keyed by transport and bind."""
     try:
-        out = subprocess.check_output(
-            ["systemctl", "list-sockets", "--no-pager", "--no-legend", "--all"],
-            stderr=subprocess.DEVNULL,
-            timeout=5,
+        output = subprocess.check_output(
+            ["systemctl", "list-sockets", "--show-types", "--no-pager", "--no-legend"],
+            stderr=subprocess.DEVNULL, timeout=5,
         ).decode(errors="replace")
-    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
-        return result
-    for line in out.splitlines():
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    result: _SocketUnits = {}
+    for line in output.splitlines():
         parts = line.split()
-        if len(parts) < 2:
+        if len(parts) < 4 or not parts[2].endswith(".socket") or not parts[3].endswith(".service"):
             continue
-        listen_addr = parts[0]
-        if ":" not in listen_addr:
+        proto = {"Stream": "tcp", "Datagram": "udp"}.get(parts[1])
+        if not proto:
             continue
+        host, _, raw_port = parts[0].rpartition(":")
         try:
-            port = int(listen_addr.rsplit(":", 1)[1])
+            port = int(raw_port)
+            if host != "*":
+                host = str(ipaddress.ip_address(host.strip("[]")))
         except ValueError:
             continue
-        unit = parts[2] if len(parts) >= 3 else parts[1]
-        name = unit.split(".")[0]
-        if name:
-            result.setdefault(port, name)
+        # Multiple target units for the same address cannot prove a single owner.
+        key = (proto, host, port)
+        name = parts[3].removesuffix(".service")
+        if result.setdefault(key, name) != name:
+            result[key] = ""
     return result
+
+
+def _socket_unit(units: _SocketUnits, protocol: str, port: int, address: str) -> str:
+    exact = (protocol, address, port)
+    if exact in units:
+        return units[exact]
+    return units.get((protocol, "*", port), "") if address in {"::", "0.0.0.0"} else ""
+
+
+def _build_systemd_socket_map(protocol: str = "") -> dict[int, str]:
+    """Port-only display can represent just one unambiguous activation target."""
+    targets: dict[int, set[str]] = {}
+    for (proto, _, port), name in _socket_units().items():
+        if not protocol or proto == protocol:
+            targets.setdefault(port, set()).add(name)
+    return {port: next(iter(names)) for port, names in targets.items() if len(names) == 1 and "" not in names}
 
 
 # Linux netlink implementation
 
-def _get_listening_ports_netlink(*, config: cfg.ConfigSnapshot | None = None) -> ObservedState:
+def _get_listening_ports_netlink(
+    *, config: cfg.ConfigSnapshot | None = None, groups: set[ListenerGroup] | None = None,
+) -> ObservedState:
     """Query sockets via SOCK_DIAG — no subprocess, no psutil."""
     config = cfg.snapshot_config() if config is None else config
     global _LOCAL_ADDRESS_ZONES
@@ -645,48 +754,74 @@ def _get_listening_ports_netlink(*, config: cfg.ConfigSnapshot | None = None) ->
     state = ObservedState()
     exclude_nets = _discovery_exclude_networks(config=config)
 
-    inode_pid: dict[int, int] | None = None
-    pid_names: dict[int, str] = {}
-    systemd_socket_map: dict[int, str] | None = None
+    inode_pid: dict[int, dict[int, int]] | None = None
+    pid_metadata: dict[int, tuple[str, str, ContainerIdentity | None]] = {}
+    systemd_socket_map: _SocketUnits | None = None
+    netns = os.stat("/proc/self/ns/net").st_ino if sys.platform == "linux" else 0
 
-    def _proc_name(inode: int) -> str:
-        nonlocal inode_pid
-        if not inode:
-            return ""
-        if inode_pid is None:
+    def _dump(family: int, proto: str, number: int, states: int) -> Iterator[_DiagSocket]:
+        if groups is None:
+            yield from _nldiag_dump(family, number, states)
+            return
+        ports = {port for name, port in groups if name == proto}
+        if not ports:
+            return
+        if len(ports) == 1:
+            yield from _nldiag_dump(family, number, states, port=next(iter(ports)))
+            return
+        for item in _nldiag_dump(family, number, states):
+            if item.port in ports:
+                yield item
+
+    def _record(protocol: str, listener: _DiagSocket, addresses: tuple[str, ...]) -> None:
+        nonlocal inode_pid, systemd_socket_map
+        port, inode = listener.port, listener.inode
+        if inode and inode_pid is None:
             inode_pid = _build_inode_pid()
-        pid = inode_pid.get(inode)
-        if pid is None:
-            return ""
-        if pid not in pid_names:
-            pid_names[pid] = _pid_comm(pid)
-        return pid_names[pid]
+        fds = (inode_pid or {}).get(inode, {})
+        holders = []
+        for pid, fd in sorted(fds.items()):
+            if pid not in pid_metadata:
+                pid_metadata[pid] = (_pid_comm(pid), _pid_systemd_unit(pid), _container_from_pid(pid))
+            name, unit, container = pid_metadata[pid]
+            holders.append(SocketHolder(pid, fd, name, unit, container.container_id if container else ""))
+        identity = SocketIdentity(netns, listener.cookie, inode, addresses, tuple(holders), bool(listener.peer_port))
+        state.sockets.setdefault((protocol, port), []).append(identity)
+        if not listener.peer_port:
+            state.listener_sockets.add((protocol, port, addresses, listener.cookie or inode))
 
-    def _proc_attribution(inode: int) -> tuple[str, str, str, ContainerIdentity | None]:
-        nonlocal inode_pid
-        if not inode:
-            return "", "unknown", "", None
-        if inode_pid is None:
-            inode_pid = _build_inode_pid()
-        pid = inode_pid.get(inode)
-        if pid is None:
-            return "", "unknown", "", None
-        container = _container_from_pid(pid)
-        if container is not None:
-            return container.subject, "exact", f"{container.runtime}-cgroup", container
-        unit = _pid_systemd_unit(pid)
-        if unit:
-            return unit, "exact", "systemd-cgroup", None
-        name = _proc_name(inode)
-        return (name, "delegated", "process-name", None) if name else ("", "unknown", "", None)
-
-    def _resolve_systemd(name: str, port: int) -> str:
-        nonlocal systemd_socket_map
-        if name != "systemd":
-            return name
-        if systemd_socket_map is None:
-            systemd_socket_map = _build_systemd_socket_map()
-        return systemd_socket_map.get(port, name)
+        # A fork, dup or SCM_RIGHTS handoff is one member of the group.
+        # Keep conflicting holders as separate policy evidence for that member.
+        seen: set[tuple[str, str]] = set()
+        for pid in identity.owners or (0,):
+            name, unit, container = pid_metadata.get(pid, ("", "", None))
+            if container is None and _reserved_by_runtime(pid, (protocol, port), addresses):
+                continue
+            if container is not None:
+                subject, attribution, source = container.subject, "exact", f"{container.runtime}-cgroup"
+            elif pid == 1 and name == "systemd":
+                if systemd_socket_map is None:
+                    systemd_socket_map = _socket_units()
+                name = _socket_unit(systemd_socket_map, protocol, port, listener.bind_addresses[0])
+                subject, attribution, source = name, "exact" if name else "unknown", "systemd-socket"
+            elif unit:
+                subject, attribution, source = unit, "exact", "systemd-cgroup"
+            elif name:
+                subject, attribution, source = name, "delegated", "process-name"
+            else:
+                subject, attribution, source = "", "unknown", ""
+            key = (subject.removesuffix(".service") if source.startswith("systemd-") else subject, attribution)
+            if key in seen:
+                continue
+            seen.add(key)
+            if name and protocol in {"tcp", "udp"}:
+                processes = state.tcp_processes if protocol == "tcp" else state.udp_processes
+                processes.setdefault(port, name)
+            state.endpoints.extend(
+                _endpoint(protocol, address, port, subject, attribution, source, container,
+                          identity.instance_id, config=config, process_name=name)
+                for address in addresses
+            )
 
     def _exposed_addresses(listener: _DiagSocket) -> tuple[str, ...]:
         if listener.port in config.DISCOVERY_EXCLUDE_PORTS:
@@ -698,36 +833,22 @@ def _get_listening_ports_netlink(*, config: cfg.ConfigSnapshot | None = None) ->
 
     # TCP LISTEN
     for family in (socket.AF_INET, socket.AF_INET6):
-        for listener in _nldiag_dump(family, socket.IPPROTO_TCP, _SS_LISTEN):
+        for listener in _dump(family, "tcp", socket.IPPROTO_TCP, _SS_LISTEN):
             addresses = _exposed_addresses(listener)
             if not addresses:
                 continue
-            port, inode = listener.port, listener.inode
+            port = listener.port
             state.tcp.add(port)
+            _record("tcp", listener, addresses)
             if config.SYNCOOKIE_ENABLED and config.SYNCOOKIE_ADAPTIVE and listener.accept_queue_busy:
                 # The SYN guard is port-wide. One saturated reuseport listener
                 # counts even if its peers still have room.
                 state.tcp_accept_pressure.add(port)
-            raw_name = _proc_name(inode)
-            name = _resolve_systemd(raw_name, port)
-            if name:
-                state.tcp_processes[port] = name
-            subject, attribution, source, container = _proc_attribution(inode)
-            if raw_name == "systemd" and name != "systemd":
-                subject, attribution, source, container = name, "exact", "systemd-socket", None
-            if attribution != "exact" and name and name != "systemd" and container is None:
-                subject = name
-            state.endpoints.extend(
-                _endpoint(
-                    "tcp", address, port, subject, attribution,
-                    source, container, str(inode),
-                    config=config, process_name=name)
-                for address in addresses
-            )
 
     # UDP — collect drops from /proc, rqueue from SOCK_DIAG
     proc_udp: dict[int, dict] = {}
-    for _path in ("/proc/net/udp", "/proc/net/udp6"):
+    read_udp = groups is None or any(name == "udp" for name, _ in groups)
+    for _path in ("/proc/net/udp", "/proc/net/udp6") if read_udp else ():
         for _port, _data in _parse_proc_udp(_path).items():
             if _port in proc_udp:
                 proc_udp[_port]["drops"] += _data["drops"]
@@ -737,7 +858,7 @@ def _get_listening_ports_netlink(*, config: cfg.ConfigSnapshot | None = None) ->
     udp_sockets: list[_DiagSocket] = []
     udp_agg: dict[int, dict] = {}
     for family in (socket.AF_INET, socket.AF_INET6):
-        for listener in _nldiag_dump(family, socket.IPPROTO_UDP, _SS_ALL):
+        for listener in _dump(family, "udp", socket.IPPROTO_UDP, _SS_ALL):
             port = listener.port
             if port == 0:
                 continue
@@ -750,7 +871,7 @@ def _get_listening_ports_netlink(*, config: cfg.ConfigSnapshot | None = None) ->
         addresses = _exposed_addresses(listener)
         if not addresses:
             continue
-        port, inode = listener.port, listener.inode
+        port = listener.port
         aggregate = udp_agg[port]
         if listener.peer_port:
             server_signal = (
@@ -761,19 +882,7 @@ def _get_listening_ports_netlink(*, config: cfg.ConfigSnapshot | None = None) ->
             if not server_signal:
                 continue
         state.udp.add(port)
-        name = _resolve_systemd(_proc_name(inode), port)
-        if name:
-            state.udp_processes.setdefault(port, name)
-        subject, attribution, source, container = _proc_attribution(inode)
-        if attribution != "exact" and name and name != "systemd" and container is None:
-            subject = name
-        state.endpoints.extend(
-            _endpoint(
-                "udp", address, port, subject, attribution,
-                source, container, str(inode),
-                config=config, process_name=name)
-            for address in addresses
-        )
+        _record("udp", listener, addresses)
         opts: set[str] = set()
         if aggregate["count"] > 1:
             opts.add("SO_REUSEPORT")
@@ -787,18 +896,12 @@ def _get_listening_ports_netlink(*, config: cfg.ConfigSnapshot | None = None) ->
     # SCTP LISTEN
     try:
         for family in (socket.AF_INET, socket.AF_INET6):
-            for listener in _nldiag_dump(family, _IPPROTO_SCTP, _SS_LISTEN):
+            for listener in _dump(family, "sctp", _IPPROTO_SCTP, _SS_LISTEN):
                 addresses = _exposed_addresses(listener)
                 if not addresses:
                     continue
                 state.sctp.add(listener.port)
-                subject, attribution, source, container = _proc_attribution(listener.inode)
-                state.endpoints.extend(
-                    _endpoint(
-                        "sctp", address, listener.port, subject, attribution, source,
-                        container, str(listener.inode), process_name=subject, config=config)
-                    for address in addresses
-                )
+                _record("sctp", listener, addresses)
     except OSError:
         pass
 
@@ -824,6 +927,8 @@ def _append_published_container_endpoints(
         for endpoint in state.endpoints
     }
     for (protocol, port), identities in published.items():
+        if port in config.DISCOVERY_EXCLUDE_PORTS:
+            continue
         for identity in identities:
             host_address = identity.host_ip or "0.0.0.0"
             key = (
@@ -858,6 +963,8 @@ def _append_published_container_endpoints(
                     config=config,
                 )
             )
+            state.publication_deadlines[(protocol, port)] = int(
+                (_CONTAINER_METADATA_UNTIL - _CONTAINER_METADATA_TTL + _PUBLICATION_LEASE) * 1e9)
             existing.add(key)
     return _mark_shared_endpoints(state)
 
@@ -982,6 +1089,35 @@ def _get_listening_ports_psutil(cached_conns=None, *, config: cfg.ConfigSnapshot
 
 
 # public API
+
+def refresh_groups(
+    previous: ObservedState, groups: set[ListenerGroup], *, config: cfg.ConfigSnapshot,
+) -> ObservedState:
+    """Replace only complete protocol/port groups, including both address families.
+
+    A missed event, process hint, container expiry or config change instead
+    requests a new baseline. Never mutate evidence retained for revocation.
+    """
+    if any(group in _CONTAINER_PORTS for group in groups):
+        # A proxy exit/replacement can race the normal five-second cache.
+        invalidate_publications()
+        return get_listening_ports(config=config)
+    if not groups or not _IS_LINUX:
+        return get_listening_ports(config=config)
+    fresh = _get_listening_ports_netlink(config=config, groups=groups)
+    for protocol in ("tcp", "udp", "sctp"):
+        old_ports: set[int] = getattr(previous, protocol)
+        getattr(fresh, protocol).update(port for port in old_ports if (protocol, port) not in groups)
+    fresh.tcp_accept_pressure.update(p for p in previous.tcp_accept_pressure if ("tcp", p) not in groups)
+    fresh.tcp_processes.update((p, n) for p, n in previous.tcp_processes.items() if ("tcp", p) not in groups)
+    fresh.udp_processes.update((p, n) for p, n in previous.udp_processes.items() if ("udp", p) not in groups)
+    fresh.udp_sock_opts.update((p, v) for p, v in previous.udp_sock_opts.items() if ("udp", p) not in groups)
+    fresh.listener_sockets.update(s for s in previous.listener_sockets if (s[0], s[1]) not in groups)
+    fresh.sockets.update((key, value) for key, value in previous.sockets.items() if key not in groups)
+    fresh.publication_deadlines.update((g, t) for g, t in previous.publication_deadlines.items() if g not in groups)
+    fresh.endpoints.extend(ep for ep in previous.endpoints if (ep.protocol, ep.host_port) not in groups)
+    return fresh
+
 
 def get_listening_ports(cached_conns=None, *, config: cfg.ConfigSnapshot | None = None) -> ObservedState:
     """Read externally reachable listening TCP/UDP/SCTP ports."""

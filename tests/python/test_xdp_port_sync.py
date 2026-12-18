@@ -921,11 +921,10 @@ class XdpPortSyncTests(unittest.TestCase):
             return iter(())
 
         with mock.patch.object(discovery_mod, "_nldiag_dump", side_effect=fake_dump), \
-             mock.patch.object(discovery_mod, "_build_inode_pid", return_value={101: 42}), \
+             mock.patch.object(discovery_mod, "_build_inode_pid", return_value={101: {42: 4}}), \
              mock.patch.object(discovery_mod, "_pid_comm", return_value="gunicorn"), \
              mock.patch.object(discovery_mod, "_pid_systemd_unit", return_value="my-web.service"), \
              mock.patch.object(discovery_mod, "_container_from_pid", return_value=None), \
-             mock.patch.object(discovery_mod, "_container_for_endpoint", return_value=None), \
              mock.patch.object(discovery_mod, "_parse_proc_udp", return_value={}):
             state = discovery_mod._get_listening_ports_netlink()
 
@@ -949,11 +948,10 @@ class XdpPortSyncTests(unittest.TestCase):
             return iter(())
 
         with mock.patch.object(discovery_mod, "_nldiag_dump", side_effect=fake_dump), \
-             mock.patch.object(discovery_mod, "_build_inode_pid", return_value={101: 42}), \
+             mock.patch.object(discovery_mod, "_build_inode_pid", return_value={101: {42: 4}}), \
              mock.patch.object(discovery_mod, "_pid_comm", return_value="dns-a"), \
              mock.patch.object(discovery_mod, "_pid_systemd_unit", return_value=""), \
              mock.patch.object(discovery_mod, "_container_from_pid", return_value=None), \
-             mock.patch.object(discovery_mod, "_container_for_endpoint", return_value=None), \
              mock.patch.object(discovery_mod, "_parse_proc_udp", return_value={}):
             state = discovery_mod._get_listening_ports_netlink()
 

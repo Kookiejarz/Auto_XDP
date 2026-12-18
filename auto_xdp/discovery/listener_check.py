@@ -1,18 +1,9 @@
-"""Notice listeners that come or go without an event of their own.
+"""Fallback listener discovery and targeted socket diagnostics.
 
-A reconcile follows a program's start or exit (the proc connector) and, on
-the XDP backend, a TCP socket entering or leaving LISTEN (the relay). A
-listener that brings neither used to wait for the periodic reconcile, up to
-30 s: a UDP socket, or any socket under the nftables backend, that a service
-opens some seconds after it started (.NET, Java, a DNS server, a game
-server's query port), and a UDP socket that a running process opens or
-closes.
-
-The kernel's socket tables answer cheaply whether that happened.
-listening_sockets() reads the sockets discovery would expose, without the
-process attribution and container listing that make discovery expensive,
-and ListenerCheck compares such a reading with the one taken as the last
-reconcile began.
+Native lifecycle hooks drive TCP/UDP discovery. Registry checks reuse the
+lightweight diagnostic view for SCTP and adaptive accept-queue pressure.
+When the hooks are unavailable, ListenerCheck detects new listeners and
+the registry checks already admitted groups on a separate, faster cadence.
 """
 from __future__ import annotations
 
@@ -26,6 +17,7 @@ from collections.abc import Callable
 
 from auto_xdp import config as cfg
 from auto_xdp.discovery import listeners
+from auto_xdp.state import ListeningSocket
 
 log = logging.getLogger(__name__)
 
@@ -42,9 +34,6 @@ MAX_PAUSE_SECONDS = 30.0
 # A busy accept queue can fluctuate each second. Bound pressure-only policy
 # reconciles independently so they never postpone genuine listener changes.
 PRESSURE_PAUSE_SECONDS = 5.0
-
-# (protocol, port, exposed bind addresses, socket inode)
-ListeningSocket = tuple[str, int, tuple[str, ...], int]
 
 
 @functools.cache
@@ -65,6 +54,8 @@ def sctp_diag_present() -> bool:
 def listening_sockets(
     *, config: cfg.ConfigSnapshot | None = None, sctp: bool | None = None,
     tcp_accept_pressure: set[int] | None = None,
+    groups: set[tuple[str, int]] | None = None,
+    protocols: set[str] | None = None,
 ) -> frozenset[ListeningSocket] | None:
     """The listeners discovery would expose; None where sock_diag does not exist.
 
@@ -85,8 +76,14 @@ def listening_sockets(
         dumps.append(("sctp", listeners._IPPROTO_SCTP, listeners._SS_LISTEN))
     found: set[ListeningSocket] = set()
     for protocol, number, states in dumps:
+        if protocols is not None and protocol not in protocols:
+            continue
+        if groups is not None and not any(proto == protocol for proto, _ in groups):
+            continue
         for family in (socket.AF_INET, socket.AF_INET6):
             for sock in listeners._nldiag_dump(family, number, states):
+                if groups is not None and (protocol, sock.port) not in groups:
+                    continue
                 if not sock.port or sock.port in config.DISCOVERY_EXCLUDE_PORTS:
                     continue
                 addresses = tuple(
@@ -94,7 +91,7 @@ def listening_sockets(
                     if listeners._bind_ip_is_exposed(address, exclude_nets, config=config)
                 )
                 if addresses:
-                    found.add((protocol, sock.port, addresses, sock.inode))
+                    found.add((protocol, sock.port, addresses, getattr(sock, "cookie", 0) or sock.inode))
                     if tcp_accept_pressure is not None and protocol == "tcp" and sock.accept_queue_busy:
                         tcp_accept_pressure.add(sock.port)
     return frozenset(found)
@@ -172,7 +169,7 @@ class ListenerCheck:
             log.debug("Cannot read the socket tables for the listener check: %s", exc)
             return None
 
-    def reconcile_started(self) -> None:
+    def reconcile_started(self, *, require_sctp: bool = False) -> frozenset[ListeningSocket] | None:
         """Remember the listeners that a reconcile is about to discover.
 
         Read before discovery, a socket that opens in between only adds a
@@ -189,9 +186,12 @@ class ListenerCheck:
         self._requested = False
         self._auto_ports = set()
         self._config = cfg.snapshot_config()
-        self._sctp = sctp_diag_present()
+        # A confirmed SCTP listener is stronger evidence than module metadata.
+        # Never let a deliberately skipped protocol look like a closed port.
+        self._sctp = require_sctp or sctp_diag_present()
         self._reconciled = self._reading()
         self._pending = False
+        return self._reconciled
 
     def changed(self) -> bool:
         """Read again; True when a listener or accept queue needs a reconcile."""

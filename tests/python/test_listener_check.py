@@ -339,8 +339,8 @@ def test_tcp_accept_pressure_uses_kernel_listen_queue():
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads the running kernel's socket tables")
 def test_reads_the_listeners_discovery_would_expose_and_no_others():
-    def inode(sock: socket.socket) -> int:
-        return os.fstat(sock.fileno()).st_ino
+    def cookie(sock: socket.socket) -> int:
+        return int.from_bytes(sock.getsockopt(socket.SOL_SOCKET, getattr(socket, "SO_COOKIE", 57), 8), sys.byteorder)
 
     def read(*, exclude_loopback: bool) -> dict[int, tuple]:
         with mock.patch.object(cfg, "DISCOVERY_EXCLUDE_PORTS", {excluded.getsockname()[1]}), \
@@ -364,16 +364,16 @@ def test_reads_the_listeners_discovery_would_expose_and_no_others():
         listener.listen()
         local.bind(("127.0.0.1", 0))
         local.listen()
-        inodes = read(exclude_loopback=True)
-        assert inodes[inode(server)] == ("udp", server.getsockname()[1], ("0.0.0.0",), inode(server))
-        assert inodes[inode(listener)] == ("tcp", listener.getsockname()[1], ("0.0.0.0",), inode(listener))
+        cookies = read(exclude_loopback=True)
+        assert cookies[cookie(server)] == ("udp", server.getsockname()[1], ("0.0.0.0",), cookie(server))
+        assert cookies[cookie(listener)] == ("tcp", listener.getsockname()[1], ("0.0.0.0",), cookie(listener))
         # A loopback bind is not exposed, and an excluded port is not discovered.
-        assert not {inode(peer), inode(local), inode(excluded)} & set(inodes)
+        assert not {cookie(peer), cookie(local), cookie(excluded)} & set(cookies)
         # With loopback binds exposed, the unconnected peer counts and the
         # connected client still does not: it is a client, whatever its address.
-        inodes = read(exclude_loopback=False)
-        assert inode(peer) in inodes and inode(local) in inodes
-        assert inode(client) not in inodes
+        cookies = read(exclude_loopback=False)
+        assert cookie(peer) in cookies and cookie(local) in cookies
+        assert cookie(client) not in cookies
 
 
 def watch_sync_times(tables, *, seconds: float, events: tuple[float, ...] = ()) -> list[float]:
