@@ -12,6 +12,10 @@ compiles only approved endpoints into the existing XDP or nftables backend.
 The dataplane never needs to understand PIDs, systemd, containers, or policy
 files.
 
+[Architecture overview](architecture.svg) · [Listener reconciliation](diagrams/reconciliation.svg) ·
+[Event delivery](diagrams/events.svg) · [Packet processing](diagrams/data-plane.svg) ·
+[Upgrade transaction](diagrams/installation.svg)
+
 ## Reconciliation data contract
 
 A round captures one deeply immutable `ConfigSnapshot`. Discovery, policy,
@@ -30,8 +34,10 @@ only a fully validated candidate may be published by `apply_toml_config()`.
 
 `EndpointKey` is `(protocol, address, port, zone)`. `EndpointPolicy` attaches
 resolved authorization, protection limits, SYN-cookie mode, profile and
-`instance_id` to that key. Socket inode or pid/fd identifies a listener lifetime;
-NAT-only container publications use container ID and start time when available.
+`instance_id` to that key. Linux identifies each socket by network namespace
+and socket cookie. The inventory retains its inode and a file descriptor per
+holder for attribution. NAT-only publications use container ID and start time
+when available.
 Shared listener lifetimes are retained together. Restarting a protected listener
 changes its policy generation even if discovery missed the closed interval.
 
@@ -103,6 +109,12 @@ Writes still use BPF system calls. Verification scans all slots, skips zero
 blocks and closes the mapping with its map descriptor. This does not provide
 an atomic snapshot across independently updated slots or maps.
 
+The separate `listen_gate` array always uses `BPF_F_MMAPABLE`. A guarded
+controller needs a 64-bit process and writes only its own aligned fields.
+Rebuild the programs, launcher and controller together. Restart once to
+create a matching map generation. A reload of configuration alone cannot
+add lifecycle hooks to an older program.
+
 ## Runtime objects
 
 `RuntimeEndpoint` records protocol, bind address, port, bind scope, ingress
@@ -118,9 +130,13 @@ Attribution is evidence, not authentication:
 | `shared` | more than one owner on a port | only compatible grants may match |
 | `ambiguous` / `unknown` | no safe owner | deny; never widen exposure |
 
-The Linux observer uses SOCK_DIAG, `/proc`, systemd socket listings, and
-systemd cgroup paths. Docker/Podman attribution is not silently inferred; it is
-a follow-up feature with its own runtime evidence.
+The Linux observer combines SOCK_DIAG with file descriptors in `/proc`,
+systemd cgroups and socket units matched by protocol, bind address and port.
+The same socket can belong to PID 1 and the activated service. Docker and
+Podman supply running container identities and published addresses. Runtime
+reservations are checked against the executable and binding evidence. An
+application named `docker-proxy` or `conmon` cannot claim a published port
+by name alone.
 
 ## Policy
 
@@ -169,31 +185,98 @@ compares the runtime inventory with grants and makes no backend changes.
 `xdp_port_sync.py --mode audit --explain`; reconcile latency is logged in
 milliseconds.
 
-The daemon receives proc and relay notifications on a dedicated thread. The
-main thread owns discovery, configuration reload, backend creation and policy
-map writes, readback and cleanup. The receiver coalesces hints into one bounded
-pending notification, retaining the first/last receipt times and immediate relay priority.
-The worker consumes hints before a round, so notifications received during a
-slow apply or verification trigger another discovery afterward. Proc events
-retain bounded debounce; relay changes and connection gaps request immediate
-reconciliation. Each source has a read budget, and the periodic full reconcile
-remains the safety net. Discovery failures and failed or unconfirmed writes
-schedule retries from the first round, including on backends without a map
-verifier. A completed XDP readback counts toward the periodic map check.
-The independent check for replaced map file descriptors still runs.
-Between rounds the main thread also reads the socket
-tables once a second (sock_diag, without process attribution) for listeners
-that have no event of their own, UDP sockets and every listener under the
-nftables backend: one that has lasted two readings and differs from those the
-last round began with requests a round. Requests that follow each other wait
-2, 4, 8, 16 and then 30 seconds; a round for another reason after such a wait
-has ended starts the next wait in place of a request, so a steady stream of
-short-lived listeners soon costs at most one round per 30 seconds, and none
-beyond the periodic ones where nothing else starts rounds. The wait starts
-over after 30 seconds without a change, when a listener is again requested
-at once. Notifications never authorize
-endpoints or interrupt an in-flight apply; this separation does not eliminate
-the revocation window.
+## Listener lifecycle
+
+An event can close an admission and request new evidence. Only the policy
+controller can grant access. The registry tracks a group per protocol and
+local port. It keeps addresses, interfaces, zones and all candidate owners
+separate when checking the grant. A change can suspend the whole group
+while other ports retain their policy.
+
+```text
+TCP listen / close     UDP bind / unhash / connect     FD transfer
+        |                         |                         |
+        +-------------------------+-------------------------+
+                                  |
+                 matching network namespace
+                                  |
+                  advance the group generation ----> XDP checks each admission
+                                  |                            ^
+                  controller ring (ls_events)                  |
+                                  |                            |
+           snapshot generation -> SOCK_DIAG -> holders         |
+                                  |                            |
+                    resolve grants and apply policy            |
+                                  |                            |
+                   read back and confirm generation -----------+
+```
+
+### Kernel revocation
+
+On supported Linux hosts the launcher attaches a complete set of seven
+CO-RE links before collecting the candidate XDP policy. It verifies the
+network namespace, ABI, link identities and shared map ID. Replacing a
+guarded generation with an unguarded candidate fails. Each XDP generation
+has its own pins and a separate controller ring. The relay reads a
+best-effort copy from `ls_monitor`.
+
+Each TCP or UDP port owns a 24-byte slot in `listen_gate` (3 MiB total).
+The kernel advances the serial before publishing an event. XDP checks it
+against the controller's approved limit and checks any publication expiry.
+This also applies to cached TCP admissions and tracked fragments. A failed
+ring reservation increments the loss counter and leaves the new serial in
+force. This check limits future packet admission. It sends no reset and
+cannot recall a packet already delivered to Linux.
+
+The controller snapshots serials **before** discovery. It verifies each
+socket cookie, rejects retired cookies still visible during unhash, and
+confirms policy readback before publishing a matching limit. It never
+writes the kernel's serial. A concurrent change therefore wins. A validated
+configuration withdrawal first fences the group, then removes admission
+scopes and invalidates cached decisions. A failed update cannot use stale
+evidence to lift that fence.
+
+For N interchangeable authorized sockets with the same addresses, subject
+and profile, the limit can cover N−1 closes. A join, UDP peer change or
+descriptor transfer advances by 65,536, beyond any departure allowance.
+A duplicated file descriptor shares one cookie. Connected UDP sockets,
+mixed scopes and container publications receive no departure allowance.
+
+### Discovery and recovery
+
+The controller thread owns discovery, reload, apply and readback. Its
+receiver thread keeps at most 256 changed groups. Active groups request
+immediate work. New groups get a 25 ms coalescing window, allowing a
+short-lived UDP client to disappear without a policy update. Only an open
+and close with the same cookie can cancel each other. A targeted refresh
+replaces both address families for the affected groups. Events received
+during an apply remain pending for the next round.
+
+A lost event, invalid record, source change or queue overflow discards
+partial work and requests a complete inventory. A dropped connection to
+the hooks also reactivates socket diagnostics. The controller retries failed
+or unconfirmed writes, checks for changed map descriptors and runs a full
+reconciliation every 30 seconds. Process events can request an earlier
+inventory. The following intervals are scheduling targets on a running
+controller. Slow discovery or backend writes can delay the next round.
+
+| Evidence | Coverage and timing |
+|---|---|
+| Native XDP | TCP listen and close, UDP bind, unhash and peer changes, and observed descriptor transfers invalidate the corresponding namespace-local grant in the kernel. A new listener still needs identity, scope, policy and backend confirmation. |
+| Shared and inherited descriptors | A one-second audit checks known holders and searches new processes for inherited sockets. A fork, exec or ownership change with no socket event depends on this audit or a full inventory. |
+| Connected UDP | Discovery requires another socket on the port, a receive backlog or recorded drops. A traffic-only change can wait for a full inventory. A connected UDP client alone carries no grant. |
+| Docker and Podman | Host networking uses the socket and cgroup. Published ports use live runtime listings, including NAT without a host socket. Selected nftables changes request an inspect after 250 ms. A periodic listing runs every five seconds. On guarded XDP the last verified listing gives published TCP/UDP groups a 15-second lifetime. Reusing the cache never extends it. |
+| SCTP | With SCTP diagnostics available the controller checks admitted listeners every 200 ms and looks for new listeners on a one-second tick. The endpoint scope and SCTP handler enforce the resulting policy. |
+| nftables | When hooks attach, the controller uses events to insert temporary drops in the managed admission chain before discovery. On loss it suspends known active TCP/UDP groups. nftables needs the controller to perform revocation. |
+| SOCK_DIAG fallback | Without the native observer the controller checks admitted listener groups every 200 ms. New listeners use a one-second scan, consecutive readings and bounded backoff. Process and legacy relay hints can trigger earlier discovery. |
+
+Use `axdp backend --json` to inspect `listeners.source`, `kernel_guard`,
+`netns` and cumulative `lost`. An inconsistent observer reports
+`unverified` and degrades backend health. The CLI and TUI filter XDP
+port lists by the live generation. On nftables they subtract the marked
+temporary drops from the table's port sets. The observer covers
+the managed network namespace. A private container socket requires a host
+publication or a separately managed interface in its namespace.
 
 ## Control and data planes
 
@@ -468,7 +551,10 @@ These overlap with the decision counters.
 | management commands, approvals and shared readers | `auto_xdp/admin/` |
 | endpoint model | `auto_xdp/state.py` |
 | socket and cgroup observation | `auto_xdp/discovery/listeners.py` |
-| process/socket events and local service names | `auto_xdp/discovery/` |
+| socket generations and XDP enforcement | `bpf/listener_watch.c`, `bpf/include/listener_gate.h` |
+| observer installation, ring consumption and generation confirmation | `auto_xdp/bpf/listener.py`, `ring.py`, `gate.py` |
+| targeted discovery and fallback scheduling | `auto_xdp/discovery/registry.py`, `notifications.py`, `listener_check.py` |
+| holder audits and publication hints | `auto_xdp/discovery/ownership.py`, `publications.py` |
 | TOML policy validation | `auto_xdp/config.py` |
 | grant compilation and explanations | `auto_xdp/policy.py` |
 | observe/audit/enforce and latency | `auto_xdp/syncer.py`, `auto_xdp/cli.py` |
@@ -496,7 +582,8 @@ nonblocking socketpair. Further enqueues share that wakeup until the next
 drain. Shutdown also wakes the broadcaster. The bounded queue preserves the
 order of retained events.
 
-After connecting, the sync daemon sends a single ASCII `P` byte. The relay sends
+The native controller consumes its own lifecycle ring directly. When using
+the compatibility relay, the daemon sends a single ASCII `P` byte. The relay sends
 an initial `port_change` hint and then at most one hint per drain, even if
 the packet queue filled. These hints trigger discovery and carry no policy
 data. Clients that send nothing keep the normal history, live and health

@@ -1,33 +1,26 @@
-# Installation and upgrade transaction
-direction: right
+# Render with d2 --pad 40 diagrams/installation.d2 diagrams/installation.svg
+direction: down
+classes: {
+  release: {style.fill: "#E8F0FF"; style.stroke: "#3566A1"; style.border-radius: 10}
+  verified: {style.fill: "#DDF5EB"; style.stroke: "#177454"; style.border-radius: 10}
+  failure: {style.fill: "#FFF1D9"; style.stroke: "#AA6832"; style.border-radius: 10}
+}
 
-operator: "Operator"
-setup: "setup_xdp.sh\nlock + recovery"
-detect: "Detect distro, init, tools,\ninterfaces, kernel capabilities"
-source: "Resolve immutable source revision"
-build: "Build BPF artifacts\nxdp_firewall.o\ntc_flow_track.o\nsock_state_track.o"
-stage: "Stage immutable release"
-validate: "Validate release and\nmap ABI metadata"
-quiesce: "Stop or quiesce old services"
-record: "Record transaction\nand rollback state"
-switch: "Atomically switch\ncurrent symlink"
-candidate: "Prepare candidate backend\nXDP generation or nft table"
-verify: "Verify attachment, maps,\nlinks, and ruleset"
-sync: "Initial endpoint inventory\nand policy synchronization"
-services: "Install and start\nsystemd / OpenRC services"
-commit: "Commit transaction"
-rollback: "Reject candidate and\nrestore prior verified state"
+setup: "setup_xdp.sh\nLock and recover" {class: release}
+detect: "Check host capabilities\nInterfaces · kernel · tooling" {class: release}
+build: "Build a matching set\nXDP · TC · listener_watch.o" {class: release}
+stage: "Stage release and verify ABI" {class: release}
+switch: "Record rollback state\nSwitch release symlink" {class: release}
+xdp: "XDP candidate\nAttach lifecycle links when supported\nCollect inventory and preseed policy" {class: verified}
+nft: "nftables candidate\nPrepare managed policy\nTry standalone listener hooks" {class: verified}
+verify: "Verify active backend" {shape: diamond}
+commit: "Start services and commit" {class: verified}
+rollback: "Reject candidate and restore\nprevious verified generation" {class: failure}
 
-operator -> setup -> detect -> source -> build -> stage -> validate -> quiesce -> record -> switch -> candidate -> verify -> sync -> services -> commit
+setup -> detect -> build -> stage -> switch
+switch -> xdp
+switch -> nft
+xdp -> verify
+nft -> verify
+verify -> commit: "success"
 verify -> rollback: "failure"
-rollback -> commit: "prior state remains active"
-
-install_boundary: {
-  label: "Userspace release boundary"
-  stage -> validate -> switch
-}
-
-kernel_boundary: {
-  label: "Kernel backend boundary"
-  candidate -> verify -> sync
-}

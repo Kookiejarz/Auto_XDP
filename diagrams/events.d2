@@ -1,51 +1,30 @@
-# Event, relay, and observability flow
-direction: right
+# Render with d2 --pad 40 diagrams/events.d2 diagrams/events.svg
+direction: down
 
-kernel: {
-  label: "Kernel event producers"
-  packet: "xdp_firewall.c\npacket verdict + counters"
-  socket: "sock_state_track.c\ninet_sock_set_state"
-  tc: "tc_flow_track.c\nshared CT updates"
-  packet_rb: "pkt_ringbuf"
-  socket_rb: "sock_state_rb"
-  packet -> packet_rb
-  socket -> socket_rb
-  tc -> socket_rb: "not an event source;\nupdates shared state"
+classes: {
+  control: {style.fill: "#E8F0FF"; style.stroke: "#3566A1"; style.border-radius: 10}
+  kernel: {style.fill: "#DDF5EB"; style.stroke: "#177454"; style.border-radius: 10}
+  observe: {style.fill: "#FFF1D9"; style.stroke: "#AA6832"; style.border-radius: 10}
 }
 
-relay: {
-  label: "auto_xdp_relay"
-  consume: "mmap/poll ring buffers"
-  normalize: "Normalize event records"
-  history: "Bounded recent history"
-  auth: "Unix peer credentials\nSO_PEERCRED"
-  socket: "Local Unix socket\nNDJSON broadcast"
-  consume -> normalize -> history -> auth -> socket
-}
+hooks: "listener_watch.c\nNamespace-scoped socket hooks" {class: kernel}
+changes: "ls_events · 1 MiB\nSingle controller reader" {class: control}
+monitor: "ls_monitor · 64 KiB\nBest-effort copy" {class: observe}
+packets: "pkt_ringbuf\nPacket samples" {class: observe}
+gate: "listen_gate\nKernel suspension" {class: kernel}
+worker: "Listener registry\nRefresh affected groups" {class: control}
+loss: "Loss counter or stale pins\nRequest a full inventory" {class: control}
+relay: "pkt_relay\nBounded queue and replay" {class: observe}
+controller: "Policy controller\nDiscovery and readback" {class: control}
+clients: "Dashboard and subscribers" {class: observe}
 
-control: {
-  label: "Control-plane consumers"
-  port_change: "port_change trigger"
-  sync: "xdp-port-sync\nfull discovery + reconcile"
-  reconnect: "5-second reconnect\n+ 30-second scan"
-  port_change -> sync
-  reconnect -> sync
-}
-
-clients: {
-  label: "Management consumers"
-  tui: "TUI"
-  admin: "axdp / admin CLI"
-  diagnostics: "Status, counters,\npolicy, backend checks"
-  tui -> diagnostics
-  admin -> diagnostics
-}
-
-kernel.packet_rb -> relay.consume
-kernel.socket_rb -> relay.consume
-relay.socket -> control.port_change: "socket-state changes"
-relay.socket -> clients.tui: "live events"
-clients.admin -> control.sync: "reload / reconcile"
-
-degraded: "Under attack: packet event emission\nmay be disabled; counters and enforcement continue"
-kernel.packet -> degraded
+hooks -> gate: "advance serial first"
+hooks -> changes
+hooks -> monitor
+hooks -> loss: "overflow" {style.stroke-dash: 5}
+changes -> worker
+loss -> worker
+worker -> controller
+monitor -> relay
+packets -> relay
+relay -> clients

@@ -79,9 +79,16 @@ enforcement enabled:
 | Nginx starts listening again | Restores the rule when the listener matches your approval |
 | An unapproved app starts listening on port 8080 | Keeps incoming connections to that app blocked |
 
-Discovering a listening port does **not** authorize it. Rules update after
-service changes are detected and reconciled; updates are not instantaneous.
-Other host firewalls and cloud security groups still apply.
+**Only approved listeners can open a port.** With the XDP listener hooks
+active, the kernel stops admitting traffic when the last approved TCP or
+UDP socket closes, even if the controller is paused. A replacement must
+pass discovery and policy checks. Other host firewalls and cloud security
+groups still apply.
+
+Run `sudo axdp backend` to check the **Listeners** line. `kernel revoke`
+means XDP checks socket changes directly. `controller revoke` and
+`SOCK_DIAG` require a running controller. [Listener coverage and timing](architecture.md#listener-lifecycle)
+explains shared sockets, containers, SCTP and compatibility modes.
 
 The CLI, dashboard, approval API, and module settings check whether the
 configuration changed while you were editing it. If an edit conflicts, reload

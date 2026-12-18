@@ -1,67 +1,28 @@
-# Listener discovery and policy reconciliation
-direction: right
+# Render with d2 --pad 40 diagrams/reconciliation.d2 diagrams/reconciliation.svg
+direction: down
 
-triggers: {
-  label: "Triggers"
-  proc: "Process connector\nEXEC / EXIT"
-  tcp: "TCP socket-state\ntracepoint event"
-  relay: "pkt-relay\nport_change"
-  timer: "30-second periodic scan"
-  reload: "SIGHUP config reload"
-  proc -> scan
-  tcp -> relay -> scan
-  timer -> scan
-  reload -> scan
+classes: {
+  discovery: {style.fill: "#E8F0FF"; style.stroke: "#3566A1"; style.border-radius: 10}
+  enforcement: {style.fill: "#DDF5EB"; style.stroke: "#177454"; style.border-radius: 10}
+  closed: {style.fill: "#FFF1D9"; style.stroke: "#AA6832"; style.border-radius: 10}
 }
 
-scan: "SOCK_DIAG listener scan"
-tcp_listen: "TCP LISTEN sockets"
-udp: "UDP sockets\n/proc/net/udp* heuristics"
-sctp: "SCTP sockets\nbest effort"
-owners: "inode -> PID ->\nprocess / service"
-filters: "Filter loopback, excluded\nCIDRs/ports, multicast"
+native: "TCP / UDP events\nSocket cookie + namespace" {class: discovery}
+audit: "Full inventory\nStartup · loss · reload · 30 s" {class: discovery}
+extra: "Additional evidence\nHolders · SCTP · publications" {class: discovery}
+dirty: "Changed groups\nActive now · new after 25 ms\nMaximum 256 groups" {class: discovery}
+snapshot: "Record serials before discovery" {class: discovery}
+scan: "Read both address families\nSOCK_DIAG + runtime bindings" {class: discovery}
+resolve: "Check holders and grants\nSubject · zone · protection" {class: discovery}
+apply: "Revoke → prepare → admit\nXDP maps or nft transaction" {class: enforcement}
+verify: "Confirm policy and serials" {shape: diamond}
+commit: "Publish approved generation\nRemember verified inventory" {class: enforcement}
+retry: "Keep uncertain grants suspended\nRequest a fresh inventory" {class: closed}
 
-scan -> tcp_listen
-scan -> udp
-scan -> sctp
-tcp_listen -> owners
-udp -> owners
-sctp -> owners
-owners -> filters
-
-observed: "ObservedState"
-config: "config.toml"
-policy: "Grant + zone policy\ncalculation"
-desired: "DesiredState"
-applied: "AppliedState"
-plan: "ReconcilePlan"
-
-filters -> observed
-config -> policy
-observed -> policy
-policy -> desired
-desired -> plan
-applied -> plan
-
-xdp: "XDP global + zone\nmap update"
-nft: "nft -f atomic ruleset"
-verify: "Verify effective policy"
-next: "AppliedState"
-
-plan -> xdp: "XDP backend"
-plan -> nft: "nft backend"
-xdp -> verify
-nft -> verify
-verify -> next
-next -> applied
-verify -> scan: "retry on failure"
-
-ordering: {
-  label: "Safety ordering"
-  prepare: "Opening: prepare policy first"
-  expose: "Opening: add whitelist entry"
-  close: "Closing: remove whitelist first"
-  cleanup: "Closing: clean supporting state"
-  prepare -> expose
-  close -> cleanup
-}
+native -> dirty
+dirty -> snapshot: "targeted"
+audit -> snapshot
+extra -> audit: "changes"
+snapshot -> scan -> resolve -> apply -> verify
+verify -> commit: "verified"
+verify -> retry: "changed or incomplete"
