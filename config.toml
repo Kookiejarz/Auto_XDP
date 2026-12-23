@@ -55,6 +55,14 @@ trusted = "deny"
 # ports = [25565]
 # [subjects.minecraft.protection]
 # profile = "minecraft"
+#
+# Optional source ASN filter for this Minecraft subject. Use Handlers or
+# 'axdp handler apply minecraft' to prepare the local IPtoASN database.
+# [modules.minecraft]
+# enabled = true
+# subject = "minecraft"
+# asn_mode = "off"  # blacklist drops listed ASNs, whitelist drops all others
+# asns = ""         # decimal numbers separated by commas, without the AS prefix
 
 [daemon]
 # Log verbosity for the Python sync daemon: debug, info, warning, error.

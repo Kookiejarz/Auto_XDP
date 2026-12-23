@@ -91,7 +91,7 @@ static __always_inline int dispatch_tcp_profile(
     struct xdp_md *ctx,
     const struct flow_key *ct,
     __u16 l3_off, __u16 inner_off,
-    const struct tcp_endpoint_policy *policy)
+    const struct tcp_endpoint_policy *policy, __u32 operation)
 {
     __u32 zero = 0;
     struct xdp_slot_ctx *sc = bpf_map_lookup_elem(&slot_ctx_map, &zero);
@@ -111,12 +111,13 @@ static __always_inline int dispatch_tcp_profile(
         sc->daddr[2] = ct->daddr[2]; sc->daddr[3] = ct->daddr[3];
         pc->policy_generation = policy->policy_generation;
         pc->profile_generation = policy->profile_generation;
-        pc->profile_id = policy->profile_id;
+        pc->profile_id = policy->profile_id | operation;
         pc->_pad = 0;
 
-        remember_handler_route(ctx, ct, IPPROTO_TCP, HANDLER_ROUTE_PROFILE,
-                               policy->profile_id, policy->policy_generation,
-                               policy->profile_generation);
+        if (!operation)
+            remember_handler_route(ctx, ct, IPPROTO_TCP, HANDLER_ROUTE_PROFILE,
+                                   policy->profile_id, policy->policy_generation,
+                                   policy->profile_generation);
         count(CNT_SLOT_CALL);
         bpf_tail_call(ctx, &tcp_profile_handlers, policy->profile_id);
     }

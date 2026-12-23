@@ -74,7 +74,8 @@ _HANDLER_SHARED_MAPS = (
     "slot_ctx_map", "hblk4", "hblk6", "udp_hv4", "udp_hv6",
     "pkt_counters", "byte_counters", "pkt_ringbuf", "evt_budget", "xdp_runtime_cfg",
     "profile_ctx_map", "tc_handler_ctx", "sctp_whitelist",
-    "sync_run_cfg", "sync_handoff4", "sync_handoff6", "sync_feedback",
+    "tcp_port_cfg", "sync_port_rate", "sync_port_state", "syn4", "syn6", "synag4", "synag6",
+    "sync_run_cfg", "sync_handoff4", "sync_handoff6", "sync_feedback", "syncookie_prog_array",
 )
 
 
@@ -913,10 +914,12 @@ def load_handler_object(
     obj_path: Path,
     pin_dir: Path,
     shared_maps: list[tuple[str, Path]],
+    *,
+    prepare_maps: Callable[[Path], None] | None = None,
 ) -> bool:
     try:
         with _handler_lock(handler_map.parent):
-            preserved = _load_handler_object(handler_map, key, obj_path, pin_dir, shared_maps)
+            preserved = _load_handler_object(handler_map, key, obj_path, pin_dir, shared_maps, prepare_maps)
             if handler_map.name == "udp_port_handlers" and not preserved:
                 flush_udp_validated_for_port(handler_map.parent, key)
             return preserved
@@ -927,6 +930,7 @@ def load_handler_object(
 def _load_handler_object(
     handler_map: Path, key: int, obj_path: Path, pin_dir: Path,
     shared_maps: list[tuple[str, Path]],
+    prepare_maps: Callable[[Path], None] | None = None,
 ) -> bool:
     ingress, egress = handler_object_programs(obj_path)
     digest, preserved = _preserved_state_maps(obj_path, pin_dir)
@@ -960,9 +964,11 @@ def _load_handler_object(
         for name, _ in preserved:
             if _pinned_map_id(state_dir / name) != preserved_ids[name]:
                 raise RuntimeError(f"Persistent map was not reused: {name}")
+        if prepare_maps is not None:
+            prepare_maps(state_dir)
         if digest is not None:
             _pin_state_marker(candidate_dir, digest)
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         shutil.rmtree(candidate_dir, ignore_errors=True)
         raise RuntimeError(f"Failed to prepare handler generation: {exc}") from exc
     _transactional_handler_pair(handler_map, key, candidate_dir, pin_dir)

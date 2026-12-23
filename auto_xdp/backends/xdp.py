@@ -23,7 +23,7 @@ from typing import Collection, Iterator, Mapping
 
 from auto_xdp import config as cfg
 from auto_xdp.admin import handlers as handler_admin
-from auto_xdp.admin import kernel_modules, module_runtime
+from auto_xdp.admin import kernel_modules, minecraft_prefixes, module_runtime
 from auto_xdp.install_state import atomic_write_json
 from auto_xdp.backends.base import BackendStatus, PortBackend
 from auto_xdp.backends.tcp_cache import TcpCacheSizer
@@ -54,6 +54,7 @@ from auto_xdp.bpf.maps import (
     XDP_CFG_FLAG_SLOT_DROP,
     XDP_CFG_FLAG_ECN_REFUSED,
     XDP_CFG_FLAG_ICMP_REPLY,
+    XDP_CFG_FLAG_MC_ASN,
     XDP_CFG_FLAG_TRACKED_FRAGMENTS,
     XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE,
     XDP_CFG_FLAG_TCP_CACHE_AUTO,
@@ -117,6 +118,8 @@ def _compute_cfg_flags(desired: BackendProjection, sizer: TcpCacheSizer | None =
         flags |= XDP_CFG_FLAG_SLOT_DROP
     if desired.config.ICMP_REPLY_ENABLED:
         flags |= XDP_CFG_FLAG_ICMP_REPLY
+    if desired.config.MINECRAFT_ASN:
+        flags |= XDP_CFG_FLAG_MC_ASN
     if desired.config.IP_FRAGMENTS == "tracked":
         flags |= XDP_CFG_FLAG_TRACKED_FRAGMENTS
     if desired.config.SYNCOOKIE_ENABLED and desired.config.SYNCOOKIE_ADAPTIVE:
@@ -899,11 +902,50 @@ class XdpBackend(PortBackend):
             return int.from_bytes(handler_admin._state_marker(marker)[:8], "little") or 1
         return managed[1] if managed is not None and managed[0] == live_id else None
 
+    def _minecraft_scope(self, projection: BackendProjection) -> tuple[int, ...]:
+        selected = projection.config.MINECRAFT_ASN
+        if not selected:
+            return ()
+        endpoints = {(zone, port) for (protocol, _, port, zone), policy in projection.endpoint_policies.items()
+                     if protocol == "tcp" and policy.allow and policy.profile == _MINECRAFT_PROFILE
+                     and policy.subject == selected.subject}
+        # Only reachable endpoints received a generation in _desired_tcp_values.
+        return tuple(sorted(self._policy_generations[key][1] for key in endpoints if key in self._policy_generations))
+
+    def _load_minecraft_filter(
+        self, profile_id: int, obj: Path, generations: tuple[int, ...], expected: str,
+    ) -> bool:
+        # Rollback also comes here. Its live snapshot can intentionally differ
+        # from the TOML that a second editor just saved. Never reopen that file.
+        root = Path(self.config.BPF_PIN_DIR)
+        config = Path(self.config.TOML_CONFIG_PATH)
+        selected = self.config.MINECRAFT_ASN
+
+        def prepare(maps: Path) -> None:
+            if selected:
+                minecraft_prefixes.stage(maps, config, selected, generations, expected)
+
+        try:
+            with ExitStack() as locks:
+                if not self.module_maintenance:
+                    locks.enter_context(handler_admin.nonblocking_locks())
+                handler_admin.load_handler_object(
+                    root / "tcp_profile_handlers", profile_id, obj,
+                    root / "profile_handlers/tcp" / str(profile_id),
+                    handler_admin.handler_shared_maps(obj, root), prepare_maps=prepare,
+                )
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._profile_error = str(exc)
+            log.error("Cannot load Minecraft ASN filter: %s", exc)
+            return False
+        return True
+
     def _ensure_profile_handlers(
         self,
         desired: dict[tuple[str, int], str],
         profile_generation: int,
         dry_run: bool,
+        generations: tuple[int, ...] = (),
     ) -> tuple[set[tuple[str, int]], int]:
         failures: set[tuple[str, int]] = set()
         install_dir = self._profile_install_dir()
@@ -928,21 +970,44 @@ class XdpBackend(PortBackend):
         live_id = self._pinned_program_id(live_pin)
         managed = self._managed_profile_handler()
         object_digest = hashlib.sha256(object_path.read_bytes()).hexdigest()
+        asn_identity = ""
+        selected = getattr(self.config, "MINECRAFT_ASN", None)
+        if selected and not dry_run:
+            try:
+                asn_identity = minecraft_prefixes.identity(
+                    Path(self.config.TOML_CONFIG_PATH), selected, generations,
+                )
+            except (OSError, RuntimeError) as exc:
+                self._profile_error = str(exc)
+                log.error("Cannot prepare Minecraft ASN filter: %s", exc)
+                return set(desired), 0
         try:
-            recorded_digest = json.loads(self._profile_marker().read_text(encoding="utf-8")).get("object_digest")
+            record = json.loads(self._profile_marker().read_text(encoding="utf-8"))
+            recorded_digest = record.get("object_digest")
+            recorded_asn = record.get("asn_identity", "")
         except (OSError, ValueError, AttributeError):
             recorded_digest = None
+            recorded_asn = ""
         self.tcp_profile_map.verify()
         array_value = self.tcp_profile_map.value(profile_id)
         array_id = array_value[0] if array_value else None
         if (managed == (live_id, profile_generation) and recorded_digest == object_digest and array_id == live_id
+                and recorded_asn == asn_identity
                 and self._profile_egress_ready(profile_id)):
             return failures, profile_generation
         if dry_run:
             log.info("Would load Minecraft profile handler ID %d", profile_id)
             return failures, profile_generation
-        if not self._profile_command("load", profile_id, object_path):
+        if asn_identity or recorded_asn:
+            loaded = self._load_minecraft_filter(profile_id, object_path, generations, asn_identity)
+        else:
+            loaded = self._profile_command("load", profile_id, object_path)
+        if not loaded:
             self.tcp_profile_map.refresh()
+            # Retaining the old object cannot certify a different source filter
+            # or grant admission to a newly assigned endpoint generation.
+            if recorded_asn != asn_identity or (asn_identity and managed != (live_id, profile_generation)):
+                return set(desired), 0
             restored = self.tcp_profile_map.value(profile_id)
             retained = self._retained_profile_generation(
                 profile_id, self._pinned_program_id(live_pin), restored[0] if restored else None, managed,
@@ -968,6 +1033,8 @@ class XdpBackend(PortBackend):
                     "program_id": live_id,
                     "profile_generation": profile_generation,
                     "object_digest": object_digest,
+                    "asn_identity": asn_identity,
+                    "asn_generations": generations,
                 },
                 mode=0o600,
             )
@@ -2043,6 +2110,7 @@ class XdpBackend(PortBackend):
                 projection.tcp_protection_profiles,
                 tentative_profile_generation,
                 dry_run,
+                self._minecraft_scope(projection),
             )
             if failed_profile_endpoints:
                 result.blocked_endpoints.update({key: "protection profile installation failed"

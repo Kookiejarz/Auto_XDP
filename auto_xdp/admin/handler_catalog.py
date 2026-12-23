@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import Any, Callable, ContextManager, Iterator
 
 from auto_xdp import config as configuration
-from auto_xdp import module_control
-from auto_xdp.admin import config_file, handlers, module_runtime, kernel_modules
+from auto_xdp import minecraft_asn, module_control
+from auto_xdp.admin import config_file, handlers, minecraft_prefixes, module_runtime, kernel_modules
 
 
 _IDENTIFIER = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -123,6 +123,8 @@ class Field:
                 raise ValueError(f"{self.name}: minimum is {self.minimum}")
             if self.maximum is not None and value > self.maximum:
                 raise ValueError(f"{self.name}: maximum is {self.maximum}")
+        elif self.type == "asns":
+            value = ",".join(map(str, minecraft_asn.numbers(value)))
         elif self.type == "json":
             if isinstance(value, str):
                 def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -425,6 +427,10 @@ def fields_for(module: Module) -> tuple[Field, ...]:
     fields = [Field("enabled", "Enabled", "bool", True)]
     if module.kind == "minecraft":
         fields.append(Field("subject", "Existing policy subject", help="Use a subject already defined in the policy config."))
+        fields.append(Field("asn_mode", "ASN filter", default="off", choices=minecraft_asn.MODES,
+                            help="Blacklist blocks listed ASNs. Whitelist blocks all others, including unknowns."))
+        fields.append(Field("asns", "ASN numbers", "asns",
+                            help="Use digits, commas or spaces. Apply uses IPtoASN IPv4 and IPv6 data."))
     elif module.kind not in {"syncookie", "icmp"}:
         if module.kind == "custom":
             fields.append(Field("kind", "Attach to", default="tcp", choices=_KINDS))
@@ -446,6 +452,8 @@ def settings(module: Module, data: dict[str, Any], *, include_draft: bool = True
     values.update({key: value for key, value in saved.items() if key in values})
     if include_draft:
         values.update(saved.get("draft", {}))
+    if module.kind == "minecraft":
+        values["asns"] = ",".join(map(str, minecraft_asn.numbers(values["asns"])))
     return values
 
 
@@ -474,8 +482,10 @@ def validate(module: Module, values: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"{module.name} uses IP protocol {module.target}")
         else:
             handlers.normalize_handler_port(result["target"])
-    if kind == "minecraft" and not result["subject"].strip():
-        raise ValueError("Choose an existing policy subject")
+    if kind == "minecraft":
+        if not result["subject"].strip():
+            raise ValueError("Choose an existing policy subject")
+        minecraft_asn.policy(result)
     return result
 
 
@@ -795,6 +805,22 @@ def _managed_result(context: Context, module: Module, values: dict[str, Any], en
     program_id = handlers.pinned_program_id(pin)
     if handlers._pinned_u32_lookup(table, struct.pack("=I", key)) != program_id:
         raise RuntimeError(f"{module.name} dispatch entry does not match the loaded program")
+    selected = minecraft_asn.policy(values)
+    marker = Path(env.get("RUN_STATE_DIR") or context.run_state_dir) / "profile-handlers/tcp/minecraft"
+    if selected or marker.exists():
+        record = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise RuntimeError("Invalid Minecraft profile ownership record")
+        generations = minecraft_prefixes.scope_ids(record.get("asn_generations", []))
+        expected = minecraft_prefixes.identity(context.config, selected, generations)
+        if record.get("program_id") != program_id or record.get("asn_identity", "") != expected:
+            raise RuntimeError("The active Minecraft handler does not match the saved ASN filter")
+        if selected:
+            if not generations:
+                return f"Configuration applied; waiting for an eligible TCP endpoint for subject {selected.subject}."
+            minecraft_prefixes.check_scope(pin.parent / "maps", selected, generations)
+            return (f"{module.name} program {program_id} has an active ASN {selected.mode} "
+                    f"for {selected.subject} ({len(selected.asns)} selected).")
     return f"{module.name} applied; program {program_id} is in the dispatch table."
 
 
@@ -819,6 +845,25 @@ def _update_syncookie(context: Context, module: Module, values: dict[str, Any], 
     # An absent listener permits legacy activation. Once sent, a lost reply
     # must surface as an activation failure, never start a second writer.
     return module_control.request(run_dir, pid, revision, context.bpf_pin_dir.resolve())
+
+
+def _update_minecraft_asn(context: Context, module: Module, values: dict[str, Any], revision: str) -> str | None:
+    """Keep the running listener gate and verified sessions across list changes."""
+    _, _, env = _managed_environment(context)
+    run_dir = Path(env.get("RUN_STATE_DIR") or context.run_state_dir)
+    settled = run_dir / "backend_settled"
+    if not settled.exists() and _controller_commands(context) is None:
+        return None
+    pid = int(settled.read_text().strip())
+    if ((run_dir / "backend").read_text().strip() != "xdp" or pid <= 1
+            or not _daemon_matches(context, pid, watch_only=True)):
+        raise RuntimeError("Wait for the active XDP controller before changing the Minecraft ASN filter")
+    _phase("updating the Minecraft ASN filter in the running controller")
+    reply = module_control.request(run_dir, pid, revision, context.bpf_pin_dir.resolve(), module="minecraft-asn")
+    if reply is None:
+        raise RuntimeError("Live Minecraft updates unavailable. The controller was left running to preserve players")
+    _phase("verifying the active Minecraft ASN filter")
+    return _managed_result(context, module, values, env)
 
 
 class ActivationError(RuntimeError):
@@ -849,8 +894,13 @@ def configure(context: Context, module: Module, updates: dict[str, Any], *, appl
             _phase(("building and checking " if module.path.endswith(".c") else "checking ") + Path(module.path).name)
             obj = _checked_object(context, module, values)
         try:
-            _phase("saving configuration")
             candidate = _effective_config(module, values, data, obj) if apply else copy.deepcopy(data)
+            if apply and module.kind == "minecraft" and str(candidate.get("policy", {}).get("mode", "audit")).lower() == "enforce":
+                selected = minecraft_asn.policy(values)
+                if selected:
+                    _phase("preparing IPv4 and IPv6 networks from IPtoASN")
+                    minecraft_prefixes.prepare(context.config, selected)
+            _phase("saving configuration")
             if not apply:
                 candidate.setdefault("modules", {}).setdefault(module.id, {})["draft"] = values
                 # Validate built-in configuration fields even when saving a draft.
@@ -881,6 +931,13 @@ def configure(context: Context, module: Module, updates: dict[str, Any], *, appl
                     message = _update_syncookie(context, module, values, saved_revision)
                     if message is not None:
                         return message
+                if kind == "minecraft" and str(mode).lower() == "enforce" and values["enabled"]:
+                    previous = data.get("subjects", {}).get(values["subject"], {}).get("protection", {})
+                    if (previous.get("profile") == "minecraft"
+                            and (context.bpf_pin_dir / "profile_handlers/tcp/1/prog").exists()):
+                        message = _update_minecraft_asn(context, module, values, saved_revision)
+                        if message is not None:
+                            return message
                 env = _refresh_managed_runtime(context)
                 # As the launcher reads it: any letter case.
                 if str(mode).lower() != "enforce":

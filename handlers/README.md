@@ -142,6 +142,70 @@ ICMP exposes one Enabled switch for IPv4 and IPv6 Echo Reply checks together,
 stored in `[modules.icmp]`. Its sources live beside SCTP and GRE; `axdp_icmp.c` is the
 kernel dependency of `icmp_handler.c`, not a second configurable handler.
 
+### Optional Minecraft ASN filter
+
+In **Handlers → Minecraft Java**, select the existing subject, choose an
+**ASN filter** mode and enter decimal **ASN numbers** separated by commas or
+spaces. Leave off the `AS` prefix. **Save** keeps a draft. **Apply** activates
+the filter in XDP enforce mode. The default is `off`.
+
+| Mode | Listed source | Unlisted or unknown source |
+| --- | --- | --- |
+| `off` | Normal MC checks | Normal MC checks |
+| `blacklist` | Drop | Normal MC checks |
+| `whitelist` | Normal MC checks | Drop |
+
+For example, review a draft for the existing `paper` subject with the CLI.
+Replace the example numbers with networks you intend to filter.
+
+```sh
+sudo axdp handler config minecraft --set subject=paper --set asn_mode=blacklist --set asns=3333,112
+axdp handler config minecraft
+sudo axdp handler apply minecraft
+```
+
+To allow only the saved networks, choose `whitelist` after checking player
+egress addresses. To turn the filter off and keep the MC handler and saved
+numbers, run `sudo axdp handler apply minecraft --set asn_mode=off`.
+
+One filter follows the subject selected in `[modules.minecraft]` across its
+listening ports and zones. Changing the subject moves the filter. Other
+subjects keep their own admission rules. Filtering uses the source IP seen by
+XDP. Behind a TCP proxy, this can be the proxy's network for every player.
+An ASN can include many legitimate players. A whitelist grants no exemption
+from rate limits, protocol checks or server authentication.
+
+Upgrade the firewall, handler and loader together. For new connections, the
+Minecraft handler checks the ASN list before charging the port, source or
+prefix SYN budgets. A rejected SYN cannot trigger a SYN Cookie challenge,
+extend cooldown or use another player's last slot. Admitted sources share
+the normal firewall limits. The handler also checks outstanding cookie ACKs
+and unverified Minecraft data. Changing the list preserves verified sessions.
+This covers status queries and logins in both online and offline mode.
+
+On an active Minecraft profile, the CLI and TUI ask the running XDP
+controller to apply just the ASN settings. This keeps its listener tracking
+and verified sessions in place. The controller checks the saved revision
+before confirming the change. If its live control socket is unavailable,
+Apply reports an error and leaves the controller running. Check
+`axdp backend` and retry after the controller is ready.
+
+On the first enforce-mode **Apply** with filtering enabled, the CLI or TUI
+downloads the [IPtoASN combined IPv4/IPv6 database](https://iptoasn.com/) over
+HTTPS. The default cache is `/etc/auto_xdp/config.toml.ip2asn.tsv.gz` beside
+the active configuration. The lookup is local. No player IPs or selected
+ASNs are sent to the provider. Reapply to refresh a cache older than 24 hours.
+The watcher reuses the local file without network requests. For a disconnected
+installation, pre-stage a current combined TSV gzip at this path with private
+write permissions. After editing TOML directly, run
+`sudo axdp handler apply minecraft` to prepare the cache.
+
+Both active modes require a non-empty list. Each number must have at least
+one range in the data. A failed download, invalid file or oversized selection
+(over 65,536 prefixes per address family) stops Apply before changing the
+configuration. The loader verifies the new tables before publishing the
+handler. The previous tables remain in service if staging fails.
+
 ### Live SYN Cookie parameters
 
 With SYN Cookie already enabled and both hooks healthy, use **Apply** in

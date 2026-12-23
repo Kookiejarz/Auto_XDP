@@ -19,6 +19,49 @@ def confirmed():
     return ApplyResult(plan=ReconcilePlan(), applied=AppliedState(evidence=evidence))
 
 
+@pytest.mark.parametrize("mode", ["blacklist", "whitelist", "off"])
+def test_minecraft_live_overlay_retains_other_settings_and_needs_no_cookie(controller, monkeypatch, mode):
+    backend, path, _, pin = controller
+    subjects = {"paper": {"protection": {"profile": "minecraft"}}}
+    monkeypatch.setattr(cfg, "SUBJECTS", subjects)
+    monkeypatch.setattr(cfg, "SYNCOOKIE_ENABLED", False)
+    monkeypatch.setattr(cfg, "MINECRAFT_ASN", cfg.minecraft_asn.Policy("paper", "blacklist", (64497,)))
+    doc = config_file.read_snapshot(path)
+    doc.data["modules"]["minecraft"] = {
+        "enabled": True, "subject": "paper", "asn_mode": mode, "asns": "64496",
+        "draft": {"asns": "64498"},
+    }
+    revision = doc.save()
+
+    def apply(candidate):
+        assert cfg.MINECRAFT_ASN.asns == (64497,)
+        assert not candidate.SYNCOOKIE_ENABLED and candidate.SYNCOOKIE_ACTIVATION_PERCENT == 90
+        assert candidate.SUBJECTS == subjects and candidate.BPF_PIN_DIR == str(pin)
+        result = confirmed()
+        del result.applied.evidence["sync_run_cfg"]
+        result.applied.evidence["tcp_profile_map"] = "confirmed"
+        return {"apply_result": result}
+
+    syncer._update_module(backend, path, revision, pin, apply, mock.Mock(), module="minecraft-asn")
+    expected = None if mode == "off" else cfg.minecraft_asn.Policy("paper", mode, (64496,))
+    assert cfg.snapshot_config().MINECRAFT_ASN == expected
+    syncer.module_runtime.syncookie_binding.assert_not_called()
+
+
+def test_minecraft_hot_update_cannot_create_or_change_a_grant(controller, monkeypatch):
+    backend, path, _, pin = controller
+    monkeypatch.setattr(cfg, "SUBJECTS", {"paper": {"protection": {}}})
+    doc = config_file.read_snapshot(path)
+    doc.data["modules"]["minecraft"] = {
+        "enabled": True, "subject": "paper", "asn_mode": "blacklist", "asns": "64496",
+    }
+    revision = doc.save()
+    apply = mock.Mock()
+    with pytest.raises(ValueError, match="already be active"):
+        syncer._update_module(backend, path, revision, pin, apply, mock.Mock(), module="minecraft-asn")
+    apply.assert_not_called()
+
+
 @pytest.fixture
 def controller(monkeypatch, tmp_path):
     pin = (tmp_path / "pins").resolve()
@@ -123,7 +166,7 @@ def test_module_preflight_requires_live_generation(controller, monkeypatch, reas
         monkeypatch.setattr(cfg, "POLICY_MODE", "audit")
     apply = mock.Mock()
     with pytest.raises((RuntimeError, ValueError)):
-        syncer._update_syncookie(backend, path, revision, pin, apply, mock.Mock())
+        syncer._update_module(backend, path, revision, pin, apply, mock.Mock(), module="syncookie")
     apply.assert_not_called()
     assert cfg.SYNCOOKIE_ACTIVATION_PERCENT == 90
 
@@ -151,7 +194,7 @@ def test_failed_update_restores_previous_snapshot_and_preserves_newer_disk_edit(
         return {"apply_result": result}
     message = "Retry scheduled" if fault == "rollback" else "Previous live policy restored"
     with pytest.raises(RuntimeError, match=message) as failed:
-        syncer._update_syncookie(backend, path, revision, pin, apply, retry)
+        syncer._update_module(backend, path, revision, pin, apply, retry, module="syncookie")
     assert attempts == [65, 90]
     assert retry.call_count == int(fault == "rollback")
     assert cfg._SYNCOOKIE_BY_PORT == {22: "always"} and cfg.SYNCOOKIE_ACTIVATION_PERCENT == 90

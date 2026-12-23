@@ -33,7 +33,9 @@ all: $(OBJS)
 	$(CLANG) $(CFLAGS) -c $< -o $@
 
 minecraft_handler.o: ../bpf/include/counters.h ../bpf/include/flow_keys.h \
-                     ../bpf/include/linux_conntrack.h minecraft_state.h
+                     ../bpf/include/keys.h ../bpf/include/rate_limit.h ../bpf/include/syn_maps.h \
+                     ../bpf/include/syncookie_feedback.h \
+                     ../bpf/include/linux_conntrack.h ../bpf/include/syncookie_dispatch.h minecraft_state.h
 
 icmp_handler.o: ../bpf/include/icmp_ct_tuple.h
 

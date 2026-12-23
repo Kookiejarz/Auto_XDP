@@ -14,6 +14,8 @@
 #include "common.h"
 #include "flow_keys.h"
 #include "map_sizes.h"
+#include "rate_limit.h"
+#include "syncookie_dispatch.h"
 #include "minecraft_state.h"
 #include "handler_state.h"
 
@@ -52,6 +54,44 @@ MC_RATE_MAP(mc_status_rate4, struct mc_rate_key_v4, RATE_MAP_MAX_ENTRIES_V4);
 MC_RATE_MAP(mc_status_rate6, struct mc_rate_key_v6, RATE_MAP_MAX_ENTRIES_V6);
 MC_RATE_MAP(mc_login_rate4, struct mc_rate_key_v4, RATE_MAP_MAX_ENTRIES_V4);
 MC_RATE_MAP(mc_login_rate6, struct mc_rate_key_v6, RATE_MAP_MAX_ENTRIES_V6);
+
+/* These are configuration, outside the persistent session schema. Prepare
+ * them on the unpublished handler so both families switch together. A
+ * policy generation identifies one authorized (zone, port) and its owner. */
+#define MC_ASN_BLACKLIST 1
+#define MC_ASN_WHITELIST 2
+struct mc_prefix4 { __u32 prefixlen; __be32 addr; };
+struct mc_prefix6 { __u32 prefixlen; __u32 addr[4]; };
+
+#define MC_ASN_MAP(name, map_type, key_type)                    \
+    struct {                                                    \
+        __uint(type, map_type);                                 \
+        __uint(map_flags, BPF_F_NO_PREALLOC);                    \
+        __uint(max_entries, 65536);                             \
+        __type(key, key_type);                                  \
+        __type(value, __u32);                                   \
+    } name SEC(".maps")
+
+MC_ASN_MAP(mc_asn_scope, BPF_MAP_TYPE_HASH, __u64);
+MC_ASN_MAP(mc_asn4, BPF_MAP_TYPE_LPM_TRIE, struct mc_prefix4);
+MC_ASN_MAP(mc_asn6, BPF_MAP_TYPE_LPM_TRIE, struct mc_prefix6);
+
+static __noinline bool mc_asn_allowed(const struct flow_key *key, __u64 generation)
+{
+    __u32 *mode = bpf_map_lookup_elem(&mc_asn_scope, &generation);
+    if (!mode)
+        return true;
+    bool match;
+    if (key->family == CT_FAMILY_IPV4) {
+        struct mc_prefix4 src = { .prefixlen = 32, .addr = key->saddr[0] };
+        match = bpf_map_lookup_elem(&mc_asn4, &src) != NULL;
+    } else {
+        struct mc_prefix6 src = { .prefixlen = 128 };
+        __builtin_memcpy(src.addr, key->saddr, sizeof(src.addr));
+        match = bpf_map_lookup_elem(&mc_asn6, &src) != NULL;
+    }
+    return *mode == MC_ASN_WHITELIST ? match : *mode == MC_ASN_BLACKLIST && !match;
+}
 
 /* A global function, not an inline: the verifier checks it once instead of
  * once per drop exit. This parser has dozens of exits reached in thousands of
@@ -371,6 +411,22 @@ static __always_inline bool pending_budget_ok(
     return true;
 }
 
+/* Only called for a rate-limited SYN after admission by this handler's
+ * own ASN policy. Both paths use the firewall's pinned maps and limits. */
+static __noinline enum syncookie_guard_verdict mc_syn_guard(
+    struct xdp_md *ctx, struct flow_key *key)
+{
+    __u32 port = bpf_ntohs(key->dport);
+    __u64 now = bpf_ktime_get_ns();
+    struct xdp_runtime_cfg *cfg = runtime_cfg();
+    const struct tcp_port_policy_cfg *policy = bpf_map_lookup_elem(&tcp_port_cfg, &port);
+    enum syncookie_guard_verdict verdict = check_syn_budget(ctx, key, port, now, cfg, policy);
+    if (verdict == SYN_GUARD_ALLOW &&
+        precheck_new_tcp_syn(ctx, key, port, now, cfg, policy) == XDP_DROP)
+        return SYN_GUARD_DROP;
+    return verdict;
+}
+
 SEC("xdp")
 int xdp_minecraft_handler(struct xdp_md *ctx)
 {
@@ -391,8 +447,11 @@ int xdp_minecraft_handler(struct xdp_md *ctx)
     __u64 now;
 
     if (!sc || !profile || sc->ip_proto != IPPROTO_TCP ||
-        profile->profile_id != MC_PROFILE_ID || !profile->policy_generation ||
-        !profile->profile_generation)
+        !profile->policy_generation || !profile->profile_generation)
+        return profile_drop(ctx);
+    bool syn_check = profile->profile_id == (MC_PROFILE_ID | XDP_PROFILE_SYN_CHECK);
+    bool cookie_check = profile->profile_id == (MC_PROFILE_ID | XDP_PROFILE_COOKIE_CHECK);
+    if (profile->profile_id != MC_PROFILE_ID && !syn_check && !cookie_check)
         return profile_drop(ctx);
     l3_off = (__u32)sc->l3_offset;
     inner_off_u32 = (__u32)sc->inner_offset;
@@ -404,6 +463,22 @@ int xdp_minecraft_handler(struct xdp_md *ctx)
         return profile_drop(ctx);
 
     fill_flow_key(&key, sc);
+    if (syn_check || cookie_check) {
+        if (!mc_asn_allowed(&key, profile->policy_generation))
+            return profile_drop(ctx);
+        enum syncookie_guard_verdict verdict = syn_check ? mc_syn_guard(ctx, &key) : SYN_GUARD_COOKIE;
+        if (verdict == SYN_GUARD_DROP) {
+            /* The guard recorded its TCP reason. A tail call never returns
+             * to the firewall's traffic totals wrapper. */
+            count_bytes(true, packet_length(ctx));
+            return XDP_DROP;
+        }
+        if (verdict == SYN_GUARD_COOKIE) {
+            bpf_tail_call(ctx, &syncookie_prog_array, 0);
+            count(CNT_SYN_COOKIE_TAILCALL_MISS);
+            return profile_drop(ctx);
+        }
+    }
     inner_off = (__u16)inner_off_u32;
     {
         void *pre_data = (void *)(long)ctx->data;
@@ -448,6 +523,8 @@ int xdp_minecraft_handler(struct xdp_md *ctx)
         /* A SYN aimed at an existing connection must not erase its proof or
          * revive revoked authorization. Linux owns actual tuple reuse. */
         if (!live) {
+            if (!syn_check && !mc_asn_allowed(&key, profile->policy_generation))
+                return profile_result(ctx, inner_off, XDP_DROP);
             cleanup_pending(&key);
             bpf_map_delete_elem(&mc_verified, &key);
         }
@@ -463,6 +540,16 @@ int xdp_minecraft_handler(struct xdp_md *ctx)
         bpf_ct_release(ct);
         cleanup_pending(&key);
         bpf_map_delete_elem(&mc_verified, &key);
+        return profile_result(ctx, inner_off, XDP_PASS);
+    }
+    /* FIN cleared the MC proof. Let Linux validate the final ACK, including
+     * retries if conntrack saw an ACK before the socket did. No payload or
+     * admission state can pass through this closing-only path. */
+    if ((snapshot.tcp_state == TCP_CONNTRACK_LAST_ACK_LOCAL ||
+         snapshot.tcp_state == TCP_CONNTRACK_TIME_WAIT_LOCAL) &&
+        (snapshot.status & IPS_CONFIRMED_LOCAL) && (snapshot.status & IPS_SEEN_REPLY_LOCAL) &&
+        tcp_pure_ack(((__u8 *)tcp)[13], l4_len, tcp->doff)) {
+        bpf_ct_release(ct);
         return profile_result(ctx, inner_off, XDP_PASS);
     }
     struct mc_verified_val *verified = bpf_map_lookup_elem(&mc_verified, &key);
@@ -500,6 +587,10 @@ int xdp_minecraft_handler(struct xdp_md *ctx)
     if (!payload_len)
         return profile_result(ctx, inner_off, pending && now >= pending->hard_deadline_ns
                               ? XDP_DROP : XDP_PASS);
+    /* A filter may change after TCP setup. Check unverified data too, before
+     * spending a dialogue slot or admitting a login. */
+    if (!mc_asn_allowed(&key, profile->policy_generation))
+        return profile_result(ctx, inner_off, XDP_DROP);
     if (!pending) {
         struct mc_l7_pending_val initial = {
             .first_seen_ns = now,

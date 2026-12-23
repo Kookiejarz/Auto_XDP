@@ -750,6 +750,7 @@ XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE   = 1 << 8  # adapt the auto-mode challenge thre
 XDP_CFG_FLAG_TCP_CACHE_DISABLED   = 1 << 9
 XDP_CFG_FLAG_TCP_CACHE_NO_HINTS   = 1 << 10
 XDP_CFG_FLAG_TCP_CACHE_AUTO       = 1 << 14
+XDP_CFG_FLAG_MC_ASN               = 1 << 15
 XDP_CFG_TCP_CACHE_ORDER_SHIFT     = 11      # log2(slots per CPU) - 8
 
 

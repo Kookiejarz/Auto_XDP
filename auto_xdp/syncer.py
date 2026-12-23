@@ -60,7 +60,7 @@ def observe_system_state(*, config: cfg.ConfigSnapshot | None = None):
 def _reload_config(config_path: str) -> bool:
     """Reload config without disturbing the last known-good configuration."""
     try:
-        apply_toml_config(load_toml_config(config_path, strict=True))
+        apply_toml_config(load_toml_config(config_path, strict=True), source=config_path)
     except Exception as exc:
         log.error("Configuration reload failed; retaining previous configuration: %s", exc)
         return False
@@ -153,7 +153,7 @@ def sync_once(
     }
 
 
-def _confirm_module_update(report: dict[str, object]) -> None:
+def _confirm_module_update(report: dict[str, object], *, minecraft: bool = False) -> None:
     result = report.get("apply_result")
     if not isinstance(result, ApplyResult) or not result.successful or result.applied is None:
         reason = "policy reconciliation failed"
@@ -162,17 +162,19 @@ def _confirm_module_update(report: dict[str, object]) -> None:
                 result.failures[0].reason if result.failures else
                 next(iter(result.blocked_endpoints.values()), reason))
         raise RuntimeError(reason)
-    for resource in ("sync_run_cfg", "runtime_config", "_tcp_policy_map"):
+    hook = "tcp_profile_map" if minecraft else "sync_run_cfg"
+    for resource in (hook, "runtime_config", "_tcp_policy_map"):
         if result.applied.evidence.get(resource) != "confirmed":
             raise RuntimeError(f"Missing kernel readback for {resource}")
 
 
-def _update_syncookie(
+def _update_module(
     backend: XdpBackend, config_path: Path, revision: str, pin_dir: Path,
     reconcile: Callable[[cfg.ConfigSnapshot], dict[str, object]],
     retry: Callable[[], None],
+    *, module: str,
 ) -> str:
-    """Apply only this revision's SYN Cookie settings on the watch thread."""
+    """Apply only one module from this saved revision, using the existing writer."""
     live = cfg.snapshot_config()
     if live.POLICY_MODE != "enforce" or Path(live.BPF_PIN_DIR).resolve() != pin_dir:
         raise RuntimeError("The selected XDP policy is not active")
@@ -182,24 +184,43 @@ def _update_syncookie(
     document = config_file.read_snapshot(config_path)
     if document.revision != revision:
         raise RuntimeError("Configuration changed before activation. Reload the settings and retry")
-    section = document.data.get("modules", {}).get("syncookie", {})
-    candidate = cfg.syncookie_candidate(live, section)
-    binding = module_runtime.syncookie_binding(pin_dir)
-    if binding is None or syncookie._read_sysctl() != 1:
-        raise RuntimeError("SYN Cookie programs or sysctl are no longer ready")
-    ready, reason = syncookie.probe_reqsk_handoff_environment()
-    if not ready:
-        raise RuntimeError(reason)
+    modules = document.data.get("modules", {})
+    if module == "minecraft-asn":
+        candidate = cfg.minecraft_asn_candidate(live, modules.get("minecraft", {}))
+        binding = None
+        publish = cfg.publish_minecraft_asn
+        message = "Minecraft ASN filter updated live."
+    elif module == "syncookie":
+        candidate = cfg.syncookie_candidate(live, modules.get("syncookie", {}))
+        binding = module_runtime.syncookie_binding(pin_dir)
+        if binding is None or syncookie._read_sysctl() != 1:
+            raise RuntimeError("SYN Cookie programs or sysctl are no longer ready")
+        ready, reason = syncookie.probe_reqsk_handoff_environment()
+        if not ready:
+            raise RuntimeError(reason)
+        publish = cfg.publish_syncookie
+        message = f"SYN Cookie parameters updated live (XDP {binding[0]}, TC {binding[1]})."
+    else:
+        raise RuntimeError("Unknown live module update")
+
+    def apply(snapshot: cfg.ConfigSnapshot) -> None:
+        report = reconcile(snapshot)
+        if module == "minecraft-asn":
+            _confirm_module_update(report, minecraft=True)
+        else:
+            _confirm_module_update(report)
 
     try:
-        _confirm_module_update(reconcile(candidate))
-        if backend.is_stale() or module_runtime.syncookie_binding(pin_dir) != binding:
+        apply(candidate)
+        if backend.is_stale():
+            raise RuntimeError("The active XDP generation changed during activation")
+        if binding is not None and module_runtime.syncookie_binding(pin_dir) != binding:
             raise RuntimeError("SYN Cookie programs changed during activation")
         # The file lock is only needed for publication. Never hold it while
         # doing discovery, taking handler locks or waiting for the kernel.
         try:
             with config_file.checked_revision(document.path, revision):
-                cfg.publish_syncookie(candidate)
+                publish(candidate)
         except config_file.ConfigConflictError as conflict:
             raise RuntimeError("Configuration changed during activation. Reload the settings and retry") from conflict
     except Exception as error:
@@ -208,12 +229,12 @@ def _update_syncookie(
         try:
             if backend.is_stale():
                 raise RuntimeError("the active XDP generation changed")
-            _confirm_module_update(reconcile(live))
+            apply(live)
         except Exception as rollback:
             retry()
             raise RuntimeError(f"{error}. Previous policy could not be confirmed ({rollback}). Retry scheduled") from error
         raise RuntimeError(f"{error}. Previous live policy restored") from error
-    return f"SYN Cookie parameters updated live (XDP {binding[0]}, TC {binding[1]})."
+    return message
 
 
 def _format_backend_status(status) -> str:
@@ -376,7 +397,7 @@ def watch(
         finally:
             last_verification_t = monotonic()
 
-    def _apply_module(revision: str, pin_dir: Path) -> str:
+    def _apply_module(revision: str, pin_dir: Path, module: str = "syncookie") -> str:
         if dry_run or mode not in (None, "enforce") or not isinstance(backend, XdpBackend):
             raise RuntimeError("No active XDP policy controller")
 
@@ -389,7 +410,7 @@ def watch(
                 backend.close()
                 backend = None
 
-        return _update_syncookie(backend, Path(config_path), revision, pin_dir, _sync, retry)
+        return _update_module(backend, Path(config_path), revision, pin_dir, _sync, retry, module=module)
 
     resources = ExitStack()
     try:

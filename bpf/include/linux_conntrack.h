@@ -49,6 +49,8 @@ extern void bpf_ct_release(struct nf_conn *ct) __ksym;
 #define IPS_CONFIRMED_LOCAL (1UL << 3)
 #define TCP_CONNTRACK_SYN_RECV_LOCAL 2
 #define TCP_CONNTRACK_ESTABLISHED_LOCAL 3
+#define TCP_CONNTRACK_LAST_ACK_LOCAL 6
+#define TCP_CONNTRACK_TIME_WAIT_LOCAL 7
 
 struct linux_ct_snapshot {
     unsigned long status;

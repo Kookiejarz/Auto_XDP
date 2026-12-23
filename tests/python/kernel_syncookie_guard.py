@@ -8,6 +8,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 import ctypes
+import gzip
 import os
 from pathlib import Path
 import socket
@@ -19,20 +20,22 @@ import threading
 import time
 from unittest import mock
 
-from auto_xdp.admin import config_file, handler_catalog, module_runtime
+from auto_xdp.admin import config_file, handler_catalog, handlers, minecraft_prefixes, module_runtime
 from auto_xdp.backends.xdp import XdpBackend
 from auto_xdp.bpf.maps import (
-    BpfPortPolicyMap, BpfRuntimeConfigMap, BpfSyncookieRuntimeMap, XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE,
+    BpfPortPolicyMap, BpfRateOuterMap, BpfRuntimeConfigMap, BpfSyncookieRuntimeMap,
+    XDP_CFG_FLAG_MC_ASN, XDP_CFG_FLAG_SYNCOOKIE_ADAPTIVE,
 )
 from auto_xdp.bpf.syscall import bpf, map_value_size, obj_get
-from auto_xdp.config import parse_toml_config
+from auto_xdp.config import RATE_MAP_ENTRIES_V4, RATE_MAP_ENTRIES_V6, parse_toml_config
 from auto_xdp.discovery.listener_check import listening_sockets
 from auto_xdp.discovery.listeners import _pid_systemd_unit
+from auto_xdp.minecraft_asn import Policy as AsnPolicy
 from auto_xdp.state import DesiredState, EndpointPolicy
 from kernel_conntrack import update
 from kernel_flood_paths import BPF_PROG_TEST_RUN, Counters, Map, Program, XDP_DROP, XDP_PASS, header_constants, pin_to
 from kernel_packet_lengths import ethernet, ipv4, ipv6, tcp
-from kernel_packet_telemetry import run_packet, tcp_frame, tcp6_frame
+from kernel_packet_telemetry import byte_counts, run_packet, tcp_frame, tcp6_frame
 
 XDP_TX = 3
 AUTO, ALWAYS = 1, 2
@@ -263,6 +266,92 @@ def check_pending_handoff(pin: Path, program: Program, counters: Counters, feedb
     print("TC checked pending IPv4/IPv6 ACKs after policy change, including data, VLAN and extended headers")
 
 
+def check_minecraft_syn_budget(pin: Path, program: Program, counters: Counters,
+                               rate: Map, state: Map, feedback: Map, port: int, family: int) -> None:
+    """Only admitted sources can spend the last available SYN on a port."""
+    if family == 4:
+        frame, source, player = tcp_frame, "SOURCE", socket.inet_aton("10.99.0.4")
+        capacity = RATE_MAP_ENTRIES_V4
+    else:
+        frame, source, player = tcp6_frame, "SOURCE6", socket.inet_pton(socket.AF_INET6, "2001:db8:99::4")
+        capacity = RATE_MAP_ENTRIES_V6
+    listed = frame(port, 0x02)
+    with mock.patch(f"kernel_packet_telemetry.{source}", player):
+        allowed = frame(port, 0x02)
+    totals = byte_counts(pin)
+    for mode, hard in ((AUTO, 20), (ALWAYS, 10)):
+        configure(pin, port, mode, 10)
+        update(pin, "tcp_whitelist", port, struct.pack("=IIQQ", 1, 1, 11, 1))
+        rate.write(RATE.pack(0, 0, time.monotonic_ns(), hard - 2), port)
+        state.write(STATE.pack(0, 0, 0), port)
+        before = counters.read("PROFILE_DROP", "SYN_COOKIE_SENT", "SYN_COOKIE_PORT_BUDGET_DROP")
+        saved = (rate.read(port), state.read(port), feedback.read(port))
+        assert program.run(listed) == XDP_DROP
+        assert (rate.read(port), state.read(port), feedback.read(port)) == saved, (port, mode)
+        assert program.run(allowed) == XDP_TX
+        assert RATE.unpack(rate.read(port))[-1] == hard - 1
+        assert program.run(allowed) == XDP_DROP
+        assert counters.delta(before) == {"PROFILE_DROP": 1, "SYN_COOKIE_SENT": 1,
+                                          "SYN_COOKIE_PORT_BUDGET_DROP": 1}
+
+    # With cookies off, exercise each limiter separately. Both addresses
+    # share a single slot under the configured /24 or /64 source mask.
+    with closing(BpfRateOuterMap(str(pin / f"syn{family}"), len(player), 8, capacity, "mc_")) as outer:
+        assert outer.set(port, capacity)
+        try:
+            for per_source, aggregate, reason in ((1, 0, "SYN_RATE_DROP"), (0, 1, "SYN_AGG_RATE_DROP")):
+                update(pin, "tcp_port_cfg", port, struct.pack("=8I", per_source, aggregate, 0, 24, 64, 0, 0, 0))
+                before = counters.read("PROFILE_DROP", reason)
+                assert program.run(listed) == XDP_DROP
+                assert program.run(allowed) == XDP_PASS
+                assert program.run(allowed) == XDP_DROP
+                assert counters.delta(before) == {"PROFILE_DROP": 1, reason: 1}
+        finally:
+            assert outer.delete(port)
+    # Four groups of three SYNs: one ASN drop, one admission, one rate drop.
+    delta = [end - start for start, end in zip(totals, byte_counts(pin))]
+    assert delta == [12 * len(listed), 8 * len(listed), 12, 8], delta
+
+
+def check_minecraft_asn(pin: Path, program: Program, counters: Counters,
+                        rate: Map, state: Map, feedback: Map) -> None:
+    """The filter covers a previously issued cookie as well as new SYNs."""
+    sdk = Path(__file__).resolve().parents[2] / "handlers"
+    live, table = pin / "profile_handlers/tcp/1", pin / "tcp_profile_handlers"
+    with tempfile.TemporaryDirectory() as work, closing(BpfRuntimeConfigMap(str(pin / "xdp_runtime_cfg"))) as runtime:
+        obj = handlers.compile_handler_source(sdk / "minecraft_handler.c", 1, Path(work), sdk_dir=sdk)
+        config = Path(work) / "config.toml"
+        with gzip.open(minecraft_prefixes.database(config), "wt") as db:
+            for addr in ("10.99.0.3", "2001:db8:99::3"):
+                db.write(f"{addr}\t{addr}\t64496\tZZ\tfixture\n")
+        minecraft_prefixes.database(config).chmod(0o600)
+        policy = AsnPolicy("paper", "blacklist", (64496,))
+        digest = minecraft_prefixes.identity(config, policy, (11,))
+        handlers.load_handler_object(table, 1, obj, live, handlers.handler_shared_maps(obj, pin),
+                                     prepare_maps=lambda maps: minecraft_prefixes.stage(maps, config, policy, (11,), digest))
+        fields, flags = runtime.get(), runtime.get_cfg_flags()
+        assert fields is not None and flags is not None
+        try:
+            assert runtime.set(fields, flags | XDP_CFG_FLAG_MC_ASN)
+            for family, port, frame, offset in ((4, 7753, tcp_frame, 34), (6, 7754, tcp6_frame, 54)):
+                configure(pin, port, ALWAYS, 0)
+                update(pin, "tcp_whitelist", port, struct.pack("=IIQQ", 1, 1, 12, 1))
+                syn = frame(port, 0x02)
+                verdict, reply = run_packet(pin, program.ifindex, syn)
+                assert verdict == XDP_TX, "an unrelated MC endpoint lost its cookie responder"
+                ack = (struct.unpack_from("!I", reply, offset + 4)[0] + 1) & 0xffffffff
+                update(pin, "tcp_whitelist", port, struct.pack("=IIQQ", 1, 1, 11, 1))
+                before = counters.read("PROFILE_DROP", "SYN_COOKIE_SENT", "SYN_COOKIE_VALID")
+                assert program.run(syn) == XDP_DROP
+                assert program.run(frame(port, 0x10, sequence=12346, acknowledgement=ack)) == XDP_DROP
+                assert counters.delta(before) == {"PROFILE_DROP": 2, "SYN_COOKIE_SENT": 0, "SYN_COOKIE_VALID": 0}
+                check_minecraft_syn_budget(pin, program, counters, rate, state, feedback, port, family)
+            print("Minecraft IPv4/IPv6 source filter precedes SYN budgets and outstanding cookie ACK validation")
+        finally:
+            assert runtime.set(fields, flags)
+            handlers.transactional_handler_pair(table, 1, None, live)
+
+
 def check_admission(pin: Path, iface: str) -> None:
     config = parse_toml_config({"xdp": {"bpf_pin_dir": str(pin)},
                                 "modules": {"syncookie": {"enabled": True}}})
@@ -437,6 +526,7 @@ def check(pin: Path, iface: str) -> None:
         stack.callback(os.close, feedback.fd)
         check_adaptive(pin, program, rate, state, feedback)
         check_pending_handoff(pin, program, counters, feedback)
+        check_minecraft_asn(pin, program, counters, rate, state, feedback)
         # Even an ABI-sized cooldown must not wrap its deadline or ACK grace.
         assert runtime.set(True, 90, 200, 1000, (1 << 64) - 1)
         port = 7752

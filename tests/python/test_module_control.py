@@ -39,6 +39,17 @@ def test_client_verifies_pid_and_waits_for_apply_result(connection):
     assert 0 < connection.settimeout.call_args.args[0] <= 30
 
 
+def test_minecraft_request_reuses_the_authenticated_socket_without_transmitting_settings(server, connection):
+    connection.recv.return_value = b"ok\0confirmed"
+    assert control.request(Path("/run"), PID, REVISION, PIN, module="minecraft-asn") == "confirmed"
+    wire = PACKET.replace(b"syncookie", b"minecraft-asn")
+    connection.sendall.assert_called_once_with(wire)
+    connection.recv.side_effect = [wire, BlockingIOError()]
+    update = mock.Mock(return_value="confirmed")
+    control.poll(server, update)
+    update.assert_called_once_with(REVISION, PIN, "minecraft-asn")
+
+
 @pytest.mark.parametrize("uid,pid", [(1, PID), (0, PID + 1)])
 def test_client_rejects_other_controllers_before_sending(connection, uid, pid):
     connection.getsockopt.return_value = struct.pack("=iII", pid, uid, 0)
@@ -136,7 +147,7 @@ def test_preempted_client_resumes_and_receives_the_callback_error(server, connec
     assert server.pending is connection
     control.poll(server, apply)
     server.listener.accept.assert_called_once()
-    apply.assert_called_once_with(REVISION, PIN)
+    apply.assert_called_once_with(REVISION, PIN, "syncookie")
     assert server.pending is None
     connection.close.assert_called_once()
     connection.recv.side_effect = None
@@ -180,7 +191,7 @@ def test_real_listener_checks_and_preserves_another_socket_at_its_path():
                 apply = mock.Mock(return_value="confirmed")
                 control.poll(server, apply)
                 assert client.recv(128) == b"ok\0confirmed"
-                apply.assert_called_once_with(REVISION, PIN)
+                apply.assert_called_once_with(REVISION, PIN, "syncookie")
         assert not path.exists()
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as other:
             with control.listen(root) as server:

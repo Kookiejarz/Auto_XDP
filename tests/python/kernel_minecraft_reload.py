@@ -1,5 +1,6 @@
 """Real Minecraft TCP sessions survive compatible ingress/egress replacement."""
 import json
+import os
 from pathlib import Path
 import select
 import socket
@@ -41,6 +42,36 @@ def raw(items):
     return bytes(int(item, 0) for item in items)
 
 
+def client_first_close(proc, conn, *, retry=False):
+    """Client sends FIN first. The server must receive the final bare ACK."""
+    proc.stdin.close()
+    assert conn.recv(1) == b""
+    if retry:
+        # Lose one final ACK between conntrack and the local socket. Then
+        # conntrack is already in TIME_WAIT while TCP is still in LAST_ACK.
+        table = f"axdp_mc_close_{os.getpid()}"
+        run("nft", "create", "table", "inet", table)
+        try:
+            run("nft", "add", "chain", "inet", table, "once",
+                "{ type filter hook input priority filter; policy accept; }")
+            run("nft", "add", "rule", "inet", table, "once",
+                "tcp sport", conn.getpeername()[1], "tcp dport", conn.getsockname()[1],
+                "tcp flags & (fin|syn|rst|ack) == ack counter drop")
+            conn.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + 2
+            while "counter packets 0 " in run("nft", "list", "table", "inet", table).stdout:
+                assert time.monotonic() < deadline, "first final ACK missing"
+                time.sleep(0.02)
+        finally:
+            run("nft", "delete", "table", "inet", table)
+    else:
+        conn.shutdown(socket.SHUT_WR)
+    deadline = time.monotonic() + 2
+    while (state := conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0]) != 7:  # TCP_CLOSE
+        assert time.monotonic() < deadline, f"server TCP state {state} after client close (9 = LAST_ACK)"
+        time.sleep(0.02)
+
+
 def main(root, ns, iface, local4, local6, obj, dispatcher):
     configure()
     table, live = root / "tcp_profile_handlers", root / "profile_handlers/tcp/1"
@@ -65,9 +96,21 @@ def main(root, ns, iface, local4, local6, obj, dispatcher):
                 server.bind((address, port))
                 server.listen(1)
                 server.settimeout(5)
-                proc = subprocess.Popen(["ip", "netns", "exec", ns, sys.executable, __file__, "--peer",
-                                         str(family), address, str(port)],
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                client = ["ip", "netns", "exec", ns, sys.executable, __file__, "--peer",
+                          str(family), address, str(port)]
+                handshake = b"\x0f\x00\x2f\x09localhost\x63\xdd\x02"
+                with subprocess.Popen(client, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as early:
+                    assert line(early) == "connected"
+                    with server.accept()[0] as conn:
+                        conn.settimeout(5)
+                        early.stdin.write("send " + handshake.hex() + "\n")
+                        early.stdin.flush()
+                        assert line(early) == "sent"
+                        assert conn.recv(len(handshake), socket.MSG_WAITALL) == handshake
+                        assert dump(state / "mc_l7_pending")
+                        client_first_close(early, conn, retry=True)
+                        assert not dump(state / "mc_l7_pending")
+                proc = subprocess.Popen(client, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
                 try:
                     conn, _ = server.accept()
                     with conn:
@@ -112,7 +155,6 @@ def main(root, ns, iface, local4, local6, obj, dispatcher):
                             update(state, "mc_l7_pending", raw(pending[0]["key"]),
                                    struct.pack("=QQ", now, now + deadline - first_seen) + value[16:])
 
-                        handshake = b"\x0f\x00\x2f\x09localhost\x63\xdd\x02"
                         send(handshake)
                         receive(handshake)
                         reload_pending()
@@ -184,12 +226,14 @@ def main(root, ns, iface, local4, local6, obj, dispatcher):
                         assert not select.select([conn], [], [], 0.35)[0], "old proof bypassed policy revocation"
                         update(root, "tcp_whitelist", struct.pack("=I", port), policy)
                         receive(b"REVOKED")  # TCP retransmits on the original socket.
+                        client_first_close(proc, conn)
+                        assert not dump(state / "mc_verified")
+                        print(f"Minecraft {address} client-first close completed after login ACK retry and after verification", flush=True)
                         print(f"Minecraft IPv{4 if family == 2 else 6}: pending deadline/budget, login rate, verified proof and live socket preserved; incompatible schema rejected; policy revocation enforced", flush=True)
                 finally:
                     proc.terminate()
                     proc.wait(timeout=5)
-            # Closing the peer sends FIN/RST; clear only this test's old proof by
-            # unloading after the connection, then start the next family fresh.
+            # Start the next family with fresh maps and rate counters.
             handlers.transactional_handler_pair(table, 1, None, live)
             handlers.load_handler_object(table, 1, obj, live, shared)
     finally:

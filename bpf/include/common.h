@@ -91,6 +91,7 @@ static __always_inline bool tcp_pure_ack(__u8 tcp_flags, __u32 l4_len, __u32 dof
 /* Bits 11..13 encode log2(slots / 256). Zero selects the default 256. */
 #define XDP_CFG_TCP_CACHE_ORDER_SHIFT 11
 #define XDP_CFG_FLAG_TCP_CACHE_AUTO     (1U << 14)
+#define XDP_CFG_FLAG_MC_ASN             (1U << 15)  // check MC source before SYN accounting and cookie ACKs
 
 // Runtime tunables. Userspace writes this map from config.toml; zero fields
 // fall back to defaults so old loaders remain compatible.

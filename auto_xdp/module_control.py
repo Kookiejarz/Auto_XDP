@@ -1,4 +1,4 @@
-"""One SYN-cookie apply request per local connection, handled by the watch loop.
+"""One module apply request per local connection, handled by the watch loop.
 
 The controller reads the settings itself. The client sends only the saved
 revision and the expected pin directory. A missing listener allows a legacy
@@ -40,13 +40,13 @@ def _peer_pid(conn: socket.socket) -> int:
     return pid
 
 
-def _parse(packet: bytes) -> tuple[str, Path]:
+def _parse(packet: bytes) -> tuple[str, Path, str]:
     # NUL cannot occur in a filesystem path. Reject extra fields as well.
     fields = packet.split(b"\0")
-    if (len(packet) > _MAX_PACKET or len(fields) != 3 or fields[0] != b"syncookie"
+    if (len(packet) > _MAX_PACKET or len(fields) != 3 or fields[0] not in (b"syncookie", b"minecraft-asn")
             or not re.fullmatch(b"[0-9a-f]{64}", fields[1]) or not fields[2].startswith(b"/")):
-        raise RuntimeError("Invalid SYN-cookie apply request")
-    return fields[1].decode("ascii"), Path(os.fsdecode(fields[2]))
+        raise RuntimeError("Invalid module apply request")
+    return fields[1].decode("ascii"), Path(os.fsdecode(fields[2])), fields[0].decode("ascii")
 
 
 @dataclass
@@ -139,7 +139,7 @@ def listen(run_dir: Path | None) -> Iterator[_Server | None]:
                 log.warning("Could not remove module control socket %s: %s", path, exc)
 
 
-def poll(server: _Server, apply: Callable[[str, Path], str]) -> None:
+def poll(server: _Server, apply: Callable[[str, Path, str], str]) -> None:
     """Process at most one request without waiting for the client."""
     conn = server.pending
     if conn is None:
@@ -188,11 +188,11 @@ def poll(server: _Server, apply: Callable[[str, Path], str]) -> None:
             conn.close()
 
 
-def request(run_dir: Path, pid: int, revision: str, pin_dir: Path) -> str | None:
+def request(run_dir: Path, pid: int, revision: str, pin_dir: Path, *, module: str = "syncookie") -> str | None:
     """Only an absent listener permits fallback to the legacy activation path."""
     if pid <= 0 or not re.fullmatch("[0-9a-f]{64}", revision):
         raise RuntimeError("Invalid module control PID or configuration revision")
-    packet = b"syncookie\0" + revision.encode("ascii") + b"\0" + os.fsencode(pin_dir)
+    packet = b"\0".join((module.encode("ascii"), revision.encode("ascii"), os.fsencode(pin_dir)))
     _parse(packet)
     deadline = time.monotonic() + _TIMEOUT
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
@@ -214,7 +214,7 @@ def request(run_dir: Path, pid: int, revision: str, pin_dir: Path) -> str | None
         try:
             answer = conn.recv(_MAX_PACKET + 1)
         except TimeoutError as exc:
-            raise RuntimeError("Timed out waiting for the controller to confirm the SYN-cookie update") from exc
+            raise RuntimeError(f"Timed out waiting for the controller to confirm the {module} update") from exc
     status, _, payload = answer.partition(b"\0")
     if len(answer) > _MAX_PACKET or not payload or b"\0" in payload or status not in {b"ok", b"error"}:
         raise RuntimeError("Module apply was not acknowledged by the controller")

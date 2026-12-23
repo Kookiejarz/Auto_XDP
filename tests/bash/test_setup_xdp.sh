@@ -1843,7 +1843,10 @@ sources = (
     repo_root / "bpf/include/tcp_fast.h",
     repo_root / "bpf/include/handler_routing.h",
     repo_root / "handlers/tc_handler_ctx.h",
+    repo_root / "bpf/include/syn_maps.h",
+    repo_root / "bpf/include/syncookie_feedback.h",
     repo_root / "bpf/include/syncookie_maps.h",
+    repo_root / "bpf/include/syncookie_dispatch.h",
     repo_root / "handlers/xdp_slot_ctx.h",
     repo_root / "handlers/xdp_profile_ctx.h",
 )

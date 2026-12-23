@@ -11,6 +11,8 @@ from types import MappingProxyType
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from auto_xdp import minecraft_asn
+
 try:
     import tomllib  # Python 3.11+
 except ImportError:
@@ -109,6 +111,7 @@ DEBOUNCE_SECONDS = 0.4
 POLICY_MODE = "audit"
 ZONES: dict[str, dict[str, list[str]]] = {}
 SUBJECTS: dict[str, dict] = {}
+MINECRAFT_ASN: minecraft_asn.Policy | None = None
 UNKNOWN_SUBJECTS: dict[str, str] = {"public": "deny"}
 DISCOVERY_EXCLUDE_LOOPBACK = True
 DISCOVERY_EXCLUDE_BIND_CIDRS: list[str] = []
@@ -548,7 +551,11 @@ def _parse_modules(cfg: dict) -> tuple[dict[str, Any], dict[str, Any]]:
             raise ValueError(f"modules.{name}.draft must be a table")
         if "enabled" in draft and type(draft["enabled"]) is not bool:
             raise ValueError(f"modules.{name}.draft.enabled must be true or false")
-        if name in {"icmp", "syncookie"}:
+        if name == "minecraft":
+            settings["MINECRAFT_ASN"] = minecraft_asn.policy(values)
+            if draft:
+                minecraft_asn.policy({**values, **draft})
+        elif name in {"icmp", "syncookie"}:
             active = {key: value for key, value in values.items() if key != "draft"}
             settings.update(_builtin_options(name, active, f"modules.{name}"))
             if draft:
@@ -795,6 +802,12 @@ def _normalize_config(cfg: dict) -> dict[str, Any]:
             seen_resolvers.append((str(subject_name), resolve))
         settings["SUBJECTS"][str(subject_name)] = copy.deepcopy(subject)
 
+    mc_policy = settings["MINECRAFT_ASN"]
+    if mc_policy:
+        target = settings["SUBJECTS"].get(mc_policy.subject, {}).get("protection", {})
+        if not isinstance(target, dict) or str(target.get("profile", "")).strip().lower() != "minecraft":
+            raise ValueError("modules.minecraft.subject must select a subject with the minecraft profile")
+
     raw_unknown = cfg.get("unknown_subjects", policy_cfg.get("unknown_subjects", {"public": "deny"}))
     if not isinstance(raw_unknown, dict):
         raise ValueError("unknown_subjects must be a table")
@@ -905,9 +918,11 @@ def parse_toml_config(raw: dict) -> ConfigSnapshot:
     return ConfigSnapshot(_normalize_config(raw))
 
 
-def apply_toml_config(raw: dict) -> ConfigSnapshot:
+def apply_toml_config(raw: dict, *, source: str | None = None) -> ConfigSnapshot:
     """Publish a fully validated candidate; retain legacy container aliases."""
     values = _normalize_config(raw)
+    if source is not None:
+        values["TOML_CONFIG_PATH"] = os.path.abspath(source)
     candidate = ConfigSnapshot(values)
     _publish_settings(values)
     return candidate
@@ -966,3 +981,19 @@ def syncookie_candidate(current: ConfigSnapshot, section: dict) -> ConfigSnapsho
 def publish_syncookie(candidate: ConfigSnapshot) -> None:
     """Called by the single policy writer after kernel readback."""
     _publish_settings({name: candidate.values[name] for name in _COOKIE_PARAMETERS})
+
+
+def minecraft_asn_candidate(current: ConfigSnapshot, section: dict) -> ConfigSnapshot:
+    """A list update can neither grant a port nor bind a new protection profile."""
+    _, changes = _parse_modules({"modules": {"minecraft": section}})
+    subject = section.get("subject")
+    if not isinstance(subject, str) or not section.get("enabled"):
+        raise ValueError("Live ASN updates require an enabled Minecraft subject")
+    profile = current.SUBJECTS.get(subject, {}).get("protection", {}).get("profile")
+    if profile != "minecraft":
+        raise ValueError("The selected Minecraft subject must already be active")
+    return ConfigSnapshot({**current.values, "MINECRAFT_ASN": changes["MINECRAFT_ASN"]})
+
+
+def publish_minecraft_asn(candidate: ConfigSnapshot) -> None:
+    _publish_settings({"MINECRAFT_ASN": candidate.MINECRAFT_ASN})

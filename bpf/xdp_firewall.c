@@ -110,23 +110,25 @@ static __always_inline int check_tcp_policy(
             goto drop;
         }
         if (!bypass_rate) {
+            /* The profile owns the live ASN tables. Delegate the whole SYN
+             * decision so a denied source never touches any rate window. */
+            if ((cfg_flags & XDP_CFG_FLAG_MC_ASN) && endpoint_policy.profile_id == XDP_PROFILE_MINECRAFT)
+                return dispatch_tcp_profile(ctx, key, l3_off, inner_off, &endpoint_policy,
+                                            XDP_PROFILE_SYN_CHECK);
             struct xdp_runtime_cfg *cfg = runtime_cfg();
             const struct tcp_port_policy_cfg *policy = bpf_map_lookup_elem(&tcp_port_cfg, &dest_port);
             enum syncookie_guard_verdict cookie =
-                syncookie_guard_check(now, dest_port, cfg, policy);
+                check_syn_budget(ctx, key, dest_port, now, cfg, policy);
             if (cookie == SYN_GUARD_COOKIE)
                 try_dispatch_syncookie(ctx, key, l3_off, inner_off);
-            if (cookie == SYN_GUARD_DROP) {
-                count(CNT_SYN_COOKIE_BUDGET_DROP);
-                reason = CNT_SYN_COOKIE_PORT_BUDGET_DROP;
-                goto drop;
-            }
+            if (cookie == SYN_GUARD_DROP)
+                return XDP_DROP;
             if (precheck_new_tcp_syn(ctx, key, dest_port, now, cfg, policy) == XDP_DROP)
                 return XDP_DROP;
         }
         if (endpoint_policy.profile_id)
             return dispatch_tcp_profile(
-                ctx, key, l3_off, inner_off, &endpoint_policy);
+                ctx, key, l3_off, inner_off, &endpoint_policy, 0);
         try_tcp_port_dispatch(ctx, key, l3_off, inner_off, dest_port, endpoint_policy.policy_generation);
         count(CNT_TCP_NEW_ALLOW);
         emit_allow(ctx, IPPROTO_TCP, key->family, key->saddr, key->daddr,
@@ -139,12 +141,16 @@ static __always_inline int check_tcp_policy(
      * Linux answered itself must pass. A cookie answer on a reused tuple with a
      * stale ORIGINAL entry also skips it; the TC handoff validates that cookie. */
     if (pure_ack && ct_class != LINUX_CT_ORIGINAL &&
-        syncookie_ack_enabled(dest_port))
+        syncookie_ack_enabled(dest_port)) {
+        if ((cfg_flags & XDP_CFG_FLAG_MC_ASN) && endpoint_policy.profile_id == XDP_PROFILE_MINECRAFT)
+            return dispatch_tcp_profile(ctx, key, l3_off, inner_off, &endpoint_policy,
+                                        XDP_PROFILE_COOKIE_CHECK);
         try_dispatch_syncookie(ctx, key, l3_off, inner_off);
+    }
 
     if (endpoint_policy.profile_id)
         return dispatch_tcp_profile(
-            ctx, key, l3_off, inner_off, &endpoint_policy);
+            ctx, key, l3_off, inner_off, &endpoint_policy, 0);
     try_tcp_port_dispatch(ctx, key, l3_off, inner_off, dest_port, endpoint_policy.policy_generation);
     if (scope_epoch)
         tcp_fast_store(ctx, key, scope_epoch, cfg_flags);

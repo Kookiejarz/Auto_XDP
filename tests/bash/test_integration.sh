@@ -1537,7 +1537,7 @@ test_minecraft_profile_syncer_lifecycle() (
         [[ -z "$listener_pid" ]] || kill "$listener_pid" 2>/dev/null || true
         [[ -z "$listener_pid" ]] || wait "$listener_pid" 2>/dev/null || true
         rm -rf "$install_dir" "$run_dir"
-        rm -f "$config_path" "$ready_file"
+        rm -f "$config_path" "$config_path.ip2asn.tsv.gz" "$ready_file"
     }
     trap cleanup EXIT
 
@@ -1591,13 +1591,14 @@ PYEOF
         rm -f "$ready_file"
         python3 - "$port" "$ready_file" <<'PYEOF' &
 import socket, sys, time
-s = socket.socket()
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("0.0.0.0", int(sys.argv[1])))
+s.bind(("::", int(sys.argv[1])))
 s.listen()
 open(sys.argv[2], "w", encoding="ascii").close()
 try:
-    time.sleep(20)
+    time.sleep(90)
 finally:
     s.close()
 PYEOF
@@ -1629,6 +1630,34 @@ PYEOF
     [[ "$second_generation" == "$first_generation" ]] || return 1
     [[ "$second_program" == "$first_program" ]] || return 1
 
+    # No public lookups. Give the private veth endpoints different synthetic
+    # ASNs, then change only this subject's filter on a live listener.
+    python3 - "$config_path.ip2asn.tsv.gz" "$_NS_IP" "$_NS_IP6" <<'PYEOF' || return 1
+import gzip, os, sys
+with gzip.open(sys.argv[1], "wt") as db:
+    for number, address in enumerate(sys.argv[2:], 64496):
+        db.write(f"{address}\t{address}\t{number}\tZZ\tfixture\n")
+os.chmod(sys.argv[1], 0o600)
+PYEOF
+    printf '\n[modules.minecraft]\nenabled=true\nsubject="minecraft"\nasn_mode="blacklist"\nasns="64496"\n' >> "$config_path"
+    sync_policy || return 1
+    _tcp_probe "$port" && { echo "Minecraft ASN blacklist allowed the listed IPv4"; return 1; }
+    _tcp_probe "$port" "$_HOST_IP6" inet6 || { echo "Minecraft ASN blacklist denied unlisted IPv6"; return 1; }
+    sed -i 's/^asn_mode="blacklist"/asn_mode="whitelist"/' "$config_path"
+    sync_policy || return 1
+    _tcp_probe "$port" || { echo "Minecraft ASN whitelist denied the listed IPv4"; return 1; }
+    _tcp_probe "$port" "$_HOST_IP6" inet6 && { echo "Minecraft ASN whitelist allowed unlisted IPv6"; return 1; }
+    read -r _ _ second_generation _ <<<"$(_get_tcp_policy "$port")"
+    [[ "$second_generation" == "$first_generation" ]] || return 1
+    echo "Minecraft ASN blacklist and whitelist enforced on both families, listener generation preserved"
+
+    env PYTHONPATH="$REPO_ROOT" PYTHON_LIB_DIR="$install_dir/python" \
+        RUN_STATE_DIR="$run_dir" XDP_OBJ_PATH="$_XDP_OBJ" \
+        python3 "$REPO_ROOT/tests/python/kernel_minecraft_asn.py" \
+        "$config_path" "$install_dir" "$run_dir" "$_PIN_DIR" "$_VETH" || return 1
+    _tcp_probe "$port" || return 1
+    _tcp_probe "$port" "$_HOST_IP6" inet6 && { echo "Rollback lost the Minecraft ASN whitelist"; return 1; }
+
     kill "$listener_pid"
     wait "$listener_pid" 2>/dev/null || true
     listener_pid=""
@@ -1649,6 +1678,13 @@ PYEOF
     [[ "$allow" == 1 && "$profile_id" == 1 ]] || return 1
     [[ "$restarted_generation" != 0 && "$restarted_generation" != "$first_generation" ]] \
         || return 1
+    _tcp_probe "$port" "$_HOST_IP6" inet6 && { echo "Restart lost the Minecraft ASN whitelist"; return 1; }
+    sed -i 's/^asn_mode="whitelist"/asn_mode="off"/' "$config_path"
+    rm -f "$config_path.ip2asn.tsv.gz"
+    sync_policy || return 1
+    _tcp_probe "$port" || return 1
+    _tcp_probe "$port" "$_HOST_IP6" inet6 || return 1
+    echo "Minecraft ASN filter followed the new endpoint generation and disabled without a database"
 
     kill "$listener_pid"
     wait "$listener_pid" 2>/dev/null || true

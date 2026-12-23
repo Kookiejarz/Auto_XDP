@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from auto_xdp import config as cfg, policy
+from auto_xdp import config as cfg, minecraft_asn, policy
 from auto_xdp.admin import approvals
 from auto_xdp.discovery import listeners as discovery
 from auto_xdp.admin import config_file, detect, formatting, handler_catalog, handlers, kernel_modules, ports, stats
@@ -492,6 +492,10 @@ def _cmd_profile_handler_load(args: argparse.Namespace) -> int:
 
     pin_dir = bpf_pin_dir / "profile_handlers" / "tcp" / str(profile_id)
     try:
+        if profile_id == 1:
+            modules = cfg.module_configs(config_file.load_toml(Path(args.config)))
+            if minecraft_asn.policy(modules.get("minecraft", {})) is not None:
+                raise RuntimeError("Use 'axdp handler apply minecraft' to resolve the configured ASN scope")
         shared_maps = handlers.handler_shared_maps(obj_path, bpf_pin_dir)
         handlers.load_handler_object(handler_map, profile_id, obj_path, pin_dir, shared_maps)
     except RuntimeError as exc:

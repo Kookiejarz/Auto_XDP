@@ -4,6 +4,10 @@
 #include <bpf/bpf_helpers.h>
 
 #define XDP_PROFILE_MINECRAFT 1
+/* Context only. An older handler rejects an unknown tagged profile ID.
+ * SYN_CHECK still owes SYN accounting. COOKIE_CHECK only needs handoff. */
+#define XDP_PROFILE_SYN_CHECK (1U << 30)
+#define XDP_PROFILE_COOKIE_CHECK (1U << 31)
 
 struct xdp_profile_ctx {
     __u64 policy_generation;

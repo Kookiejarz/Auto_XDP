@@ -1,7 +1,7 @@
 #pragma once
 #include "exposure.h"
 #include "port_dispatch.h"
-#include "rate_limit.h"
+#include "udp_rate_limit.h"
 #include "trust_acl.h"
 
 /* Use the same admission and byte accounting for a complete UDP packet
