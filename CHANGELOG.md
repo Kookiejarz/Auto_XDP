@@ -55,6 +55,10 @@ All notable changes to this project are documented in this file.
   markers are published before the programs.
 
 ### Fixed
+- XDP keeps approved TCP `SO_REUSEPORT` traffic flowing across an identical
+  listener addition and one early close in the same process or a verified
+  forked worker. The kernel rechecks the surviving socket and its holder.
+  Unverified additions and the last close still suspend the port.
 - Effective port lists reflect a kernel suspension before the next policy
   update. Reloading a withdrawn grant suspends the affected group before
   discovery. Identical approved reuseport sockets can continue serving while

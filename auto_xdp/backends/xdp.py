@@ -611,14 +611,26 @@ class XdpBackend(PortBackend):
     def _surviving_member(
         self, key: EndpointKey, prior: EndpointPolicy | None, current: EndpointPolicy | None,
     ) -> bool:
-        """Only a gate-certified strict subset can retain an existing admission."""
+        """Retain an identical policy only across a gate-certified roster change."""
         gate = getattr(self, "listener_gate", None)
         if (gate is None or prior is None or current is None or not current.allow
                 or key[0] not in {"tcp", "udp"} or not current.instance_id.startswith("net:")
                 or replace(current, instance_id=prior.instance_id) != prior):
             return False
-        return (set(current.instance_id.split(",")) < set(prior.instance_id.split(","))
-                and gate.current((key[0], key[2])))
+        old = set(prior.instance_id.split(","))
+        new = set(current.instance_id.split(","))
+        if new < old:
+            return gate.current((key[0], key[2]))
+        if key[0] != "tcp" or current.profile or current.syncookie_mode != "off":
+            return False
+        if old < new:
+            if gate.certified_join(key[2], old):
+                return True
+            # The dump can still show both sockets after the kernel has
+            # verified a departure. Only the exact recorded pair qualifies.
+            return (len(old) == 1 and len(new) == 2 and
+                    gate.certified_handoff(key[2], prior.instance_id, next(iter(new - old))))
+        return gate.certified_handoff(key[2], prior.instance_id, current.instance_id)
 
     def _endpoint_generation(
         self, desired: BackendProjection, endpoint: tuple[str, int], profile: str,
@@ -635,7 +647,7 @@ class XdpBackend(PortBackend):
             self._policy_generations[endpoint] = (fingerprint, current[1])
             return current[1]
         if current is not None and getattr(self, "listener_gate", None) is not None:
-            # Reconstruct the prior roster only for a proven peer departure.
+            # Reconstruct the prior roster only for a proven membership change.
             # Comparing its full fingerprint also covers ACLs and profile changes.
             cached = self._endpoint_cache
             zone, port = endpoint

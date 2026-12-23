@@ -23,6 +23,9 @@ LINKS = ("ls_tcp_state", "ls_listen", "ls_udp_bind", "ls_udp_close", "ls_udp_pee
 CONFIG = struct.Struct("=IIQ")
 EVENT = struct.Struct("=QQIHBB")
 ABI = 1
+PAIR_ABI = 2
+PAIR_SHAPE = (9, 4, 48, 16384)
+JOIN_SHAPE = (1, 4, 72, 65536)
 GATE_SHAPE = (2, 4, 24, 131072)
 RING_SIZE = 1 << 20
 MAX_DIRTY = 256
@@ -69,12 +72,17 @@ def _element(fd: int, key: bytes, value: bytes, *, write: bool = False) -> bytes
     return data.raw[:len(value)]
 
 
-def _config(directory: Path, *, activate: bool = False) -> int:
+def _config(directory: Path, *, activate: bool = False, paired: bool | None = None) -> int:
+    # A one-unit credit would be unsafe with a one-unit close hook. Never
+    # infer the active accounting protocol from an optional pin alone.
+    if paired is None:
+        paired = (directory / "ls_pair").exists()
+    expected = PAIR_ABI if paired else ABI
     with pinned(directory / "ls_config", (2, 4, CONFIG.size, 1)) as fd:
         if activate:
-            _element(fd, bytes(4), CONFIG.pack(netns_id(), ABI, 0), write=True)
+            _element(fd, bytes(4), CONFIG.pack(netns_id(), expected, 0), write=True)
         ns, version, lost = CONFIG.unpack(_element(fd, bytes(4), bytes(CONFIG.size)))
-        if ns != netns_id() or version != ABI:
+        if ns != netns_id() or version != expected:
             raise OSError("listener observer ABI or network namespace mismatch")
         return int(lost)
 
@@ -99,6 +107,10 @@ def _verify(root: Path, directory: Path) -> tuple[int, ...]:
         ids.append(map_id(fd))
     with pinned(directory / "ls_retired", (9, 8, 4, 16384)) as fd:
         ids.append(map_id(fd))
+    if (directory / "ls_pair").exists():
+        for name, shape in (("ls_join", JOIN_SHAPE), ("ls_pair", PAIR_SHAPE)):
+            with pinned(directory / name, shape) as fd:
+                ids.append(map_id(fd))
     return tuple(ids)
 
 

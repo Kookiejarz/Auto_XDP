@@ -1,6 +1,7 @@
 """Kernel generations and targeted discovery must only reduce a proven grant."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,6 +12,7 @@ import struct
 import pytest
 
 from auto_xdp import config as cfg
+from auto_xdp.backends.xdp import XdpBackend
 from auto_xdp.bpf import gate as gate_module, listener
 from auto_xdp.bpf.gate import ListenerGate, _offset, _SLOT
 from auto_xdp.bpf.listener import Change, ListenerFeed, MAX_DIRTY
@@ -78,10 +80,203 @@ def test_no_departure_credit_for_shared_fd_connected_or_different_scope(gate, se
     assert not gate.current(GROUP)
 
 
-def test_a_join_always_invalidates_the_remaining_roster(gate):
+def test_unproven_join_invalidates_the_remaining_roster(gate):
     gate.confirm(gate.snapshot(None), *sample(FIRST, SECOND))
     advance(gate, 65536)
     assert not gate.current(GROUP)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_listener_abi_must_agree_with_pair_map(tmp_path, monkeypatch, paired):
+    assert listener.PAIR_SHAPE[2] == gate_module._PAIR.size
+    assert listener.JOIN_SHAPE[2] == gate_module._JOIN.size
+    monkeypatch.setattr(listener, "netns_id", lambda: 10)
+    monkeypatch.setattr(listener, "pinned", lambda *args: nullcontext(11))
+    if paired:
+        (tmp_path / "ls_pair").touch()
+    valid, invalid = (2, 1) if paired else (1, 2)
+    read = Mock(return_value=listener.CONFIG.pack(10, valid, 7))
+    monkeypatch.setattr(listener, "_element", read)
+    assert listener._config(tmp_path) == 7
+    read.return_value = listener.CONFIG.pack(10, invalid, 7)
+    with pytest.raises(OSError, match="ABI"):
+        listener._config(tmp_path)
+
+
+def enable_pair(gate, monkeypatch):
+    gate.join_fd, gate.pair_fd = 101, 102
+    gate._publish_join = Mock()
+    monkeypatch.setattr(gate_module, "_join_proof", Mock(return_value=b"verified"))
+    gate.confirm(gate.snapshot(None), *sample(FIRST))
+
+
+def test_one_unit_never_covers_an_ordinary_close(gate, monkeypatch):
+    enable_pair(gate, monkeypatch)
+    assert gate.departure_step(GROUP) == 2 and gate.departure_step(("udp", 8443)) == 1
+    assert _SLOT.unpack_from(gate.slots, _offset(GROUP)) == (65536, 65537, 0)
+    advance(gate, 2)
+    assert not gate.current(GROUP)
+
+
+@pytest.mark.parametrize("first_step", [1, 2])
+def test_racing_confirmation_never_stacks_two_departure_allowances(gate, monkeypatch, first_step):
+    enable_pair(gate, monkeypatch)
+    gate.confirm(gate.snapshot(None), *sample(FIRST, SECOND))
+    assert _SLOT.unpack_from(gate.slots, _offset(GROUP)) == (65536, 65538, 0)
+    # Either the hook saw the original pair or it saw the confirmed group.
+    advance(gate, first_step)
+    assert gate.current(GROUP)
+    advance(gate, 2)
+    assert not gate.current(GROUP)
+
+
+def test_exact_replacement_requires_consumed_pair_and_identical_policy(gate, monkeypatch):
+    enable_pair(gate, monkeypatch)
+    backend = object.__new__(XdpBackend)
+    backend.listener_gate = gate
+    old = EndpointPolicy(True, "ok", "web", FIRST.instance_id)
+    new = replace(old, instance_id=SECOND.instance_id)
+    lookup = Mock(return_value=gate_module._PAIR.pack(65536, FIRST.cookie, SECOND.cookie))
+    monkeypatch.setattr(gate_module, "_element", lookup)
+    assert not backend._surviving_member(KEY, old, new)
+    advance(gate, 1)
+    assert backend._surviving_member(KEY, old, new)
+    assert not backend._surviving_member(KEY, new, old)
+    assert not backend._surviving_member(KEY, old, replace(new, syn_rate=5))
+    assert not backend._surviving_member(KEY, old, replace(new, subject="other"))
+    assert not backend._surviving_member(KEY, old, replace(new, instance_id="net:10:socket:4000"))
+    lookup.side_effect = FileNotFoundError()
+    assert not backend._surviving_member(KEY, old, new)
+    lookup.side_effect = None
+    gate.suspend({GROUP})
+    assert not backend._surviving_member(KEY, old, new)
+
+
+def test_closed_pair_cannot_be_replayed_across_a_fresh_dump(gate, monkeypatch):
+    enable_pair(gate, monkeypatch)
+    stale = gate.snapshot({GROUP})
+    advance(gate, 1)
+    observed, desired, result = sample(FIRST, SECOND)
+    gate.confirm(stale, observed, desired, result)
+    assert result.unconfirmed
+    gate.confirm(gate.snapshot(None), *sample(SECOND))
+    monkeypatch.setattr(gate_module, "_element", Mock(
+        return_value=gate_module._PAIR.pack(65536, FIRST.cookie, SECOND.cookie)))
+    assert not gate.certified_handoff(GROUP[1], FIRST.instance_id, SECOND.instance_id)
+    advance(gate, 2)
+    assert not gate.current(GROUP)
+
+
+@pytest.mark.parametrize("retired", [FIRST, SECOND])
+def test_stale_pair_dump_does_not_fence_the_valid_survivor(gate, monkeypatch, retired):
+    enable_pair(gate, monkeypatch)
+    snap = gate.snapshot({GROUP})
+    advance(gate, 1)
+    gate._retired.side_effect = lambda cookie: cookie == retired.cookie
+    monkeypatch.setattr(gate_module, "_element", Mock(
+        return_value=gate_module._PAIR.pack(65536, FIRST.cookie, SECOND.cookie)))
+    observed, desired, result = sample(FIRST, SECOND)
+    gate.confirm(snap, observed, desired, result)
+    assert result.unconfirmed and gate.current(GROUP)
+    assert _SLOT.unpack_from(gate.slots, _offset(GROUP)) == (65537, 65537, 0)
+    gate._publish_join.assert_called_once()
+    # A different cookie in that same stale dump is never covered.
+    gate.confirm(snap, *sample(retired, replace(FIRST, cookie=9999)))
+    assert not gate.current(GROUP)
+
+
+def test_only_original_live_holder_can_retry_after_rollback(gate, monkeypatch):
+    enable_pair(gate, monkeypatch)
+    advance(gate, 1)
+    proof = gate_module._JOIN.pack(65536, FIRST.cookie, 12, 1, 2, 3, 22, 3, b"web")
+    pair = gate_module._PAIR.pack(65536, FIRST.cookie, SECOND.cookie)
+    monkeypatch.setattr(gate_module, "_element", lambda fd, *args: proof if fd == gate.join_fd else pair)
+    assert not gate.certified_join(GROUP[1], {FIRST.instance_id})
+    gate._retired.side_effect = lambda cookie: cookie == FIRST.cookie
+    assert not gate.certified_join(GROUP[1], {FIRST.instance_id})
+    gate._retired.side_effect = lambda cookie: cookie == SECOND.cookie
+    assert gate.certified_join(GROUP[1], {FIRST.instance_id})
+    assert not gate.certified_join(GROUP[1], {SECOND.instance_id})
+    advance(gate, 2)
+    assert not gate.current(GROUP) and not gate.certified_join(GROUP[1], {FIRST.instance_id})
+
+
+def test_only_live_anchor_and_unchanged_policy_allow_tcp_addition(gate, monkeypatch):
+    old = EndpointPolicy(True, "ok", "web", FIRST.instance_id)
+    new = replace(old, instance_id=f"{FIRST.instance_id},{SECOND.instance_id}")
+    backend = object.__new__(XdpBackend)
+    backend.listener_gate = gate
+    gate.confirm(gate.snapshot(None), *sample(FIRST))
+    assert not backend._surviving_member(KEY, old, new)  # old observer
+    gate.join_fd = 100
+    proof = gate_module._JOIN.pack(65536, FIRST.cookie, 12, 1, 2, 3, 22, 3, b"web")
+    monkeypatch.setattr(gate_module, "_element", Mock(return_value=proof))
+    assert backend._surviving_member(KEY, old, new)
+    assert not gate.certified_join(GROUP[1], {SECOND.instance_id})
+    assert not backend._surviving_member(KEY, old, replace(new, subject="other"))
+    assert not backend._surviving_member(KEY, old, replace(new, allow=False))
+    assert not backend._surviving_member(KEY, old, replace(new, syn_rate=123))
+    for change in (dict(profile="minecraft"), dict(syncookie_mode="always")):
+        assert not backend._surviving_member(KEY, replace(old, **change), replace(new, **change))
+    gate.suspend({GROUP})
+    assert not backend._surviving_member(KEY, old, new)
+    _SLOT.pack_into(gate.slots, _offset(GROUP), 65537, 65537, 0)
+    assert gate.current(GROUP) and not backend._surviving_member(KEY, old, new)
+
+
+@pytest.mark.parametrize("member", [
+    replace(FIRST, holders=()), replace(FIRST, holders=(HOLDER, OTHER)),
+    replace(FIRST, holders=(replace(HOLDER, container_id="container"),)),
+    replace(FIRST, holders=(replace(HOLDER, pid=1),)), replace(FIRST, connected=True),
+    replace(FIRST, addresses=("::",)),
+])
+def test_no_join_proof_without_a_sole_host_holder(member, monkeypatch):
+    _, desired, _ = sample(member)
+    desired.endpoint_policies[KEY] = EndpointPolicy(True, "ok", "web", member.instance_id)
+    monkeypatch.setattr(gate_module.os, "sysconf", Mock(side_effect=AssertionError))
+    assert gate_module._join_proof(65536, [member], [KEY], desired) is None
+
+
+@pytest.mark.parametrize("fault", ["stale", "retired", "incomplete", "denied", "publication", "delete"])
+def test_join_publication_requires_readback_and_matching_snapshot(gate, monkeypatch, fault):
+    gate.join_fd = 100
+    proof = Mock(return_value=b"confirmed")
+    monkeypatch.setattr(gate_module, "_join_proof", proof)
+    gate._publish_join = Mock()
+    snap = gate.snapshot(None)
+    observed, desired, result = sample(FIRST)
+    if fault == "stale":
+        advance(gate, 65536)
+    elif fault == "retired":
+        gate._retired.return_value = True
+    elif fault == "incomplete":
+        result.unconfirmed["scopes"] = "unknown"
+    elif fault == "denied":
+        desired.endpoint_policies["tcp", "::", KEY[2], KEY[3]] = EndpointPolicy(False, "denied")
+    elif fault == "publication":
+        observed.publication_deadlines[GROUP] = 2**62
+    elif fault == "delete":
+        proof.return_value = None
+        gate._publish_join.side_effect = OSError("cannot remove old proof")
+    gate.confirm(snap, observed, desired, result)
+    if fault in {"publication", "denied", "delete"}:
+        gate._publish_join.assert_called_once_with(GROUP[1], None)
+    else:
+        gate._publish_join.assert_not_called()
+    if fault == "delete":
+        assert not gate.current(GROUP) and result.unconfirmed
+    else:
+        proof.assert_not_called()
+
+
+def test_failure_to_update_join_removes_old_proof(gate, monkeypatch):
+    gate.join_fd = 100
+    remove = Mock()
+    monkeypatch.setattr(gate_module, "bpf", remove)
+    monkeypatch.setattr(gate_module, "_element", Mock(side_effect=OSError("memory pressure")))
+    gate._publish_join(GROUP[1], b"proof")
+    remove.assert_called_once()
+    assert remove.call_args.args[0] == gate_module.BPF_MAP_DELETE_ELEM
 
 
 @pytest.mark.parametrize("fault", ["changed", "wrong_ns", "zero_cookie", "retired", "partial", "unrelated"])

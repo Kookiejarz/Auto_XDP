@@ -2,12 +2,14 @@
 #pragma once
 
 /*
- * One writer per field. Hooks advance serial before sending any hint.
+ * One writer per field. Hooks advance serial before reporting invalidation.
  * The controller publishes only the last serial proved by discovery +
- * backend readback. It may cover N-1 departures of N interchangeable
- * sockets. A join/change always jumps beyond that entire allowance.
+ * backend readback. New observers charge two units per TCP departure.
+ * One unit can only be spent by a verified pair in its original serial.
+ * Unproven joins and other changes jump beyond the entire allowance.
  */
 #define LISTENER_CHANGE (1ULL << 16)
+#define TCP_DEPARTURE 2
 struct listener_generation {
     __u64 serial;
     __u64 approved_through;

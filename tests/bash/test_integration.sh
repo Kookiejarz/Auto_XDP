@@ -52,6 +52,8 @@ done
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     exec unshare --mount --net --propagation private bash -euc '
         mount -t sysfs sysfs /sys
+        # The TCP join proof cross-checks /proc/PID/cgroup against cgroup v2.
+        mount -t cgroup2 -o ro cgroup2 /sys/fs/cgroup 2>/dev/null || true
         mount -t bpf bpf /sys/fs/bpf
         mkdir -p /run/netns
         mount -t tmpfs tmpfs /run/netns

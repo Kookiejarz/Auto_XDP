@@ -200,7 +200,7 @@ TCP listen / close     UDP bind / unhash / connect     FD transfer
                                   |
                  matching network namespace
                                   |
-                  advance the group generation ----> XDP checks each admission
+                  fence unproven changes ----------> XDP checks each admission
                                   |                            ^
                   controller ring (ls_events)                  |
                                   |                            |
@@ -221,7 +221,7 @@ has its own pins and a separate controller ring. The relay reads a
 best-effort copy from `ls_monitor`.
 
 Each TCP or UDP port owns a 24-byte slot in `listen_gate` (3 MiB total).
-The kernel advances the serial before publishing an event. XDP checks it
+The kernel advances the serial before reporting a revocation. XDP checks it
 against the controller's approved limit and checks any publication expiry.
 This also applies to cached TCP admissions and tracked fragments. A failed
 ring reservation increments the loss counter and leaves the new serial in
@@ -237,10 +237,47 @@ scopes and invalidates cached decisions. A failed update cannot use stale
 evidence to lift that fence.
 
 For N interchangeable authorized sockets with the same addresses, subject
-and profile, the limit can cover N−1 closes. A join, UDP peer change or
+and profile, the limit can cover N−1 closes. An unverified join, UDP peer change or
 descriptor transfer advances by 65,536, beyond any departure allowance.
 A duplicated file descriptor shares one cookie. Connected UDP sockets,
 mixed scopes and container publications receive no departure allowance.
+
+An already admitted host TCP service can add a matching `SO_REUSEPORT`
+socket without suspending the port. After policy readback the controller
+records a socket cookie, holder FD, PID namespace, process start time,
+name, cgroup v2 identity and serial in the observer's private `ls_join` map.
+Both the pre-listen hook and the successful return check that evidence,
+the live anchor, credentials, exclusive files, private FD table, address
+family, bind address and IPv6-only setting. The new FD must be below 256.
+Missing evidence, shared files, device bindings, publication leases,
+profiles and SYN-cookie modes other than off retain normal revalidation.
+
+The joining process can also be a forked child or sibling. The hook checks
+the original task, its live descriptor, a shared executable file object,
+fork and exec history, credentials, names, PID namespace and cgroup. A
+worker must release any inherited copy of the listening FD first. An
+independent exec of the same binary requires discovery. A single extra
+reference held by select or poll is discounted only when the inline poll
+entry matches the holder, file and socket wait queue. Unrecognized wait
+layouts and unavailable task lookups fall back to normal revalidation.
+
+With observer ABI 2, an ordinary TCP close costs two serial units. The
+controller can reserve one unit for a single eligible listener. A successful
+equivalent listen records both cookies, tasks and FDs in `ls_pair`. The
+first close can consume the reservation by atomic compare-and-swap only
+while the other socket and its exclusive holder still match. The last
+close, a stale pair or missing evidence costs two. The reservation never
+stacks with the normal N−1 allowance for a confirmed group. UDP and the
+older ABI still charge one unit per close.
+
+The controller still receives the addition and close events. An overflowing
+addition fences the port. A dump that straddles a verified handoff cannot
+publish the retired member again. The controller retries while keeping
+only the existing admission for that exact pair and unchanged policy.
+Rolling back to the live original FD permits another equivalent join,
+but a second handoff must wait for fresh proof. An explicit withdrawal or
+lease expiry takes precedence throughout. Upgrade the observer and
+controller together when enabling this behavior.
 
 ### Discovery and recovery
 
